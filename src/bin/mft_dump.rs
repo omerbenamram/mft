@@ -8,7 +8,8 @@ use mft::attribute::MftAttributeType;
 use mft::mft::MftParser;
 
 use dialoguer::Confirm;
-use mft::csv::FlatMftEntryWithName;
+use mft::adan::FlatMftEntryWithName as AdanFlatMftEntryWithName;
+use mft::csv::FlatMftEntryWithName as CsvFlatMftEntryWithName;
 
 use anyhow::anyhow;
 use anyhow::{Context, Error, Result};
@@ -30,6 +31,7 @@ enum OutputFormat {
     JSON,
     JSONL,
     CSV,
+    ADAN,
 }
 
 impl OutputFormat {
@@ -38,6 +40,7 @@ impl OutputFormat {
             "json" => Some(OutputFormat::JSON),
             "jsonl" => Some(OutputFormat::JSONL),
             "csv" => Some(OutputFormat::CSV),
+            "adan" => Some(OutputFormat::ADAN),
             _ => None,
         }
     }
@@ -304,6 +307,7 @@ impl MftDump {
 
             match self.output_format {
                 OutputFormat::JSON | OutputFormat::JSONL => self.print_json_entry(&entry)?,
+                OutputFormat::ADAN => self.print_adan_entry(&entry, &mut parser)?,
                 OutputFormat::CSV => self.print_csv_entry(
                     &entry,
                     &mut parser,
@@ -328,6 +332,26 @@ impl MftDump {
                 Err(e) => eprintln!("Failed to initialize logging: {e}"),
             };
         }
+    }
+
+    pub fn print_adan_entry(
+        &mut self,
+        entry: &MftEntry,
+        parser: &mut MftParser<impl Read + Seek>,
+    ) -> Result<()> {
+        let out = self
+            .output
+            .as_mut()
+            .expect("CSV Flow cannot occur, so `Mftdump` should still Own `output`");
+
+        for flat_entry in AdanFlatMftEntryWithName::from_entry(entry, parser) {
+            self.json_buf.clear();
+            sonic_json::to_writer(&mut self.json_buf, &flat_entry)?;
+            self.json_buf.push(b'\n');
+            out.write_all(&self.json_buf)?;
+        }
+
+        Ok(())
     }
 
     pub fn print_json_entry(&mut self, entry: &MftEntry) -> Result<()> {
@@ -355,7 +379,7 @@ impl MftDump {
         parser: &mut MftParser<impl Read + Seek>,
         writer: &mut csv::Writer<W>,
     ) -> Result<()> {
-        let flat_entry = FlatMftEntryWithName::from_entry(entry, parser);
+        let flat_entry = CsvFlatMftEntryWithName::from_entry(entry, parser);
 
         writer.serialize(flat_entry)?;
 
@@ -397,14 +421,16 @@ fn main() -> Result<()> {
     let matches = clap::Command::new("MFT Parser")
         .version(env!("CARGO_PKG_VERSION"))
         .author("Omer B. <omerbenamram@gmail.com>")
-        .about("Utility for parsing MFT snapshots")
+        .about("Utility for parsing MFT snapshots\nG DATA Advanced Analytics Mod")
         .arg(Arg::new("INPUT").required(true))
         .arg(
             Arg::new("output-format")
                 .short('o')
                 .long("output-format")
                 .action(ArgAction::Set)
-                .value_parser(clap::builder::PossibleValuesParser::new(["csv", "json", "jsonl"]))
+                .value_parser(clap::builder::PossibleValuesParser::new([
+                    "csv", "json", "jsonl", "adan",
+                ]))
                 .default_value("json")
                 .help("Output format."),
         )

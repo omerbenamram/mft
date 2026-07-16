@@ -3,6 +3,7 @@ use jiff::fmt::StdFmtWrite;
 use jiff::fmt::temporal::DateTimePrinter;
 use serde::Serializer;
 use std::fmt;
+use std::path::Path;
 
 const TIMESTAMP_PRINTER_P0: DateTimePrinter = DateTimePrinter::new().precision(Some(0));
 const TIMESTAMP_PRINTER_P3: DateTimePrinter = DateTimePrinter::new().precision(Some(3));
@@ -52,6 +53,15 @@ where
         Some(ts) => serialize_timestamp_chrono_compat(ts, serializer),
         None => serializer.serialize_none(),
     }
+}
+
+pub fn serialize_path_with_backslashes<S>(path: &Path, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: Serializer,
+{
+    let mut rendered = path.to_string_lossy().into_owned();
+    rendered = rendered.replace('/', "\\");
+    serializer.serialize_str(&rendered)
 }
 
 /// Converts a Windows FILETIME (100ns intervals since 1601-01-01 UTC) to a Unix-epoch timestamp.
@@ -109,5 +119,21 @@ mod tests {
         assert_eq!(to_hex_string(&[0x00]), "00");
         assert_eq!(to_hex_string(&[0x0F, 0x10, 0xAB, 0xFF]), "0F10ABFF");
         assert_eq!(to_hex_string(b"Hi"), "4869");
+    }
+
+    #[test]
+    fn serialize_path_with_backslashes_replaces_forward_slashes() {
+        #[derive(serde::Serialize)]
+        struct Wrapper<'a> {
+            #[serde(serialize_with = "crate::utils::serialize_path_with_backslashes")]
+            path: &'a std::path::Path,
+        }
+
+        let payload = Wrapper {
+            path: std::path::Path::new("dir/subdir/file.txt"),
+        };
+
+        let json = serde_json::to_string(&payload).unwrap();
+        assert_eq!(json, r#"{"path":"dir\\subdir\\file.txt"}"#);
     }
 }

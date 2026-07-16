@@ -1,5 +1,16 @@
-[![Build Status](https://dev.azure.com/benamram/DFIR/_apis/build/status/omerbenamram.mft?branchName=master)](https://dev.azure.com/benamram/DFIR/_build/latest?definitionId=5&branchName=master)
-![crates.io](https://img.shields.io/crates/v/mft.svg)
+# Fork
+New output switch 'adan', which is basically jsonl with the flattened entries of the 'csv' switch for use in a elastic super timeline environment.
+
+- added FN/SI mft_changed timestamps
+- added USN
+- ADS (Alternate Data Streams) -Name and -Data added. In case of the Zone.Identifier ADSData contains the encoded content, otherwise a hex string.
+- added the flag has_resident_data signaling the file is resident
+- added the parent MftId of the entry used for path traversal
+- shortened StandardInformation and FileName to SI and FN in the output
+- path separator changed from / to \\
+- timeline view: duplicated each entry for every different 2xMACB timestamps, added the Action field showing FN_M/A/C/B or SI_M/A/C/B or 'var'ious when the entry refers multiple timestamps 
+- added @timestamp field, refering the said timestamp the entry refers to 
+- emitting 1970-01-01T00:00:00Z for not set timestamp fields
 
 # MFT
 
