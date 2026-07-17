@@ -14,6 +14,7 @@ pub use jiff::Timestamp;
 pub use crate::mft::MftParser;
 pub use entry::{EntryHeader, MftEntry};
 
+pub mod adan;
 pub mod attribute;
 pub mod csv;
 pub mod entry;

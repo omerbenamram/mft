@@ -6,9 +6,17 @@ macro_rules! impl_serialize_for_bitflags {
             where
                 S: serde::ser::Serializer,
             {
-                // Stream the Debug output directly to the serializer without allocating
-                // an intermediate String. This is faster than `serialize_str(&format!(...))`.
-                serializer.collect_str(&format_args!("{:?}", &self))
+                let debug = format!("{:?}", &self);
+                // bitflags Debug is typically `TypeName(FLAG_A | FLAG_B)`.
+                // Serialize only the inner flag expression to keep output concise.
+                if let Some(start) = debug.find('(')
+                    && debug.ends_with(')')
+                    && start + 1 < debug.len()
+                {
+                    serializer.serialize_str(&debug[start + 1..debug.len() - 1])
+                } else {
+                    serializer.serialize_str(&debug)
+                }
             }
         }
     };
