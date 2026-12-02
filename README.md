@@ -8,7 +8,7 @@ New output switch 'adan', which is basically jsonl with the flattened entries of
 - added the parent MftId of the entry used for path traversal
 - shortened StandardInformation and FileName to SI and FN in the output
 - path separator changed from / to \\
-- timeline view: duplicated each entry for every different 2xMACB timestamps, added the Action field showing FN_M/A/C/B or SI_M/A/C/B or 'var'ious when the entry refers multiple timestamps 
+- timeline view: emits one entry per distinct 2xMACB timestamp; the Action field lists all matching FN_M/A/C/B and SI_M/A/C/B types separated by commas (e.g. `SI_B,FN_B`)
 - added @timestamp field, refering the said timestamp the entry refers to 
 - emitting 1970-01-01T00:00:00Z for not set timestamp fields
 - shortened the output string representation of flags from eg. `EntryFlags(ALLOCATED)` to `ALLOCATED` for data economy

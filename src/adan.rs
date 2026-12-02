@@ -212,16 +212,12 @@ impl FlatMftEntryWithName {
                 }
             }
         }
-        // create a row for each unique timestamp, set the @timestamp and the action field 
+        // create a row for each unique timestamp, set the @timestamp and the action field
         let mut rows = Vec::with_capacity(grouped_timestamps.len());
         for (timestamp, actions) in grouped_timestamps {
             let mut row = base_entry.clone();
             row.at_timestamp = Some(timestamp);
-            row.action = if actions.len() == 1 {
-                actions[0].to_string()
-            } else {
-                String::from("var")
-            };
+            row.action = actions.join(",");
             rows.push(row);
         }
 
