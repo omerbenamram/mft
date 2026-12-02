@@ -228,3 +228,94 @@ impl FlatMftEntryWithName {
         rows
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Loads a sample entry and replaces its timestamps with Unix seconds.
+    ///
+    /// `si` sets the Standard Information timestamps; `filenames` sets the File
+    /// Name timestamps. Both arrays use birth, modified, MFT changed, accessed order.
+    /// Returns the modified entry and its in-memory parser.
+    fn entry_with_timestamps(si: [u64; 4], filenames: [u64; 4]) -> (MftEntry, MftParser<std::io::Cursor<Vec<u8>>>) {
+        let mut parser = MftParser::from_buffer(
+            include_bytes!("../samples/entry_single_file").to_vec(),
+        )
+        .unwrap();
+        let mut entry = parser.get_entry(0).unwrap();
+        let attributes: Vec<_> = entry
+            .iter_attributes()
+            .map(Result::unwrap)
+            .filter_map(|attr| {
+                let timestamps = match attr.header.type_code {
+                    MftAttributeType::StandardInformation => si,
+                    MftAttributeType::FileName => filenames,
+                    _ => return None,
+                };
+                let ResidentialHeader::Resident(resident) = attr.header.residential_header else {
+                    panic!("timestamp attribute must be resident");
+                };
+                let offset = attr.header.start_offset as usize
+                    + usize::from(resident.data_offset)
+                    + if attr.header.type_code == MftAttributeType::FileName {
+                        8
+                    } else {
+                        0
+                    };
+                Some((offset, timestamps))
+            })
+            .collect();
+        assert!(attributes.len() >= 2);
+        for (offset, timestamps) in attributes {
+            for (index, seconds) in timestamps.into_iter().enumerate() {
+                let filetime = (11_644_473_600 + seconds) * 10_000_000;
+                let start = offset + index * 8;
+                entry.data[start..start + 8].copy_from_slice(&filetime.to_le_bytes());
+            }
+        }
+        (entry, parser)
+    }
+
+    #[test]
+    fn grouped_timestamps_serialize_all_matching_actions() {
+        let (entry, mut parser) =
+            entry_with_timestamps([1, 2, 3, 4], [1, 5, 2, 6]);
+        let rows = FlatMftEntryWithName::from_entry(&entry, &mut parser);
+        let actual: Vec<_> = rows
+            .iter()
+            .map(|row| {
+                let json = serde_json::to_value(row).unwrap();
+                (
+                    row.at_timestamp.unwrap().as_second(),
+                    json["Action"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect();
+
+        assert_eq!(
+            actual,
+            [
+                (2, "SI_M,FN_C".to_owned()),
+                (1, "SI_B,FN_B".to_owned()),
+                (3, "SI_C".to_owned()),
+                (4, "SI_A".to_owned()),
+                (5, "FN_M".to_owned()),
+                (6, "FN_A".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn all_equal_timestamps_include_all_actions() {
+        let (entry, mut parser) = entry_with_timestamps([1; 4], [1; 4]);
+        let rows = FlatMftEntryWithName::from_entry(&entry, &mut parser);
+
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].at_timestamp.unwrap().as_second(), 1);
+        assert_eq!(
+            rows[0].action,
+            "SI_M,SI_B,SI_C,SI_A,FN_M,FN_B,FN_C,FN_A"
+        );
+    }
+}
