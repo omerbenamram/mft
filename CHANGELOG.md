@@ -6,6 +6,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-05
+
+mft now reads more of an NTFS volume than `$MFT`: the USN change journal (`$J`), `INDX` index records with their slack, the boot sector, `$Secure:$SDS` and `$LogFile`. Each has an `mft_dump` mode. The one breaking change is four new `Error` variants. The release also fixes several wrong paths, timestamps and directory listings: see Fixed.
+
 ### Added
 - Parse the USN change journal (`$Extend\$UsnJrnl:$J`) in the new `mft::usn` module: `UsnJournal` reads an extracted `$J` and yields `UsnRecord`s (`USN_RECORD_V2`, `V3` and the range-tracking `V4`), skipping the zeros of the sparse start and page padding. A run of bytes that don't parse gives one `Error::InvalidUsnRecord` and reading carries on after it. All 305,198 records of the Narcos (Windows 10) `$J` parse, each with its USN equal to its offset in the stream.
 - Parse `INDX` index records, the nodes of a large index in `$INDEX_ALLOCATION`, in the new `mft::indx` module. `IndxRecord::entries` gives a record's `$FILE_NAME` entries, and `IndxRecord::slack_entries` recovers the old entries left in its slack space, including ones whose entry header was overwritten (they have no `mft_reference`). When a current entry is damaged, the entries after it are recovered as slack entries. An entry with the end flag ends the entries unless it says it has a key and is long enough to hold one (NTFS leaves an end entry's key length undefined), so a named entry with a stray end flag is still read, and the next entry starts on the 8-byte boundary after the one before, whatever that one's length says. `IndxFile` reads an extracted `$INDEX_ALLOCATION:$I30` stream. In the Narcos `C:\Windows` index, the slack holds every deleted name that The Sleuth Kit's `fls -d` lists, plus two it doesn't (a directory and a DOS name).
