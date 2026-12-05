@@ -4,9 +4,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
 ## [0.11.0] - 2026-12-05
 
-mft now reads more of an NTFS volume than `$MFT`: the USN change journal (`$J`), `INDX` index records with their slack, the boot sector, `$Secure:$SDS` and `$LogFile`, each with an `mft_dump` mode. The one breaking change is four new `Error` variants. The release also fixes paths, timestamps past the year 9999, `$INDEX_ROOT` entries and `mft_dump -e`.
+mft now reads more of an NTFS volume than `$MFT`: the USN change journal (`$J`), `INDX` index records with their slack, the boot sector, `$Secure:$SDS` and `$LogFile`. Each has an `mft_dump` mode. The one breaking change is four new `Error` variants. The release also fixes several wrong paths, timestamps and directory listings: see Fixed.
 
 ### Added
 - Parse the USN change journal (`$Extend\$UsnJrnl:$J`) in the new `mft::usn` module: `UsnJournal` reads an extracted `$J` and yields `UsnRecord`s (`USN_RECORD_V2`, `V3` and the range-tracking `V4`), skipping the zeros of the sparse start and page padding. A run of bytes that don't parse gives one `Error::InvalidUsnRecord` and reading carries on after it. All 305,198 records of the Narcos (Windows 10) `$J` parse, each with its USN equal to its offset in the stream.
