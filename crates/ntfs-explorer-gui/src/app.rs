@@ -139,7 +139,13 @@ pub fn app() -> Element {
             if id == menus::MENU_OPEN_SNAPSHOT {
                 spawn(async move {
                     let Some(handle) = rfd::AsyncFileDialog::new()
-                        .add_filter("Disk images", &["img", "dd", "raw", "e01", "aff"])
+                        .add_filter(
+                            "Disk images",
+                            &[
+                                "img", "dd", "raw", "e01", "s01", "ex01", "aff", "vmdk", "vhd",
+                                "avhd", "vhdx", "avhdx",
+                            ],
+                        )
                         .pick_file()
                         .await
                     else {

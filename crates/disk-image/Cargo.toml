@@ -1,0 +1,22 @@
+[package]
+name = "disk-image"
+description = "Opens a disk image of any format the workspace reads (raw, EWF, AFF, VMDK, VHD, VHDX), chosen by its content"
+repository = "https://github.com/omerbenamram/mft"
+license = "MIT/Apache-2.0"
+readme = "README.md"
+
+version = "0.1.0"
+authors = ["Omer Ben-Amram <omerbenamram@gmail.com>"]
+edition = "2024"
+rust-version = "1.90"
+
+[dependencies]
+forensic-image = { path = "../forensic-image" }
+aff = { path = "../aff" }
+ewf = { path = "../ewf" }
+vmdk = { path = "../vmdk" }
+vhdx = { path = "../vhdx" }
+
+[dev-dependencies]
+tempfile = "3.27"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }

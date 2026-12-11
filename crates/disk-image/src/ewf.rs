@@ -1,10 +1,10 @@
 //! EWF random-access reader.
 //!
 //! This module provides `EwfImage`, an implementation of `ReadAt` backed by the standalone `ewf`
-//! crate (extracted from this repository). This preserves the `ntfs::image::EwfImage` ergonomics
+//! crate (extracted from this repository). This keeps the API that `ntfs::image::EwfImage` had,
 //! while delegating all EWF parsing/IO to `ewf`.
 
-use crate::image::ReadAt;
+use crate::ReadAt;
 use std::io;
 use std::path::Path;
 

@@ -55,3 +55,11 @@ pub use backends::AffOpenOptions;
 pub use backends::{ContainerKind, Segment};
 pub use error::{Error, Result};
 pub use verify::{SignatureStatus, Verifier};
+
+/// Tells whether `head`, the first bytes of a file, start an AFF1 single-file container (its
+/// `AFF10\r\n\0` header).
+///
+/// AFM and AFD containers have no signature of their own and are not recognised here.
+pub fn probe(head: &[u8]) -> bool {
+    head.starts_with(format::AFF1_HEADER)
+}

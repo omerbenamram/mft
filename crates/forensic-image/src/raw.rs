@@ -1,12 +1,12 @@
-use crate::image::ReadAt;
 use std::fs::File;
 use std::io;
-use std::path::Path;
-
 #[cfg(unix)]
 use std::os::unix::fs::FileExt;
 #[cfg(windows)]
 use std::os::windows::fs::FileExt;
+use std::path::Path;
+
+use crate::ReadAt;
 
 #[cfg(unix)]
 fn file_read_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
@@ -18,6 +18,21 @@ fn file_read_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
     file.seek_read(buf, offset)
 }
 
+/// A raw (`dd`-style) image: a file whose bytes are the logical image.
+///
+/// Reads use positional IO (`pread` on Unix, `seek_read` on Windows), so one `RawImage` can be
+/// shared between threads.
+///
+/// ## Example
+///
+/// ```no_run
+/// use forensic_image::{RawImage, ReadAt};
+///
+/// let img = RawImage::open("disk.raw")?;
+/// let mut sector0 = [0u8; 512];
+/// img.read_exact_at(0, &mut sector0)?;
+/// # Ok::<(), std::io::Error>(())
+/// ```
 #[derive(Debug)]
 pub struct RawImage {
     file: File,
@@ -25,6 +40,7 @@ pub struct RawImage {
 }
 
 impl RawImage {
+    /// Opens `path` read-only. The image is as long as the file is when it is opened.
     pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
         let file = File::open(path)?;
         let len = file.metadata()?.len();

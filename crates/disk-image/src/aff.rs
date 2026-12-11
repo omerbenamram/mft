@@ -1,11 +1,11 @@
-use crate::image::ReadAt;
+use crate::ReadAt;
 use std::io;
 use std::path::Path;
 
 /// AFF (Advanced Forensic Format) image wrapper.
 ///
-/// This is a thin compatibility layer over the workspace `aff` crate so existing `ntfs` callers
-/// can continue using `ntfs::image::AffImage`.
+/// This is a thin compatibility layer over the workspace `aff` crate, which keeps the API that
+/// `ntfs::image::AffImage` had.
 #[derive(Debug, Clone)]
 pub struct AffImage {
     inner: ::aff::AffImage,
@@ -14,13 +14,13 @@ pub struct AffImage {
 impl AffImage {
     /// Opens an AFF-like container from a path.
     ///
-    /// Currently, `ntfs` selects the AFF backend by the `.aff` extension (see `image::Image::open`),
-    /// but the underlying `aff` crate also supports content sniffing.
+    /// [`Image::open`](crate::Image::open) picks this backend for a file that starts with the
+    /// AFF1 header, or that is named `.aff`.
     ///
     /// ## Example
     ///
     /// ```no_run
-    /// use ntfs::image::{AffImage, ReadAt};
+    /// use disk_image::{AffImage, ReadAt};
     ///
     /// let img = AffImage::open("disk.aff")?;
     /// let mut sector0 = [0u8; 512];
@@ -38,7 +38,7 @@ impl AffImage {
     /// ## Example
     ///
     /// ```no_run
-    /// use ntfs::image::AffImage;
+    /// use disk_image::AffImage;
     ///
     /// let img = AffImage::open("disk.aff")?;
     /// println!("{:?}", img.kind());
@@ -53,7 +53,7 @@ impl AffImage {
     /// ## Example
     ///
     /// ```no_run
-    /// use ntfs::image::AffImage;
+    /// use disk_image::AffImage;
     ///
     /// let img = AffImage::open("disk.aff")?;
     /// println!("pagesize={}", img.page_size());

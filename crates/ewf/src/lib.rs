@@ -27,3 +27,12 @@ pub use error::{Error, Result};
 pub use info::{EwfCompression, EwfFileFormat, EwfFormat, EwfInfo};
 pub use reader::{EwfReader, LefEntry, LefExtent, LefReader, VerifyOptions};
 pub use writer::{Ewf2CompressionMethod, Ewf2Writer, Ewf2WriterOptions, EwfWriter};
+
+/// Tells whether `head`, the first bytes of a file, start a segment file of a disk image: the
+/// EWF1 (`.E01`, `.S01`) or EWF2 (`.Ex01`) `EVF` signature.
+///
+/// Logical evidence files (`.L01`, `.Lx01`) are not disk images and are not recognised here.
+pub fn probe(head: &[u8]) -> bool {
+    head.starts_with(&ewf1::EWF1_EVF_SIGNATURE)
+        || head.starts_with(&ewf2::file_header::EWF2_EVF_SIGNATURE)
+}

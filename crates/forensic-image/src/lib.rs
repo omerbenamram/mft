@@ -5,11 +5,19 @@
 //! This crate defines a minimal random-access API (`ReadAt`) that higher-level parsers can
 //! depend on without committing to a specific container format.
 //!
+//! It also holds what the image readers share:
+//!
+//! - [`RawImage`], a plain file read as an image;
+//! - [`Error`], the error type of the VMDK, VHD and VHDX readers;
+//! - [`linked`]: finding and checking the files an image names by path, such as the parent of a
+//!   differencing disk, and opening a chain of such parents.
+//!
 //! ## Design goals
 //!
 //! - **Small API surface**: only what most parsers need (length + random reads).
 //! - **No `unsafe`**: implementations can be fully safe Rust.
-//! - **Format-agnostic**: no NTFS/EWF/AFF-specific behavior in this crate.
+//! - **Format-agnostic**: nothing here knows a container format or a file system. The readers
+//!   of each format live in crates of their own.
 //!
 //! ## Example
 //!
@@ -29,7 +37,14 @@
 // Makes the Rust examples of README.md doc tests of this crate.
 #![cfg_attr(doctest, doc = include_str!("../README.md"))]
 
+mod error;
+pub mod linked;
+mod raw;
+
 use std::io;
+
+pub use error::{Error, Result};
+pub use raw::RawImage;
 
 /// Random-access reading over an image-like source.
 ///

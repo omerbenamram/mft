@@ -1,0 +1,20 @@
+[package]
+name = "vmdk"
+description = "Read-only reader for VMware virtual disks (VMDK)"
+repository = "https://github.com/omerbenamram/mft"
+license = "MIT/Apache-2.0"
+readme = "README.md"
+
+version = "0.1.0"
+authors = ["Omer Ben-Amram <omerbenamram@gmail.com>"]
+edition = "2024"
+rust-version = "1.90"
+
+[dependencies]
+forensic-image = { path = "../forensic-image" }
+log = "0.4"
+lru = "0.19.0"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+
+[dev-dependencies]
+tempfile = "3.27"

@@ -6,6 +6,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- The workspace's `ntfs` tools (`ntfs-info`, `ntfs-mount`) and the NTFS explorer GUI open VMware VMDK disks (flat, sparse, `streamOptimized` and snapshots) and Hyper-V VHDX and VHD disks (fixed, dynamic and differencing, with a VHDX log replayed in memory), read by the new `vmdk` and `vhdx` crates. `Image::open` moved to the new `disk-image` crate, which `ntfs::image` re-exports.
+
+### Changed
+- `Image::open` in the workspace's `ntfs` crate chooses the format by the file's content, and by the extension only when no signature matches. An EWF or AFF image under another name, or a fixed VHD named `.img`, used to be read as raw bytes (the VHD with its 512-byte footer at the end); it is now read as its format.
+
 ## [0.11.0] - 2026-12-05
 
 mft now reads more of an NTFS volume than `$MFT`: the USN change journal (`$J`), `INDX` index records with their slack, the boot sector, `$Secure:$SDS` and `$LogFile`. Each has an `mft_dump` mode. The one breaking change is four new `Error` variants. The release also fixes several wrong paths, timestamps and directory listings: see Fixed.
