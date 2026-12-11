@@ -1,13 +1,12 @@
 //! Finding the `.evtx` files of an NTFS volume through its MFT: allocated ones, and deleted ones
 //! whose MFT record still holds their data runs.
 
-use std::io::BufReader;
 use std::ops::Range;
 use std::sync::Arc;
 
-use forensic_image::{ReadAt, ReadAtCursor};
+use forensic_image::ReadAt;
 use log::{debug, warn};
-use mft::attribute::data_run::RunType;
+use mft::attribute::data_run::{DataRun, RunType};
 use mft::attribute::header::ResidentialHeader;
 use mft::attribute::{AttributeDataFlags, MftAttributeType};
 use mft::{MftEntry, MftParser};
@@ -17,9 +16,6 @@ use serde::Serialize;
 /// MFT record numbers of the metafiles read here.
 const MFT_RECORD: u64 = 0;
 const BITMAP_RECORD: u64 = 6;
-/// How many bytes of `$Bitmap` are read to check one deleted file's clusters: 16 MiB, which
-/// covers 2^27 clusters (512 GiB with 4 KiB clusters). The rest is reported as not checked.
-const MAX_BITMAP_BYTES_PER_FILE: u64 = 16 << 20;
 
 /// One `.evtx` file that an MFT names, and what was done with it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -48,6 +44,10 @@ pub struct FileReport {
     /// How many of those clusters lie past the end of the volume, which the boot sector gives:
     /// they read as nothing. Not 0 only for a damaged or crafted MFT record.
     pub clusters_past_volume_end: u64,
+    /// How many clusters of its data no MFT record that still belongs to it maps: the
+    /// extension record that mapped them was reused by another file, or can't be read. They
+    /// read as zeros. Not 0 mostly for deleted files.
+    pub clusters_missing: u64,
     /// Whether it was given to the rebuild, and if not, why.
     #[serde(flatten)]
     pub read: FileRead,
@@ -65,8 +65,9 @@ pub enum FileState {
         /// How many of its clusters `$Bitmap` marks in use now, which another file has taken
         /// since. `None` when `$Bitmap` can't be read.
         clusters_now_in_use: Option<u64>,
-        /// How many of its clusters were not looked up in `$Bitmap`: past its end, or past the
-        /// 16 MiB of it that are read for one file.
+        /// How many of its clusters were not looked up in `$Bitmap`: past its end, past the end
+        /// of the volume or of the image, past the first 256 MiB of it (2^31 clusters), or in
+        /// a part of it that can't be read.
         clusters_not_checked: u64,
     },
 }
@@ -184,6 +185,9 @@ pub(crate) struct FoundFile {
 pub(crate) struct Scan {
     pub files: Vec<FoundFile>,
     pub records_scanned: u64,
+    /// Records that the size of `$MFT` states past what its data runs map, or past the end of
+    /// the image, which were not looked at.
+    pub records_not_scanned: u64,
     pub unreadable_records: u64,
     /// `.evtx` files past the limit on files, which were not looked at.
     pub files_over_limit: u64,
@@ -198,16 +202,31 @@ pub(crate) fn scan(
 ) -> Result<Scan, ntfs::ntfs::Error> {
     let fs = FileSystem::new(volume.clone());
     let mft_stream = fs.open_file_default_stream_read_at(MFT_RECORD)?;
-    // The size that the `$MFT` record states is an on-disk field: read no more records than the
-    // image can hold.
+    // The size that the `$MFT` record states is an on-disk field: read no more records than its
+    // runs map and the image holds.
     let entry_size = u64::from(volume.header.mft_entry_size);
-    let mft_len = mft_stream
-        .len()
-        .min(volume.mft_record_capacity().saturating_mul(entry_size));
+    let stated_records = mft_stream.len() / entry_size;
+    let records = stated_records.min(volume.mft_record_capacity());
     let mut parser = MftParser::from_read_seek(
-        BufReader::with_capacity(256 * 1024, ReadAtCursor::new(mft_stream)),
-        Some(mft_len),
+        MftReader::new(Arc::clone(&mft_stream)),
+        Some(records * entry_size),
     )?;
+    // The parser takes its record size from record 0, and the file system from the boot
+    // sector; if they differed, record N of the parser would be another record of the file
+    // system. The parser's is a power of two, so when the boot sector's is too, the record
+    // counts differ exactly when the sizes do.
+    if !entry_size.is_power_of_two() || parser.get_entry_count() != records {
+        let record_0 = match volume.read_mft_entry(MFT_RECORD) {
+            Ok(entry) => format!("{} bytes", entry.header.total_entry_size),
+            Err(_) => "another size".to_string(),
+        };
+        return Err(ntfs::ntfs::Error::InvalidData {
+            message: format!(
+                "MFT record 0 says MFT records are {record_0}, the boot sector says \
+                 {entry_size} bytes: the MFT would be read as other records than NTFS has"
+            ),
+        });
+    }
     let bitmap = match fs.open_file_default_stream_read_at(BITMAP_RECORD) {
         Ok(bitmap) => Some(bitmap),
         Err(err) => {
@@ -215,14 +234,16 @@ pub(crate) fn scan(
             None
         }
     };
+    let mut cluster_bitmap = LazyBitmap::new(volume, bitmap);
 
     let mut scan = Scan {
         files: Vec::new(),
         records_scanned: 0,
+        records_not_scanned: stated_records - records,
         unreadable_records: 0,
         files_over_limit: 0,
     };
-    for number in 0..parser.get_entry_count() {
+    for number in 0..records {
         scan.records_scanned += 1;
         let entry = match parser.get_entry(number) {
             Ok(entry) => entry,
@@ -252,18 +273,93 @@ pub(crate) fn scan(
             .get_full_path_for_name(&entry, &name)
             .to_string_lossy()
             .into_owned();
+        // Only the extension records that still point back at this record, with its sequence
+        // number and allocation state: those its attribute list names may have been reused.
         let extensions = parser.get_extension_entries(&entry);
         scan.files.push(read_file(
             volume_index,
             volume,
             &fs,
-            bitmap.as_deref(),
-            &entry,
-            &extensions,
+            &mut cluster_bitmap,
+            entry,
+            extensions,
             path,
         ));
     }
     Ok(scan)
+}
+
+/// How many bytes of `$MFT` [`MftReader`] reads at once.
+const MFT_READ_SIZE: usize = 256 * 1024;
+
+/// Reads `$MFT` for the parser in large pieces. When a piece can't be read (a bad sector in
+/// it), it reads only what the parser asked for, so that one unreadable spot costs only the
+/// records in it.
+struct MftReader {
+    inner: Arc<dyn ReadAt>,
+    position: u64,
+    buffer: Vec<u8>,
+    /// Where in `$MFT` the buffer starts.
+    buffer_start: u64,
+}
+
+impl MftReader {
+    fn new(inner: Arc<dyn ReadAt>) -> Self {
+        MftReader {
+            inner,
+            position: 0,
+            buffer: Vec::new(),
+            buffer_start: 0,
+        }
+    }
+}
+
+impl std::io::Read for MftReader {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        let len = self.inner.len();
+        if out.is_empty() || self.position >= len {
+            return Ok(0);
+        }
+        let buffered = self.buffer_start..self.buffer_start + self.buffer.len() as u64;
+        if !buffered.contains(&self.position) {
+            let size = (len - self.position).min(MFT_READ_SIZE as u64) as usize;
+            self.buffer.resize(size, 0);
+            if self
+                .inner
+                .read_exact_at(self.position, &mut self.buffer)
+                .is_err()
+            {
+                self.buffer.clear();
+                let n = (len - self.position).min(out.len() as u64) as usize;
+                self.inner.read_exact_at(self.position, &mut out[..n])?;
+                self.position += n as u64;
+                return Ok(n);
+            }
+            self.buffer_start = self.position;
+        }
+        let at = (self.position - self.buffer_start) as usize;
+        let n = (self.buffer.len() - at).min(out.len());
+        out[..n].copy_from_slice(&self.buffer[at..at + n]);
+        self.position += n as u64;
+        Ok(n)
+    }
+}
+
+impl std::io::Seek for MftReader {
+    fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
+        let position = match to {
+            std::io::SeekFrom::Start(n) => Some(n),
+            std::io::SeekFrom::End(n) => self.inner.len().checked_add_signed(n),
+            std::io::SeekFrom::Current(n) => self.position.checked_add_signed(n),
+        };
+        self.position = position.ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "seek before the start of $MFT",
+            )
+        })?;
+        Ok(self.position)
+    }
 }
 
 /// Whether a file name ends in `.evtx`, in any case.
@@ -278,20 +374,44 @@ fn read_file(
     volume_index: usize,
     volume: &Volume,
     fs: &FileSystem,
-    bitmap: Option<&dyn ReadAt>,
-    entry: &MftEntry,
-    extensions: &[MftEntry],
+    bitmap: &mut LazyBitmap,
+    entry: MftEntry,
+    extensions: Vec<MftEntry>,
     path: String,
 ) -> FoundFile {
     let record = entry.header.record_number;
-    let layout = DataLayout::of(entry, extensions);
+    let sequence = entry.header.sequence;
+    let allocated = entry.is_allocated();
+    let records: Vec<MftEntry> = std::iter::once(entry).chain(extensions).collect();
+    let mut layout = DataLayout::of(&records);
 
-    let state = if entry.is_allocated() {
+    // The stream and the clusters reported come from the same records.
+    let mut clusters_missing = 0;
+    let stream = if !layout.has_data {
+        Err(NotRead::NoData)
+    } else if layout.resident {
+        Err(NotRead::ResidentData)
+    } else if fs.is_entry_efs_encrypted(record).unwrap_or(false) {
+        Err(NotRead::EfsEncrypted)
+    } else {
+        match fs.open_data_stream_from_records(&records, "") {
+            Ok(stream) => {
+                layout.runs = lcn_ranges(&stream.runs);
+                clusters_missing = stream.missing_clusters;
+                Ok(stream.reader)
+            }
+            Err(err) => Err(NotRead::CannotOpen {
+                error: err.to_string(),
+            }),
+        }
+    };
+
+    let state = if allocated {
         FileState::Allocated
     } else {
-        let (clusters_now_in_use, clusters_not_checked) = match bitmap {
+        let (clusters_now_in_use, clusters_not_checked) = match bitmap.get() {
             Some(bitmap) => {
-                let (in_use, unchecked) = clusters_in_use(bitmap, &layout.runs);
+                let (in_use, unchecked) = bitmap.clusters_in_use(&layout.runs);
                 (Some(in_use), unchecked)
             }
             None => (None, layout.clusters()),
@@ -318,22 +438,10 @@ fn read_file(
         })
         .collect();
 
-    let stream = if !layout.has_data {
-        Err(NotRead::NoData)
-    } else if layout.resident {
-        Err(NotRead::ResidentData)
-    } else if fs.is_entry_efs_encrypted(record).unwrap_or(false) {
-        Err(NotRead::EfsEncrypted)
-    } else {
-        fs.open_file_default_stream_read_at(record)
-            .map_err(|err| NotRead::CannotOpen {
-                error: err.to_string(),
-            })
-    };
     let report = FileReport {
         volume: volume_index,
         record,
-        sequence: entry.header.sequence,
+        sequence,
         path,
         state,
         size: layout.size,
@@ -341,6 +449,7 @@ fn read_file(
         fragments: layout.fragments(),
         clusters: layout.clusters(),
         clusters_past_volume_end,
+        clusters_missing,
         // Set once the files given to the rebuild are known.
         read: FileRead::NotRead {
             reason: stream.as_ref().err().cloned().unwrap_or(NotRead::ByteLimit),
@@ -353,6 +462,14 @@ fn read_file(
     }
 }
 
+/// The stored clusters of `runs`, as LCN ranges.
+fn lcn_ranges(runs: &[DataRun]) -> Vec<Range<u64>> {
+    runs.iter()
+        .filter(|run| run.run_type == RunType::Standard)
+        .filter_map(|run| Some(run.lcn_offset..run.lcn_offset.checked_add(run.lcn_length)?))
+        .collect()
+}
+
 /// What the unnamed `$DATA` attribute of a file says about how it is stored.
 #[derive(Debug, Default)]
 struct DataLayout {
@@ -361,14 +478,16 @@ struct DataLayout {
     size: u64,
     compressed: bool,
     sparse: bool,
-    /// Runs of stored clusters, as LCN ranges.
+    /// Runs of stored clusters, as LCN ranges. When the file's data opens, they are the runs
+    /// it is read from.
     runs: Vec<Range<u64>>,
 }
 
 impl DataLayout {
-    fn of(entry: &MftEntry, extensions: &[MftEntry]) -> Self {
+    /// The layout that `records`, a base record and its extension records, give.
+    fn of(records: &[MftEntry]) -> Self {
         let mut layout = DataLayout::default();
-        for record in std::iter::once(entry).chain(extensions) {
+        for record in records {
             for attr in record
                 .iter_attributes_matching(Some(vec![MftAttributeType::DATA]))
                 .filter_map(Result::ok)
@@ -389,13 +508,8 @@ impl DataLayout {
                                 || nr.unit_compression_size > 0;
                             layout.sparse = flags.contains(AttributeDataFlags::SPARSE);
                         }
-                        let runs = attr.data.as_data_runs().map(|r| r.data_runs.as_slice());
-                        for run in runs.unwrap_or_default() {
-                            if run.run_type == RunType::Standard
-                                && let Some(end) = run.lcn_offset.checked_add(run.lcn_length)
-                            {
-                                layout.runs.push(run.lcn_offset..end);
-                            }
+                        if let Some(runs) = attr.data.as_data_runs() {
+                            layout.runs.extend(lcn_ranges(&runs.data_runs));
                         }
                     }
                 }
@@ -435,42 +549,458 @@ impl DataLayout {
     }
 }
 
-/// How many clusters of `runs` `$Bitmap` marks in use, and how many were not checked (past the
-/// end of `$Bitmap`, or past what is read for one file).
-fn clusters_in_use(bitmap: &dyn ReadAt, runs: &[Range<u64>]) -> (u64, u64) {
-    let mut in_use = 0u64;
-    let mut unchecked = 0u64;
-    let mut budget = MAX_BITMAP_BYTES_PER_FILE;
-    let mut bytes = Vec::new();
-    for run in runs {
-        let first_byte = run.start / 8;
-        let end_byte = run.end.div_ceil(8).min(bitmap.len());
-        let len = end_byte.saturating_sub(first_byte);
-        if len == 0 || len > budget {
-            unchecked = unchecked.saturating_add(run.end - run.start);
-            continue;
+/// `$Bitmap` of a volume, read the first time a deleted file needs it.
+struct LazyBitmap {
+    stream: Option<Arc<dyn ReadAt>>,
+    /// How many clusters it is read for.
+    clusters: u64,
+    read: Option<ClusterBitmap>,
+}
+
+impl LazyBitmap {
+    fn new(volume: &Volume, stream: Option<Arc<dyn ReadAt>>) -> Self {
+        // Clusters past the end of the volume or of the image hold nothing to read, so their
+        // bits are not needed.
+        let cluster_size = u64::from(volume.header.cluster_size).max(1);
+        let clusters = (volume.header.volume_size_bytes() / cluster_size)
+            .min(volume.image_len() / cluster_size);
+        LazyBitmap {
+            stream,
+            clusters,
+            read: None,
         }
-        budget -= len;
-        bytes.resize(len as usize, 0);
-        if bitmap.read_exact_at(first_byte, &mut bytes).is_err() {
-            unchecked = unchecked.saturating_add(run.end - run.start);
-            continue;
-        }
-        let checked_end = run.end.min(end_byte * 8);
-        for cluster in run.start..checked_end {
-            let byte = bytes[(cluster / 8 - first_byte) as usize];
-            if byte & (1 << (cluster % 8)) != 0 {
-                in_use += 1;
+    }
+
+    /// The bitmap, or `None` when `$Bitmap` can't be opened.
+    fn get(&mut self) -> Option<&ClusterBitmap> {
+        let stream = self.stream.as_deref()?;
+        Some(
+            self.read
+                .get_or_insert_with(|| ClusterBitmap::read(stream, self.clusters)),
+        )
+    }
+}
+
+/// The most bytes of `$Bitmap` read: 256 MiB, which covers 2^31 clusters (8 TiB with 4 KiB
+/// clusters). Clusters past it count as not checked.
+const MAX_BITMAP_BYTES: u64 = 256 << 20;
+/// `$Bitmap` is counted, and read when a larger read fails, in blocks of this many bytes.
+const BITMAP_BLOCK: usize = 4096;
+const BITMAP_BLOCK_BITS: u64 = BITMAP_BLOCK as u64 * 8;
+/// How many blocks are read at once.
+const BITMAP_BLOCKS_PER_READ: usize = 256;
+
+/// `$Bitmap`, read once, with running counts for each block, so that the clusters of a run are
+/// counted in a time that does not grow with the run's length.
+struct ClusterBitmap {
+    bytes: Vec<u8>,
+    /// Whether each block could be read. An unreadable block reads as zeros here, and its
+    /// clusters count as not checked.
+    readable: Vec<bool>,
+    /// For each block, and one past the last: set bits in readable blocks before it.
+    ones_before: Vec<u64>,
+    /// For each block, and one past the last: bits of unreadable blocks before it.
+    unreadable_before: Vec<u64>,
+}
+
+impl ClusterBitmap {
+    /// Reads the bits of `bitmap` for clusters 0 to `clusters`, at most [`MAX_BITMAP_BYTES`].
+    fn read(bitmap: &dyn ReadAt, clusters: u64) -> Self {
+        let len = bitmap.len().min(clusters.div_ceil(8)).min(MAX_BITMAP_BYTES) as usize;
+        let mut bytes = vec![0u8; len];
+        let mut readable = vec![true; len.div_ceil(BITMAP_BLOCK)];
+        for (piece_index, piece) in bytes
+            .chunks_mut(BITMAP_BLOCK * BITMAP_BLOCKS_PER_READ)
+            .enumerate()
+        {
+            let piece_start = piece_index * BITMAP_BLOCK * BITMAP_BLOCKS_PER_READ;
+            if bitmap.read_exact_at(piece_start as u64, piece).is_ok() {
+                continue;
+            }
+            for (block_index, block) in piece.chunks_mut(BITMAP_BLOCK).enumerate() {
+                let start = piece_start + block_index * BITMAP_BLOCK;
+                if bitmap.read_exact_at(start as u64, block).is_err() {
+                    block.fill(0);
+                    readable[start / BITMAP_BLOCK] = false;
+                }
             }
         }
-        unchecked = unchecked.saturating_add(run.end - checked_end);
+        if readable.contains(&false) {
+            warn!("parts of $Bitmap can't be read: the clusters they cover are not checked");
+        }
+
+        let mut ones_before = Vec::with_capacity(readable.len() + 1);
+        let mut unreadable_before = Vec::with_capacity(readable.len() + 1);
+        let (mut ones, mut unreadable) = (0u64, 0u64);
+        for (block, &ok) in bytes.chunks(BITMAP_BLOCK).zip(&readable) {
+            ones_before.push(ones);
+            unreadable_before.push(unreadable);
+            if ok {
+                ones += count_ones(block);
+            } else {
+                unreadable += block.len() as u64 * 8;
+            }
+        }
+        ones_before.push(ones);
+        unreadable_before.push(unreadable);
+        ClusterBitmap {
+            bytes,
+            readable,
+            ones_before,
+            unreadable_before,
+        }
     }
-    (in_use, unchecked)
+
+    /// How many clusters the bitmap covers.
+    fn bits(&self) -> u64 {
+        self.bytes.len() as u64 * 8
+    }
+
+    /// Of the clusters before `cluster`: how many are set in readable blocks, and how many are
+    /// in unreadable blocks.
+    fn before(&self, cluster: u64) -> (u64, u64) {
+        let cluster = cluster.min(self.bits());
+        let block = (cluster / BITMAP_BLOCK_BITS) as usize;
+        let within = cluster % BITMAP_BLOCK_BITS;
+        let (mut ones, mut unreadable) = (self.ones_before[block], self.unreadable_before[block]);
+        if within > 0 {
+            if self.readable[block] {
+                let start = block * BITMAP_BLOCK;
+                let full = (within / 8) as usize;
+                ones += count_ones(&self.bytes[start..start + full]);
+                let rest = within % 8;
+                if rest > 0 {
+                    let mask = (1u8 << rest) - 1;
+                    ones += u64::from((self.bytes[start + full] & mask).count_ones());
+                }
+            } else {
+                unreadable += within;
+            }
+        }
+        (ones, unreadable)
+    }
+
+    /// How many clusters of `runs` are marked in use, and how many were not checked: past the
+    /// end of the bitmap, or in a part of it that can't be read.
+    fn clusters_in_use(&self, runs: &[Range<u64>]) -> (u64, u64) {
+        let bits = self.bits();
+        let mut in_use = 0u64;
+        let mut unchecked = 0u64;
+        for run in runs {
+            let (ones_start, unreadable_start) = self.before(run.start);
+            let (ones_end, unreadable_end) = self.before(run.end);
+            let covered = run.end.min(bits) - run.start.min(bits);
+            in_use = in_use.saturating_add(ones_end - ones_start);
+            unchecked = unchecked
+                .saturating_add(unreadable_end - unreadable_start)
+                .saturating_add(run.end - run.start - covered);
+        }
+        (in_use, unchecked)
+    }
+}
+
+/// The set bits of `bytes`.
+fn count_ones(bytes: &[u8]) -> u64 {
+    let (words, rest) = bytes.as_chunks::<8>();
+    let ones: u64 = words
+        .iter()
+        .map(|w| u64::from(u64::from_le_bytes(*w).count_ones()))
+        .sum();
+    ones + rest.iter().map(|b| u64::from(b.count_ones())).sum::<u64>()
 }
 
 #[cfg(test)]
+// The runs of a file are a list of ranges, and the tests give lists of one.
+#[allow(clippy::single_range_in_vec_init)]
 mod tests {
     use super::*;
+    use crate::synth::{
+        ATTR_ATTRIBUTE_LIST, ATTR_DATA, ATTR_FILE_NAME, CLUSTER_SIZE, MFT_LCN, MFT_RECORD_SIZE,
+        MemImage, NonResident, Record, Run, SynthVolume, attribute_list_entry, file_name_value,
+        pad_to_cluster, resident_attr, text,
+    };
+    use std::time::{Duration, Instant};
+
+    /// A record named `name` in the root directory, in use or deleted.
+    fn named(name: &str, in_use: bool) -> Record {
+        Record {
+            flags: u16::from(in_use),
+            ..Record::file()
+        }
+        .attr(resident_attr(
+            ATTR_FILE_NAME,
+            "",
+            0,
+            &file_name_value(5, name),
+        ))
+    }
+
+    fn scan_image(image: Arc<dyn ReadAt>) -> Result<Scan, ntfs::ntfs::Error> {
+        let volume = Volume::open(image, 0)?;
+        scan(0, &volume, usize::MAX)
+    }
+
+    fn read_all(stream: &Result<Arc<dyn ReadAt>, NotRead>) -> Vec<u8> {
+        let stream = stream.as_ref().expect("the file is read");
+        let mut out = vec![0u8; stream.len() as usize];
+        stream.read_exact_at(0, &mut out).unwrap();
+        out
+    }
+
+    #[test]
+    fn mft_records_that_the_mft_size_states_past_its_runs_are_reported_as_not_scanned() {
+        let mut volume = SynthVolume::new(256, 32);
+        // Record 0 says the MFT holds 64 records; its runs map 32.
+        volume.set_record(
+            0,
+            Record::file().attr(
+                NonResident::data(
+                    1,
+                    64 * MFT_RECORD_SIZE as u64,
+                    &[Run::Data {
+                        lcn: MFT_LCN as i64,
+                        len: 64,
+                    }],
+                )
+                .build(),
+            ),
+        );
+        let scan = scan_image(Arc::new(MemImage(volume.into_image()))).unwrap();
+        assert_eq!(scan.records_scanned, 32);
+        assert_eq!(scan.records_not_scanned, 32);
+    }
+
+    #[test]
+    fn files_in_mft_records_past_the_first_mft_extent_are_found() {
+        // `$MFT` in two extents, the second named by its attribute list, as on a volume whose
+        // MFT grew in pieces.
+        let mut volume = SynthVolume::new(400, 64);
+        let mut list = Vec::new();
+        list.extend(attribute_list_entry(ATTR_DATA, "", 0, 0, 1));
+        list.extend(attribute_list_entry(ATTR_DATA, "", 32, 1, 1));
+        volume.set_record(
+            0,
+            Record::file()
+                .attr(resident_attr(ATTR_ATTRIBUTE_LIST, "", 2, &list))
+                .attr(
+                    NonResident {
+                        allocated_size: 64 * MFT_RECORD_SIZE as u64,
+                        ..NonResident::data(
+                            1,
+                            64 * MFT_RECORD_SIZE as u64,
+                            &[Run::Data {
+                                lcn: MFT_LCN as i64,
+                                len: 32,
+                            }],
+                        )
+                    }
+                    .build(),
+                ),
+        );
+        volume.set_record(
+            1,
+            Record::extension_of(0).attr(
+                NonResident {
+                    vcn_first: 32,
+                    vcn_last: 127,
+                    ..NonResident::data(
+                        1,
+                        0,
+                        &[Run::Data {
+                            lcn: (MFT_LCN + 32) as i64,
+                            len: 96,
+                        }],
+                    )
+                }
+                .build(),
+            ),
+        );
+        volume.set_record(
+            40,
+            named("Far.evtx", true).attr(resident_attr(ATTR_DATA, "", 1, b"x")),
+        );
+        let scan = scan_image(Arc::new(MemImage(volume.into_image()))).unwrap();
+        assert_eq!(scan.records_scanned, 64);
+        assert_eq!(scan.records_not_scanned, 0);
+        assert_eq!(scan.files.len(), 1);
+        assert_eq!(scan.files[0].report.record, 40);
+    }
+
+    #[test]
+    fn deleted_file_does_not_take_the_clusters_of_a_reused_extension_record() {
+        const BASE: u64 = 20;
+        const REUSED: u64 = 21;
+        let mut volume = SynthVolume::new(256, 32);
+        let free = volume.first_free_lcn();
+        let content = text(8 * CLUSTER_SIZE - 100, "deleted-log");
+        let stored = pad_to_cluster(content.clone());
+        volume.write_clusters(free + 10, &stored[..4 * CLUSTER_SIZE]);
+        let other = text(4 * CLUSTER_SIZE, "OTHER FILE");
+        volume.write_clusters(free + 60, &other);
+
+        // The deleted log's attribute list still names record 21 for VCNs 4-7, but record 21
+        // now belongs to another file, whose `$DATA` has the instance the list names.
+        let mut list = Vec::new();
+        list.extend(attribute_list_entry(ATTR_DATA, "", 0, BASE, 1));
+        list.extend(attribute_list_entry(ATTR_DATA, "", 4, REUSED, 1));
+        volume.set_record(
+            BASE,
+            named("Old.evtx", false)
+                .attr(resident_attr(ATTR_ATTRIBUTE_LIST, "", 2, &list))
+                .attr(
+                    NonResident {
+                        vcn_last: 3,
+                        allocated_size: stored.len() as u64,
+                        ..NonResident::data(
+                            1,
+                            content.len() as u64,
+                            &[Run::Data {
+                                lcn: (free + 10) as i64,
+                                len: 4,
+                            }],
+                        )
+                    }
+                    .build(),
+                ),
+        );
+        volume.set_record(
+            REUSED,
+            named("other.txt", true).attr(
+                NonResident::data(
+                    1,
+                    other.len() as u64,
+                    &[Run::Data {
+                        lcn: (free + 60) as i64,
+                        len: 4,
+                    }],
+                )
+                .build(),
+            ),
+        );
+
+        let scan = scan_image(Arc::new(MemImage(volume.into_image()))).unwrap();
+        assert_eq!(scan.files.len(), 1);
+        let file = &scan.files[0];
+        let read = read_all(&file.stream);
+        assert_eq!(read.len(), content.len());
+        assert_eq!(read[..4 * CLUSTER_SIZE], content[..4 * CLUSTER_SIZE]);
+        assert!(
+            read[4 * CLUSTER_SIZE..].iter().all(|&b| b == 0),
+            "the other file's clusters were read as part of the log"
+        );
+        assert_eq!(file.report.clusters, 4);
+        assert_eq!(file.report.clusters_missing, 4);
+        assert_eq!(file.extents.len(), 1);
+    }
+
+    /// Fails every read that touches `bad`.
+    struct BadSpot {
+        inner: MemImage,
+        bad: Range<u64>,
+    }
+
+    impl ReadAt for BadSpot {
+        fn len(&self) -> u64 {
+            self.inner.len()
+        }
+
+        fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+            if offset < self.bad.end && self.bad.start < offset + buf.len() as u64 {
+                return Err(std::io::Error::other("bad sector"));
+            }
+            self.inner.read_exact_at(offset, buf)
+        }
+    }
+
+    #[test]
+    fn one_unreadable_sector_in_the_mft_makes_one_record_unreadable() {
+        let mut volume = SynthVolume::new(256, 32);
+        for record in 20..31 {
+            volume.set_record(
+                record,
+                named(&format!("{record}.evtx"), true).attr(resident_attr(ATTR_DATA, "", 1, b"x")),
+            );
+        }
+        // The second sector of record 25.
+        let bad = MFT_LCN * CLUSTER_SIZE as u64 + 25 * MFT_RECORD_SIZE as u64 + 512;
+        let image = BadSpot {
+            inner: MemImage(volume.into_image()),
+            bad: bad..bad + 512,
+        };
+        let scan = scan_image(Arc::new(image)).unwrap();
+        assert_eq!(scan.unreadable_records, 1);
+        let records: Vec<u64> = scan.files.iter().map(|f| f.report.record).collect();
+        assert_eq!(records, [20, 21, 22, 23, 24, 26, 27, 28, 29, 30]);
+    }
+
+    #[test]
+    fn mft_record_size_that_differs_from_the_boot_sector_fails_the_volume() {
+        let mut image = SynthVolume::new(256, 32).into_image();
+        // Record 0 says records are 4096 bytes; the boot sector says 1024.
+        let at = MFT_LCN as usize * CLUSTER_SIZE + 0x1c;
+        image[at..at + 4].copy_from_slice(&4096u32.to_le_bytes());
+        let err = scan_image(Arc::new(MemImage(image)))
+            .err()
+            .expect("the scan fails");
+        let message = err.to_string();
+        assert!(
+            message.contains("4096") && message.contains("1024"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn many_deleted_files_over_a_huge_bitmap_are_checked_fast() {
+        const FILES: u64 = 200;
+        let mut volume = SynthVolume::new(1024, 256);
+        // `$Bitmap` states 2^61 bytes, all sparse.
+        volume.set_record(
+            BITMAP_RECORD,
+            named("$Bitmap", true).attr(
+                NonResident {
+                    allocated_size: 1 << 61,
+                    ..NonResident::data(1, 1 << 61, &[Run::Sparse { len: 1 << 52 }])
+                }
+                .build(),
+            ),
+        );
+        // Each deleted file says it spans nearly 2^27 clusters: 16 MiB of `$Bitmap`.
+        const CLUSTERS: u64 = (1 << 27) - 16;
+        for record in 20..20 + FILES {
+            volume.set_record(
+                record,
+                named(&format!("{record}.evtx"), false).attr(
+                    NonResident::data(
+                        1,
+                        1 << 36,
+                        &[Run::Data {
+                            lcn: 1,
+                            len: CLUSTERS,
+                        }],
+                    )
+                    .build(),
+                ),
+            );
+        }
+        let started = Instant::now();
+        let scan = scan_image(Arc::new(MemImage(volume.into_image()))).unwrap();
+        let took = started.elapsed();
+        assert_eq!(scan.files.len() as u64, FILES);
+        assert!(took < Duration::from_secs(10), "took {took:?}");
+        for file in &scan.files {
+            let FileState::Deleted {
+                clusters_now_in_use,
+                clusters_not_checked,
+            } = file.report.state
+            else {
+                panic!("not deleted");
+            };
+            assert_eq!(clusters_now_in_use, Some(0));
+            // The bitmap only needs to cover the clusters in the image: 1023 of them, from
+            // cluster 1.
+            assert_eq!(clusters_not_checked, CLUSTERS - 1023);
+        }
+    }
 
     #[test]
     fn evtx_names_match_in_any_case_only_at_the_end() {
@@ -510,15 +1040,68 @@ mod tests {
         }
     }
 
+    /// A `$Bitmap` that states `len` bytes, all zero.
+    struct Zeros(u64);
+
+    impl ReadAt for Zeros {
+        fn len(&self) -> u64 {
+            self.0
+        }
+
+        fn read_exact_at(&self, _offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+            buf.fill(0);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn run_that_ends_near_the_largest_cluster_number_does_not_overflow() {
+        let bitmap = ClusterBitmap::read(&Zeros(1 << 62), u64::MAX);
+        assert_eq!(bitmap.bits(), MAX_BITMAP_BYTES * 8);
+        assert_eq!(bitmap.clusters_in_use(&[u64::MAX - 16..u64::MAX]), (0, 16));
+    }
+
     #[test]
     fn clusters_in_use_counts_set_bits_and_what_is_past_the_bitmap() {
         // Clusters 3, 8 and 9 are in use; the bitmap covers 16 clusters.
-        let bitmap = Mem(vec![0b0000_1000, 0b0000_0011]);
-        assert_eq!(clusters_in_use(&bitmap, &[0..10, 10..10]), (3, 0));
-        assert_eq!(clusters_in_use(&bitmap, &[4..8, 14..20]), (0, 4));
+        let bitmap = ClusterBitmap::read(&Mem(vec![0b0000_1000, 0b0000_0011]), 1000);
+        assert_eq!(bitmap.clusters_in_use(&[0..10, 10..10]), (3, 0));
+        assert_eq!(bitmap.clusters_in_use(&[4..8, 14..20]), (0, 4));
+        assert_eq!(bitmap.clusters_in_use(&[9..9, 3..4, 8..9]), (2, 0));
         assert_eq!(
-            clusters_in_use(&bitmap, &[100..u64::MAX, 0..0]),
+            bitmap.clusters_in_use(&[100..u64::MAX, 0..0]),
             (0, u64::MAX - 100)
+        );
+        // Only the clusters asked for are read.
+        let bitmap = ClusterBitmap::read(&Mem(vec![0xff, 0xff]), 12);
+        assert_eq!(bitmap.bits(), 16);
+        let bitmap = ClusterBitmap::read(&Mem(vec![0xff, 0xff]), 8);
+        assert_eq!(bitmap.clusters_in_use(&[0..16]), (8, 8));
+    }
+
+    #[test]
+    fn clusters_in_use_counts_across_blocks_and_skips_unreadable_ones() {
+        // Three blocks: all set, unreadable, every other bit set.
+        let mut bytes = vec![0xffu8; BITMAP_BLOCK];
+        bytes.extend(vec![0xffu8; BITMAP_BLOCK]);
+        bytes.extend(vec![0x55u8; BITMAP_BLOCK]);
+        let block = BITMAP_BLOCK_BITS;
+        let image = BadSpot {
+            inner: MemImage(bytes),
+            bad: BITMAP_BLOCK as u64..BITMAP_BLOCK as u64 + 1,
+        };
+        let bitmap = ClusterBitmap::read(&image, u64::MAX);
+        assert_eq!(
+            bitmap.clusters_in_use(&[0..3 * block]),
+            (block + block / 2, block)
+        );
+        assert_eq!(
+            bitmap.clusters_in_use(&[block - 3..2 * block + 5]),
+            (3 + 3, block)
+        );
+        assert_eq!(
+            bitmap.clusters_in_use(&[2 * block + 1..2 * block + 2]),
+            (0, 0)
         );
     }
 }

@@ -187,7 +187,19 @@ fn summary(cli: &Cli, report: &Report) -> String {
             }
         };
         let status = match &volume.status {
-            VolumeStatus::Read { evtx_files, .. } => format!("NTFS, {evtx_files} .evtx files"),
+            VolumeStatus::Read {
+                evtx_files,
+                mft_records_not_scanned: 0,
+                ..
+            } => format!("NTFS, {evtx_files} .evtx files"),
+            VolumeStatus::Read {
+                evtx_files,
+                mft_records_not_scanned,
+                ..
+            } => format!(
+                "NTFS, {evtx_files} .evtx files; {mft_records_not_scanned} MFT records that \
+                 the size of $MFT states past what its runs map were not looked at"
+            ),
             VolumeStatus::Failed { error } => format!("NTFS, not read: {}", shown(error)),
             VolumeStatus::BitLocker => "BitLocker, not decrypted".to_string(),
             VolumeStatus::NotNtfs => "not NTFS".to_string(),

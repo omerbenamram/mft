@@ -39,6 +39,10 @@
 
 mod files;
 mod logs;
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "../../ntfs/tests/common/synth.rs"]
+mod synth;
 mod volumes;
 
 use std::collections::BTreeMap;
@@ -244,6 +248,10 @@ pub enum VolumeStatus {
     Read {
         /// MFT records looked at.
         mft_records: u64,
+        /// MFT records that the size of `$MFT` states past what its data runs map, or past the
+        /// end of the image, which were not looked at. Not 0 only for a damaged or cut-short
+        /// volume or image.
+        mft_records_not_scanned: u64,
         /// MFT records that could not be read.
         unreadable_mft_records: u64,
         /// `.evtx` files found on it, including those past the limit on files.
@@ -434,6 +442,7 @@ fn run(
                         found_files.extend(scan.files);
                         VolumeStatus::Read {
                             mft_records: scan.records_scanned,
+                            mft_records_not_scanned: scan.records_not_scanned,
                             unreadable_mft_records: scan.unreadable_records,
                             evtx_files,
                         }
