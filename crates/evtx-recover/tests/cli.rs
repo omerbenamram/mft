@@ -61,6 +61,32 @@ fn prints_a_summary_and_writes_the_logs() {
 }
 
 #[test]
+fn skipping_files_makes_the_location_of_carved_data_unknown() {
+    let dir = tempfile::tempdir().unwrap();
+    let image = unpack("disk.vmdk", dir.path());
+    let out_dir = dir.path().join("out");
+    let out = Command::cargo_bin("evtx-recover")
+        .unwrap()
+        .arg(image)
+        .args(["--max-files", "0", "-o"])
+        .arg(&out_dir)
+        .output()
+        .unwrap();
+    let json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(out_dir.join(evtx_recover::RECOVER_REPORT)).unwrap())
+            .unwrap();
+    assert_eq!(json["files_over_limit"], 4);
+    let carve = &json["carve"];
+    assert_eq!(carve["chunks"], 6);
+    assert_eq!(carve["lone_records"], 8);
+    assert!(carve["chunks_by_place"].is_null());
+    assert!(carve["lone_records_by_place"].is_null());
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.contains("allocation map is incomplete"), "{stdout}");
+    assert!(!stdout.contains("outside the clusters"), "{stdout}");
+}
+
+#[test]
 fn prints_the_report_as_json() {
     let dir = tempfile::tempdir().unwrap();
     let image = unpack("disk.vhdx", dir.path());

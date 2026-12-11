@@ -277,15 +277,24 @@ fn summary(cli: &Cli, report: &Report) -> String {
                 carve.lone_records_with_synthetic_templates,
                 carve.template_manifests
             );
-            let _ = writeln!(
-                w,
-                "  outside the clusters of allocated .evtx files: {} chunks ({} more partly), \
-                 {} records outside chunks ({} more partly)",
-                carve.chunks_by_place.outside_allocated_evtx_files,
-                carve.chunks_by_place.partly_inside,
-                carve.lone_records_by_place.outside_allocated_evtx_files,
-                carve.lone_records_by_place.partly_inside,
-            );
+            if let (Some(chunks), Some(records)) =
+                (carve.chunks_by_place, carve.lone_records_by_place)
+            {
+                let _ = writeln!(
+                    w,
+                    "  outside the clusters of allocated .evtx files: {} chunks ({} more partly), \
+                     {} records outside chunks ({} more partly)",
+                    chunks.outside_allocated_evtx_files,
+                    chunks.partly_inside,
+                    records.outside_allocated_evtx_files,
+                    records.partly_inside,
+                );
+            } else {
+                let _ = writeln!(
+                    w,
+                    "  Locations relative to allocated .evtx files are unknown because the allocation map is incomplete."
+                );
+            }
             if let Some(input) = report.rebuild.inputs.get(carve.input) {
                 let losses = input.carve.unwrap_or_default();
                 let _ = writeln!(

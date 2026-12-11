@@ -80,7 +80,9 @@ for log in report.logs() {
 - **Inside or outside the files.** For each carved chunk and each record carved outside a
   chunk, `recover-report.json` says whether its bytes lie inside the clusters of the allocated
   `.evtx` files, partly, or outside them (in free clusters, deleted files among them, in other
-  files, or outside any volume read).
+  files, or outside any volume read). When a file limit or a read failure leaves the map of
+  allocated files incomplete, `chunks_by_place` and `lone_records_by_place` are `null`. The
+  totals still count all chunks and lone records found.
 - **Deleted files.** A deleted file is read from the clusters its MFT record names. Those
   clusters are free, and may hold another file's data since: `clusters_now_in_use` says how many
   of them `$Bitmap` marks in use now, and the rebuild keeps only what reads as EVTX chunks. Of

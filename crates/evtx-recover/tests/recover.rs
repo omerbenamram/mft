@@ -235,6 +235,10 @@ fn each_file_and_the_carve_are_inputs_of_one_rebuild() {
     assert_eq!(recover_json["files"][3]["input"], 3);
     assert_eq!(recover_json["files"][3]["state"], "deleted");
     assert_eq!(recover_json["carve"]["input"], 4);
+    assert_eq!(
+        recover_json["carve"]["lone_records_by_place"]["inside_allocated_evtx_files"],
+        8
+    );
     let rebuild_json: serde_json::Value =
         serde_json::from_slice(&std::fs::read(out.path().join(REBUILD_REPORT)).unwrap()).unwrap();
     assert_eq!(
@@ -250,7 +254,10 @@ fn a_chunk_split_in_two_outside_any_file_is_put_together() {
     assert_eq!(carve.reassembled_chunks, 1);
     assert_eq!(carve.compressed_chunks, 1);
     // The two chunks in free clusters, and the deleted file's.
-    assert_eq!(carve.chunks_by_place.outside_allocated_evtx_files, 3);
+    assert_eq!(
+        carve.chunks_by_place.unwrap().outside_allocated_evtx_files,
+        3
+    );
 
     let sysmon = log(
         &report,
@@ -407,7 +414,10 @@ fn an_image_without_ntfs_is_carved_only() {
     assert!(report.files.is_empty());
     let carve = report.carve.as_ref().unwrap();
     assert_eq!((carve.input, carve.chunks), (0, 1));
-    assert_eq!(carve.chunks_by_place.outside_allocated_evtx_files, 1);
+    assert_eq!(
+        carve.chunks_by_place.unwrap().outside_allocated_evtx_files,
+        1
+    );
     let carved = log(
         &report,
         "Microsoft-Windows-LanguagePackSetup/Operational",
@@ -440,6 +450,9 @@ fn a_volume_whose_mft_cannot_be_read_is_reported_and_the_image_still_carved() {
         report.volumes[0].status
     );
     assert!(report.files.is_empty());
+    let json = serde_json::to_value(&report).unwrap();
+    assert!(json["carve"]["chunks_by_place"].is_null());
+    assert!(json["carve"]["lone_records_by_place"].is_null());
     let carved = log(
         &report,
         "Microsoft-Windows-LanguagePackSetup/Operational",

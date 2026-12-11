@@ -187,29 +187,29 @@ pub(crate) struct CarveCounts {
     pub chunks: u64,
     pub compressed_chunks: u64,
     pub reassembled_chunks: u64,
-    pub chunks_by_place: PlaceCounts,
+    pub chunks_by_place: Option<PlaceCounts>,
     pub lone_records: u64,
     pub lone_records_with_synthetic_templates: u64,
-    pub lone_records_by_place: PlaceCounts,
+    pub lone_records_by_place: Option<PlaceCounts>,
     pub template_manifests: u64,
 }
 
 /// Counts what `carve` found, and where each carved chunk and lone record is compared with the
-/// clusters of the allocated files of `files`.
-pub(crate) fn carve_counts(carve: &Carve, files: &[FoundFile]) -> CarveCounts {
-    let allocated = AllocatedFiles::new(files);
+/// clusters of allocated files. Without a complete map, count only what was found.
+pub(crate) fn carve_counts(carve: &Carve, files: Option<&[FoundFile]>) -> CarveCounts {
+    let allocated = files.map(AllocatedFiles::new);
     let mut counts = CarveCounts {
         chunks: 0,
         compressed_chunks: 0,
         reassembled_chunks: 0,
-        chunks_by_place: PlaceCounts::default(),
+        chunks_by_place: files.map(|_| PlaceCounts::default()),
         lone_records: carve.lone_records().len() as u64,
         lone_records_with_synthetic_templates: carve
             .lone_records()
             .iter()
             .filter(|record| record.has_synthetic_template())
             .count() as u64,
-        lone_records_by_place: PlaceCounts::default(),
+        lone_records_by_place: files.map(|_| PlaceCounts::default()),
         template_manifests: carve.template_manifests().len() as u64,
     };
     for n in 0..carve.chunk_count() {
@@ -225,13 +225,17 @@ pub(crate) fn carve_counts(carve: &Carve, files: &[FoundFile]) -> CarveCounts {
         if extents.len() > 1 {
             counts.reassembled_chunks += 1;
         }
-        let (inside, total) = allocated.overlap(extents.iter().cloned());
-        counts.chunks_by_place.add(inside, total);
+        if let (Some(map), Some(places)) = (&allocated, &mut counts.chunks_by_place) {
+            let (inside, total) = map.overlap(extents.iter().cloned());
+            places.add(inside, total);
+        }
     }
-    for record in carve.lone_records() {
-        let range = record.offset..record.offset.saturating_add(u64::from(record.size));
-        let (inside, total) = allocated.overlap(std::iter::once(range));
-        counts.lone_records_by_place.add(inside, total);
+    if let (Some(map), Some(places)) = (&allocated, &mut counts.lone_records_by_place) {
+        for record in carve.lone_records() {
+            let range = record.offset..record.offset.saturating_add(u64::from(record.size));
+            let (inside, total) = map.overlap(std::iter::once(range));
+            places.add(inside, total);
+        }
     }
     counts
 }

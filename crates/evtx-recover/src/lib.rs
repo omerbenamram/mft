@@ -271,6 +271,32 @@ pub enum VolumeStatus {
     Unreadable,
 }
 
+/// A missing volume or MFT record can hide an allocated log. A valid backup GPT or a
+/// readable image with no partition table does not by itself mean anything was skipped.
+fn volume_scan_incomplete(volumes: &[VolumeReport], notes: &[PartitionTableNote]) -> bool {
+    volumes.iter().any(|volume| {
+        !matches!(
+            volume.status,
+            VolumeStatus::NotNtfs
+                | VolumeStatus::Read {
+                    mft_records_not_scanned: 0,
+                    unreadable_mft_records: 0,
+                    ..
+                }
+        )
+    }) || notes.iter().any(|note| {
+        matches!(
+            note.problem,
+            PartitionTableProblem::FirstSectorUnreadable
+                | PartitionTableProblem::ProtectiveMbrWithoutGpt
+                | PartitionTableProblem::ExtendedChainLoops
+                | PartitionTableProblem::ExtendedBootRecordUnreadable
+                | PartitionTableProblem::ExtendedBootRecordUnsigned
+                | PartitionTableProblem::TooManyLogicalPartitions
+        )
+    })
+}
+
 /// What carving the image found. What the carve lost (bytes that could not be read, lone
 /// records left out) is in the rebuild report's input [`input`](Self::input).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -287,14 +313,16 @@ pub struct CarveReport {
     /// fragmented file leaves a chunk.
     pub reassembled_chunks: u64,
     /// Where the chunks are, compared with the clusters of the allocated `.evtx` files.
-    pub chunks_by_place: PlaceCounts,
+    /// `None` if the allocation map is incomplete.
+    pub chunks_by_place: Option<PlaceCounts>,
     /// Records found outside every carved chunk.
     pub lone_records: u64,
     /// Of them, those for which no template was found: they come out with a template made up
     /// from their values, which names none of them.
     pub lone_records_with_synthetic_templates: u64,
     /// Where the lone records are, compared with the clusters of the allocated `.evtx` files.
-    pub lone_records_by_place: PlaceCounts,
+    /// `None` if the allocation map is incomplete.
+    pub lone_records_by_place: Option<PlaceCounts>,
     /// Template manifests of event providers found in the image.
     pub template_manifests: u64,
 }
@@ -479,9 +507,17 @@ fn run(
         Carving::Off => None,
         Carving::Scan(scan) => Some(logs::carve(Arc::clone(&image), scan).map_err(Error::Carve)?),
     };
-    let carve_counts = carve
-        .as_ref()
-        .map(|carve| logs::carve_counts(carve, &found_files));
+    let carve_counts = carve.as_ref().map(|carve| {
+        let mapped = files_over_limit == 0
+            && !volume_scan_incomplete(&volume_reports, &found.notes)
+            && found_files.iter().all(|f| {
+                f.report.state != FileState::Allocated
+                    || (f.report.clusters_missing == 0
+                        && f.report.clusters_past_volume_end == 0
+                        && matches!(f.stream, Ok(_) | Err(NotRead::ResidentData)))
+            });
+        logs::carve_counts(carve, mapped.then_some(found_files.as_slice()))
+    });
     if carve.is_some() {
         info!("the image was carved in {:.1?}", started.elapsed());
     }
