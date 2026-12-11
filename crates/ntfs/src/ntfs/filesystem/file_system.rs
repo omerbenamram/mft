@@ -1130,6 +1130,16 @@ impl FileSystem {
         Ok(data_runs)
     }
 
+    /// Returns the data runs of the non-resident stream `stream_name` of `entry`, with the
+    /// extents named by its attribute list joined into one run list that starts at VCN 0.
+    pub(crate) fn joined_data_runs(
+        &self,
+        entry: &mft::MftEntry,
+        stream_name: &str,
+    ) -> Result<Vec<DataRun>> {
+        join_extent_runs(&self.collect_data_extents(entry, stream_name)?)
+    }
+
     fn collect_data_extents(
         &self,
         entry: &mft::MftEntry,

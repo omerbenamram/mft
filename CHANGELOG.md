@@ -13,6 +13,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - `Image::open` in the workspace's `ntfs` crate chooses the format by the file's content, and by the extension only when no signature matches. An EWF or AFF image under another name, or a fixed VHD named `.img`, used to be read as raw bytes (the VHD with its 512-byte footer at the end); it is now read as its format.
 
+### Fixed
+- The workspace's `ntfs` crate reads every record of a fragmented `$MFT` whose `$DATA` extents continue in extension records named by the `$ATTRIBUTE_LIST` of record 0. It used to read only the records that the first extent maps, so on such a volume `Volume::mft_record_capacity` was too small and every record past the first extent failed to read. When the attribute list names a record that does not hold the extent, the volume still opens with the first extent, as before, and a warning is logged.
+
 ## [0.11.0] - 2026-12-05
 
 mft now reads more of an NTFS volume than `$MFT`: the USN change journal (`$J`), `INDX` index records with their slack, the boot sector, `$Secure:$SDS` and `$LogFile`. Each has an `mft_dump` mode. The one breaking change is four new `Error` variants. The release also fixes several wrong paths, timestamps and directory listings: see Fixed.

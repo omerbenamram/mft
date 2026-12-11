@@ -1,5 +1,6 @@
 use crate::image::ReadAt;
 use crate::ntfs::data_stream::{mapped_clusters, read_from_data_runs};
+use crate::ntfs::filesystem::FileSystem;
 use crate::ntfs::volume_header::VolumeHeader;
 use crate::ntfs::{Error, Result};
 use mft::attribute::MftAttributeType;
@@ -65,6 +66,23 @@ impl Volume {
             if let Some(dr) = attr.data.as_data_runs().cloned() {
                 volume.mft_data_runs = dr.data_runs;
                 break;
+            }
+        }
+
+        // A fragmented `$MFT` keeps the rest of its `$DATA` extents in extension records, named
+        // by the `$ATTRIBUTE_LIST` of record 0. Windows keeps those records inside the first
+        // extent, so they are read with the runs found above.
+        let has_attribute_list = entry0
+            .iter_attributes_matching(Some(vec![MftAttributeType::AttributeList]))
+            .filter_map(std::result::Result::ok)
+            .next()
+            .is_some();
+        if has_attribute_list {
+            match FileSystem::new(volume.clone()).joined_data_runs(&entry0, "") {
+                Ok(runs) => volume.mft_data_runs = runs,
+                Err(err) => log::warn!(
+                    "$MFT has an attribute list whose extents cannot be read ({err}); only the records of its first extent are readable"
+                ),
             }
         }
 
