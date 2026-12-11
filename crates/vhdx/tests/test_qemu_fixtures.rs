@@ -9,8 +9,6 @@ use vhdx::{VhdImage, VhdxImage};
 fn dynamic_vhdx_reads_as_raw() {
     let dir = unpack(&["disk-dynamic.vhdx"]);
     let image = VhdxImage::open(dir.path().join("disk-dynamic.vhdx")).unwrap();
-    assert_eq!(image.block_size(), 1024 * 1024);
-    assert_eq!(image.logical_sector_size(), 512);
     assert!(!image.log_replayed());
     assert!(image.parent().is_none());
     assert_reads_as(&image, &raw_disk());

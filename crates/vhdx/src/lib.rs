@@ -11,12 +11,11 @@
 // Makes the Rust examples of README.md doc tests of this crate.
 #![cfg_attr(doctest, doc = include_str!("../README.md"))]
 
-mod error;
 mod log;
 mod util;
 mod vhd;
 mod vhdx;
 
-pub use error::{Error, Result};
+pub use forensic_image::{Error, Result};
 pub use vhd::VhdImage;
 pub use vhdx::VhdxImage;

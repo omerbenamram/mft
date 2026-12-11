@@ -1,6 +1,25 @@
 //! Byte-level helpers shared by the VHD and VHDX readers.
 
 use std::fmt;
+use std::hash::Hash;
+use std::sync::Mutex;
+
+use forensic_image::Result;
+use lru::LruCache;
+
+/// Returns the cached value for `key`, or loads, caches and returns it.
+pub(crate) fn cached<K: Hash + Eq, V: Clone>(
+    cache: &Mutex<LruCache<K, V>>,
+    key: K,
+    load: impl FnOnce() -> Result<V>,
+) -> Result<V> {
+    if let Some(v) = cache.lock().expect("poisoned").get(&key) {
+        return Ok(v.clone());
+    }
+    let v = load()?;
+    cache.lock().expect("poisoned").put(key, v.clone());
+    Ok(v)
+}
 
 pub(crate) fn le_u16(b: &[u8], at: usize) -> u16 {
     u16::from_le_bytes([b[at], b[at + 1]])
@@ -84,8 +103,9 @@ pub(crate) fn utf16_be(b: &[u8]) -> String {
     utf16(b.as_chunks::<2>().0.iter().map(|c| u16::from_be_bytes(*c)))
 }
 
-/// CRC-32C (Castagnoli), as VHDX uses for its headers, region tables and log entries.
-pub(crate) fn crc32c(data: &[u8]) -> u32 {
+/// Continues a CRC-32C (Castagnoli), as VHDX uses for its headers, region tables and log
+/// entries, over `data`. Start with `!0` and complement the result.
+fn crc32c_update(mut crc: u32, data: &[u8]) -> u32 {
     const TABLE: [u32; 256] = {
         let mut table = [0u32; 256];
         let mut i = 0;
@@ -105,19 +125,17 @@ pub(crate) fn crc32c(data: &[u8]) -> u32 {
         }
         table
     };
-    let mut crc = !0u32;
     for &b in data {
         crc = TABLE[((crc ^ u32::from(b)) & 0xff) as usize] ^ (crc >> 8);
     }
-    !crc
+    crc
 }
 
 /// Checks the CRC-32C of `data` with its 4-byte checksum field at `at` taken as zero.
 pub(crate) fn crc32c_matches(data: &[u8], at: usize) -> bool {
-    let stored = le_u32(data, at);
-    let mut copy = data.to_vec();
-    copy[at..at + 4].fill(0);
-    crc32c(&copy) == stored
+    let crc = crc32c_update(!0, &data[..at]);
+    let crc = crc32c_update(crc, &[0; 4]);
+    !crc32c_update(crc, &data[at + 4..]) == le_u32(data, at)
 }
 
 /// Splits `[start, start + len)` of a block into runs of sectors whose bit in `bitmap` is the
@@ -125,14 +143,14 @@ pub(crate) fn crc32c_matches(data: &[u8], at: usize) -> bool {
 ///
 /// `msb_first` is VHD's bit order (the first sector is the high bit of byte 0); VHDX puts the
 /// first sector in the low bit.
-pub(crate) fn bitmap_runs<E>(
+pub(crate) fn bitmap_runs(
     bitmap: &[u8],
     msb_first: bool,
     sector: u64,
     start: u64,
     len: u64,
-    mut f: impl FnMut(u64, u64, bool) -> Result<(), E>,
-) -> Result<(), E> {
+    mut f: impl FnMut(u64, u64, bool) -> Result<()>,
+) -> Result<()> {
     let bit = |s: u64| {
         let byte = bitmap[(s / 8) as usize];
         let shift = if msb_first { 7 - s % 8 } else { s % 8 };
@@ -142,9 +160,18 @@ pub(crate) fn bitmap_runs<E>(
     let mut pos = start;
     while pos < end {
         let present = bit(pos / sector);
+        let same_byte = if present { 0xff } else { 0x00 };
         let mut run_end = (pos / sector + 1) * sector;
-        while run_end < end && bit(run_end / sector) == present {
-            run_end += sector;
+        while run_end < end {
+            let s = run_end / sector;
+            // Whole bytes of the same bit are skipped eight sectors at a time.
+            if s.is_multiple_of(8) && bitmap[(s / 8) as usize] == same_byte {
+                run_end += 8 * sector;
+            } else if bit(s) == present {
+                run_end += sector;
+            } else {
+                break;
+            }
         }
         let run_end = run_end.min(end);
         f(pos, run_end - pos, present)?;
@@ -159,7 +186,13 @@ mod tests {
 
     #[test]
     fn crc32c_check_value() {
-        assert_eq!(crc32c(b"123456789"), 0xE306_9283);
+        assert_eq!(!crc32c_update(!0, b"123456789"), 0xE306_9283);
+        let mut sealed = *b"ab\0\0\0\0cd";
+        let crc = !crc32c_update(!0, &sealed);
+        sealed[2..6].copy_from_slice(&crc.to_le_bytes());
+        assert!(crc32c_matches(&sealed, 2));
+        sealed[7] ^= 1;
+        assert!(!crc32c_matches(&sealed, 2));
     }
 
     #[test]
@@ -178,7 +211,7 @@ mod tests {
     fn bitmap_runs_split_on_changes() {
         let mut runs = Vec::new();
         // Sectors 0-3 present, 4-7 absent, 8 present (LSB first).
-        bitmap_runs::<()>(&[0x0F, 0x01], false, 512, 100, 8 * 512, |o, l, p| {
+        bitmap_runs(&[0x0F, 0x01], false, 512, 100, 8 * 512, |o, l, p| {
             runs.push((o, l, p));
             Ok(())
         })
@@ -189,12 +222,28 @@ mod tests {
         );
 
         runs.clear();
-        bitmap_runs::<()>(&[0x80], true, 512, 0, 1024, |o, l, p| {
+        bitmap_runs(&[0x80], true, 512, 0, 1024, |o, l, p| {
             runs.push((o, l, p));
             Ok(())
         })
         .unwrap();
         assert_eq!(runs, vec![(0, 512, true), (512, 512, false)]);
+
+        // Whole bytes are skipped: sectors 0-2 absent, 3-26 present, 27-31 absent.
+        runs.clear();
+        bitmap_runs(
+            &[0x1f, 0xff, 0xff, 0xe0],
+            true,
+            512,
+            0,
+            32 * 512,
+            |o, l, p| {
+                runs.push((o / 512, l / 512, p));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(runs, vec![(0, 3, false), (3, 24, true), (27, 5, false)]);
     }
 
     #[test]

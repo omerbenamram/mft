@@ -1,5 +1,6 @@
 //! VMDKs that qemu-img made from `disk.raw` read back as `disk.raw`.
 
+#[path = "../../../testdata/vm/fixtures.rs"]
 mod common;
 
 use common::{assert_reads_as, raw_disk, unpack};

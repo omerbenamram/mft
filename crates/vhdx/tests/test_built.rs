@@ -107,6 +107,52 @@ fn bat_entry_past_the_end_is_corrupt() {
 }
 
 #[test]
+fn bat_entries_whose_offsets_wrap_past_2_pow_64_are_corrupt() {
+    // The largest FileOffsetMB: the block starts 1 MiB before 2^64.
+    let at_the_top = (u64::MAX >> 20) << 20;
+    let mut blocks = base_blocks().0;
+    blocks[1] = Block::State(at_the_top | 6);
+    let (_dir, image) = open_vhdx(&build::vhdx(&spec(blocks)));
+    let image = image.unwrap();
+    let mut buf = vec![0u8; MIB];
+    let err = image.read_at(MIB as u64, &mut buf).unwrap_err();
+    assert!(matches!(err, Error::Corrupt(_)), "{err}");
+    // Reads that run on from a good block into it.
+    let err = image.read_at(0, &mut vec![0u8; 2 * MIB]).unwrap_err();
+    assert!(matches!(err, Error::Corrupt(_)), "{err}");
+
+    // A sector bitmap block there.
+    let (dir, _) = differencing_pair(&build::guid_string(&[0xA1; 16]));
+    let path = dir.path().join("child.avhdx");
+    let mut bytes = std::fs::read(&path).unwrap();
+    let at = build::BAT_OFFSET + 8 * 4096;
+    bytes[at..at + 8].copy_from_slice(&(at_the_top | 6).to_le_bytes());
+    std::fs::write(&path, bytes).unwrap();
+    let image = VhdxImage::open(&path).unwrap();
+    let err = image.read_at(2 * MIB as u64, &mut [0u8; 512]).unwrap_err();
+    assert!(matches!(err, Error::Corrupt(_)), "{err}");
+}
+
+#[test]
+fn adjacent_fully_present_blocks_read_as_one_run() {
+    // Blocks 0 to 2 fully present and stored in order, then one stored elsewhere.
+    let blocks = vec![
+        Block::Full(pattern(1, MIB)),
+        Block::Full(pattern(2, MIB)),
+        Block::Full(pattern(3, MIB)),
+        Block::State(0),
+        Block::Full(pattern(5, 1536)),
+    ];
+    let mut expected = vec![0u8; SIZE as usize];
+    for (i, seed) in [1u8, 2, 3].into_iter().enumerate() {
+        expected[i * MIB..(i + 1) * MIB].copy_from_slice(&pattern(seed, MIB));
+    }
+    expected[4 * MIB..].copy_from_slice(&pattern(5, 1536));
+    let (_dir, image) = open_vhdx(&build::vhdx(&spec(blocks)));
+    assert_reads_as(&image.unwrap(), &expected);
+}
+
+#[test]
 fn header_with_the_higher_sequence_number_wins_and_a_bad_one_is_skipped() {
     let (blocks, expected) = base_blocks();
     let mut bytes = build::vhdx(&spec(blocks));
@@ -124,7 +170,6 @@ fn header_with_the_higher_sequence_number_wins_and_a_bad_one_is_skipped() {
 fn damaged_structures_are_corrupt() {
     let good = build::vhdx(&spec(base_blocks().0));
     let cases: Vec<(&str, Damage)> = vec![
-        ("signature", Box::new(|b| b[0] = b'x')),
         ("truncated", Box::new(|b| b.truncate(512 * 1024))),
         (
             "both region tables",
@@ -173,6 +218,11 @@ fn damaged_structures_are_corrupt() {
         let (_dir, image) = open_vhdx(&bytes);
         assert!(matches!(image, Err(Error::Corrupt(_))), "{what}: {image:?}");
     }
+    // Without its signature, the file is not recognised as a VHDX at all.
+    let mut bytes = good.clone();
+    bytes[0] = b'x';
+    let (_dir, image) = open_vhdx(&bytes);
+    assert!(matches!(image, Err(Error::Unrecognized(_))), "{image:?}");
 }
 
 #[test]
@@ -200,7 +250,7 @@ const LOG_GUID: [u8; 16] = [0x42; 16];
 
 /// A dynamic VHDX whose log holds one entry that has not been applied: it makes payload block 1
 /// fully present at a new offset (whose data is already in the file, as payload is never
-/// logged), and zeroes a range past the end of the file.
+/// logged), and zeroes a range past the end of the file, which is dropped.
 fn dirty_vhdx() -> (Vec<u8>, Vec<u8>) {
     let (blocks, mut expected) = base_blocks();
     let mut bytes = build::vhdx(&spec(blocks));
@@ -369,6 +419,72 @@ fn log_full_of_chained_entries_with_a_bad_tail_finishes() {
     build::set_log_guid(&mut bytes, LOG_GUID);
     let (_dir, image) = open_vhdx(&bytes);
     assert!(matches!(image, Err(Error::Corrupt(_))), "{image:?}");
+}
+
+#[test]
+fn log_that_says_the_file_was_larger_does_not_extend_it() {
+    // The log moves block 1 to just past the end of the file, and records a file size of 2^62:
+    // the block was never saved, so reading it is an error, not zeros.
+    let (blocks, _) = base_blocks();
+    let mut bytes = build::vhdx(&spec(blocks));
+    let len = bytes.len() as u64;
+    let mut bat_sector = bytes[build::BAT_OFFSET..build::BAT_OFFSET + 4096].to_vec();
+    bat_sector[8..16].copy_from_slice(&(((len / MIB as u64) << 20) | 6).to_le_bytes());
+    let entry = build::log_entry(
+        7,
+        0,
+        LOG_GUID,
+        len,
+        1 << 62,
+        &[
+            LogOp::Data {
+                offset: build::BAT_OFFSET as u64,
+                sector: bat_sector,
+            },
+            LogOp::Zero {
+                offset: len,
+                length: 1 << 61,
+            },
+        ],
+    );
+    bytes[build::LOG_OFFSET..build::LOG_OFFSET + entry.len()].copy_from_slice(&entry);
+    build::set_log_guid(&mut bytes, LOG_GUID);
+    let (_dir, image) = open_vhdx(&bytes);
+    let image = image.unwrap();
+    assert!(image.log_replayed());
+    let mut buf = [0u8; 512];
+    image.read_at(0, &mut buf).unwrap();
+    let err = image.read_at(MIB as u64, &mut buf).unwrap_err();
+    assert!(matches!(err, Error::Corrupt(_)), "{err}");
+}
+
+#[test]
+fn largest_log_of_chained_entries_with_a_bad_tail_is_scanned_quickly() {
+    // A 32 MiB log (the most this reader replays) of 4096 two-sector entries, each continuing
+    // the last, all with a tail that no sequence holds. Walking the chain again from each of its
+    // entries copied 4 KiB per entry per walk: about 2^23 copies.
+    const LOG_BYTES: usize = 32 * MIB;
+    let mut bytes = build::vhdx(&spec(base_blocks().0));
+    let log_offset = bytes.len();
+    bytes.resize(log_offset + LOG_BYTES, 0);
+    let len = bytes.len() as u64;
+    for i in 0..(LOG_BYTES / 8192) as u64 {
+        let op = LogOp::Data {
+            offset: 0,
+            sector: vec![0u8; 4096],
+        };
+        let entry = build::log_entry(i + 1, 4096, LOG_GUID, len, len, &[op]);
+        let at = log_offset + 8192 * i as usize;
+        bytes[at..at + 8192].copy_from_slice(&entry);
+    }
+    let h = build::HEADER_1;
+    bytes[h + 68..h + 72].copy_from_slice(&(LOG_BYTES as u32).to_le_bytes());
+    bytes[h + 72..h + 80].copy_from_slice(&(log_offset as u64).to_le_bytes());
+    build::set_log_guid(&mut bytes, LOG_GUID);
+    let started = std::time::Instant::now();
+    let (_dir, image) = open_vhdx(&bytes);
+    assert!(matches!(image, Err(Error::Corrupt(_))), "{image:?}");
+    assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
 }
 
 #[test]
@@ -585,6 +701,15 @@ fn differencing_vhd_reads_through_its_parent() {
 #[test]
 fn damaged_vhds_are_corrupt() {
     let (good, _) = vhd_parent();
+    let mut bytes = good.clone();
+    bytes[512 + 100] ^= 1;
+    let (_dir, image) = open_vhd(&bytes);
+    assert!(
+        matches!(image, Err(Error::Corrupt(_))),
+        "dynamic header checksum: {image:?}"
+    );
+
+    // Without a footer, the file is not recognised as a VHD at all.
     let cases: Vec<(&str, Damage)> = vec![
         (
             "no footer",
@@ -595,13 +720,15 @@ fn damaged_vhds_are_corrupt() {
             }),
         ),
         ("tiny", Box::new(|b| b.truncate(100))),
-        ("dynamic header checksum", Box::new(|b| b[512 + 100] ^= 1)),
     ];
     for (what, damage) in cases {
         let mut bytes = good.clone();
         damage(&mut bytes);
         let (_dir, image) = open_vhd(&bytes);
-        assert!(matches!(image, Err(Error::Corrupt(_))), "{what}: {image:?}");
+        assert!(
+            matches!(image, Err(Error::Unrecognized(_))),
+            "{what}: {image:?}"
+        );
     }
 }
 

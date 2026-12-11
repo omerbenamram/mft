@@ -5,11 +5,11 @@ use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use forensic_image::{RawImage, ReadAt, parent_candidates};
+use forensic_image::linked::{Layer, ParentLink, open_chain, parent_candidates, read_parent};
+use forensic_image::{Error, RawImage, ReadAt, Result};
 use lru::LruCache;
 
-use crate::error::{Error, Result};
-use crate::util::{be_u32, be_u64, bitmap_runs, utf16_be, utf16_le};
+use crate::util::{be_u32, be_u64, bitmap_runs, cached, utf16_be, utf16_le};
 
 const SECTOR: u64 = 512;
 const DISK_FIXED: u32 = 2;
@@ -18,7 +18,6 @@ const DISK_DIFFERENCING: u32 = 4;
 const UNUSED_BLOCK: u32 = u32::MAX;
 /// Largest block read. The default is 2 MiB.
 const MAX_BLOCK_SIZE: u64 = 256 * 1024 * 1024;
-const MAX_CHAIN_DEPTH: usize = 32;
 /// Most bytes of one parent locator read.
 const MAX_LOCATOR_BYTES: u64 = 64 * 1024;
 const BITMAP_CACHE: usize = 64;
@@ -26,7 +25,7 @@ const LOCATOR_W2RU: u32 = u32::from_be_bytes(*b"W2ru");
 const LOCATOR_W2KU: u32 = u32::from_be_bytes(*b"W2ku");
 
 /// The hard disk footer.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct Footer {
     data_offset: u64,
     current_size: u64,
@@ -117,44 +116,74 @@ impl std::fmt::Debug for VhdImage {
 impl VhdImage {
     /// Opens a VHD file, and its parents if it is a differencing disk.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        Self::open_at_depth(path.as_ref(), 0)
+        open_chain(path.as_ref())
     }
 
-    fn open_at_depth(path: &Path, depth: usize) -> Result<Self> {
+    /// Tells whether `file` is a VHD: whether it has a valid footer (`conectix` signature and
+    /// checksum) at its end, or the copy of a dynamic disk's footer at its start. This is the
+    /// check that [`VhdImage::open`] makes.
+    pub fn probe(file: &RawImage) -> io::Result<bool> {
+        Ok(find_footer(file)?.is_some())
+    }
+}
+
+/// Finds the footer: at the end (Virtual PC before 2004 wrote 511 bytes of it) or, when that is
+/// damaged, a dynamic disk's copy at offset 0. Returns it with where the disk's data ends, which
+/// is the end of the file for the copy.
+fn find_footer(file: &RawImage) -> io::Result<Option<(Footer, u64)>> {
+    let file_len = file.len();
+    for size in [512u64, 511] {
+        if file_len < size {
+            continue;
+        }
+        let mut b = [0u8; 512];
+        file.read_exact_at(file_len - size, &mut b[..size as usize])?;
+        if let Some(f) = parse_footer(&b) {
+            return Ok(Some((f, file_len - size)));
+        }
+    }
+    if file_len >= 1024 {
+        let mut b = [0u8; 512];
+        file.read_exact_at(0, &mut b)?;
+        if let Some(copy) = parse_footer(&b)
+            && matches!(copy.disk_type, DISK_DYNAMIC | DISK_DIFFERENCING)
+        {
+            return Ok(Some((copy, file_len)));
+        }
+    }
+    Ok(None)
+}
+
+/// Opens the file and finds its footer; [`Error::Unrecognized`] without one.
+fn open_file(path: &Path) -> Result<(RawImage, Footer, u64)> {
+    let name = path.display().to_string();
+    let file = RawImage::open(path)?;
+    let Some((footer, footer_at)) = find_footer(&file)? else {
+        return Err(Error::Unrecognized(format!(
+            "{name}: no valid footer (conectix signature and checksum) at the end"
+        )));
+    };
+    if footer_at == file.len() {
+        log::warn!("{name}: the footer at the end is damaged; using its copy at offset 0");
+    }
+    Ok((file, footer, footer_at))
+}
+
+/// A unique ID as the error messages show it.
+fn hex(id: &[u8; 16]) -> String {
+    id.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+impl Layer for VhdImage {
+    fn identity(path: &Path) -> Result<String> {
+        Ok(hex(&open_file(path)?.1.unique_id))
+    }
+
+    fn open_layer(path: &Path) -> Result<(Self, Option<ParentLink>)> {
         let name = path.display().to_string();
-        let file = RawImage::open(path)?;
+        let (file, footer, footer_at) = open_file(path)?;
         let file_len = file.len();
         let corrupt = |what: String| Error::Corrupt(format!("{name}: {what}"));
-
-        // The footer, at the end; Virtual PC before 2004 wrote 511 bytes of it.
-        let mut footer = None;
-        let mut footer_at = 0;
-        for size in [512u64, 511] {
-            if file_len < size {
-                continue;
-            }
-            let mut b = [0u8; 512];
-            file.read_exact_at(file_len - size, &mut b[..size as usize])?;
-            if let Some(f) = parse_footer(&b) {
-                footer = Some(f);
-                footer_at = file_len - size;
-                break;
-            }
-        }
-        if footer.is_none() && file_len >= 1024 {
-            let mut b = [0u8; 512];
-            file.read_exact_at(0, &mut b)?;
-            if let Some(copy) = parse_footer(&b)
-                && matches!(copy.disk_type, DISK_DYNAMIC | DISK_DIFFERENCING)
-            {
-                log::warn!("{name}: the footer at the end is damaged; using its copy at offset 0");
-                footer = Some(copy);
-                footer_at = file_len;
-            }
-        }
-        let footer = footer.ok_or_else(|| {
-            corrupt("no valid footer (conectix signature and checksum) at the end".into())
-        })?;
 
         let mut parent_hints = Vec::new();
         let mut parent_id = [0u8; 16];
@@ -264,7 +293,15 @@ impl VhdImage {
             }
         };
 
-        let mut image = VhdImage {
+        let link = (footer.disk_type == DISK_DIFFERENCING).then(|| ParentLink {
+            candidates: parent_hints
+                .iter()
+                .flat_map(|hint| parent_candidates(path, hint, false))
+                .collect(),
+            identities: vec![hex(&parent_id)],
+            identity_name: "unique ID",
+        });
+        let image = VhdImage {
             path: path.to_path_buf(),
             file,
             footer,
@@ -274,57 +311,15 @@ impl VhdImage {
                 NonZeroUsize::new(BITMAP_CACHE).expect("nonzero"),
             )),
         };
-        if image.footer.disk_type == DISK_DIFFERENCING {
-            image.parent = Some(Box::new(image.open_parent(
-                &parent_hints,
-                parent_id,
-                depth,
-            )?));
-        }
-        Ok(image)
+        Ok((image, link))
     }
 
-    fn open_parent(&self, hints: &[String], parent_id: [u8; 16], depth: usize) -> Result<Self> {
-        if depth + 1 >= MAX_CHAIN_DEPTH {
-            return Err(Error::Unsupported(format!(
-                "{}: differencing chain longer than {MAX_CHAIN_DEPTH} disks",
-                self.path.display()
-            )));
-        }
-        let mut candidates: Vec<PathBuf> = Vec::new();
-        for hint in hints {
-            for c in parent_candidates(&self.path, hint) {
-                if !candidates.contains(&c) {
-                    candidates.push(c);
-                }
-            }
-        }
-        let mut tried = Vec::new();
-        for candidate in candidates {
-            if !candidate.is_file() {
-                tried.push(format!("{} does not exist", candidate.display()));
-                continue;
-            }
-            let parent = Self::open_at_depth(&candidate, depth + 1)?;
-            if parent.footer.unique_id == parent_id {
-                return Ok(parent);
-            }
-            tried.push(format!(
-                "{} has unique ID {:02x?}, not {parent_id:02x?}",
-                candidate.display(),
-                parent.footer.unique_id
-            ));
-        }
-        Err(Error::MissingParent {
-            child: self.path.clone(),
-            reason: if tried.is_empty() {
-                "no parent locator or parent name".to_string()
-            } else {
-                tried.join("; ")
-            },
-        })
+    fn set_parent(&mut self, parent: Self) {
+        self.parent = Some(Box::new(parent));
     }
+}
 
+impl VhdImage {
     /// The size of the virtual disk in bytes (the footer's current size).
     pub fn len(&self) -> u64 {
         self.footer.current_size
@@ -366,7 +361,7 @@ impl VhdImage {
             let out = &mut buf[done..done + n];
             let entry = bat[block as usize];
             if entry == UNUSED_BLOCK {
-                self.read_absent(pos, out)?;
+                read_parent(self.parent.as_deref(), pos, out)?;
             } else {
                 let start = u64::from(entry) * SECTOR;
                 let outside = |end: u64| {
@@ -390,7 +385,11 @@ impl VhdImage {
                     |at, len, present| {
                         let part = &mut out[(at - within) as usize..][..len as usize];
                         if !present {
-                            return self.read_absent(block * block_size + at, part);
+                            return read_parent(
+                                self.parent.as_deref(),
+                                block * block_size + at,
+                                part,
+                            );
                         }
                         let from = start + bitmap_bytes + at;
                         if from + len > self.file.len() {
@@ -406,32 +405,11 @@ impl VhdImage {
     }
 
     fn bitmap(&self, entry: u32, start: u64, bytes: u64) -> Result<Arc<Vec<u8>>> {
-        if let Some(b) = self.bitmaps.lock().expect("poisoned").get(&entry) {
-            return Ok(b.clone());
-        }
-        let mut bitmap = vec![0u8; bytes as usize];
-        self.file.read_exact_at(start, &mut bitmap)?;
-        let bitmap = Arc::new(bitmap);
-        self.bitmaps
-            .lock()
-            .expect("poisoned")
-            .put(entry, bitmap.clone());
-        Ok(bitmap)
-    }
-
-    /// Fills sectors this file does not hold: zeros on a dynamic disk, the parent's data on a
-    /// differencing disk (zeros past the parent's end).
-    fn read_absent(&self, offset: u64, out: &mut [u8]) -> Result<()> {
-        let Some(parent) = &self.parent else {
-            out.fill(0);
-            return Ok(());
-        };
-        let available = parent.len().saturating_sub(offset).min(out.len() as u64) as usize;
-        if available > 0 {
-            parent.read_at(offset, &mut out[..available])?;
-        }
-        out[available..].fill(0);
-        Ok(())
+        cached(&self.bitmaps, entry, || {
+            let mut bitmap = vec![0u8; bytes as usize];
+            self.file.read_exact_at(start, &mut bitmap)?;
+            Ok(Arc::new(bitmap))
+        })
     }
 }
 

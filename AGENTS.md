@@ -74,7 +74,7 @@ Use plain words and full sentences: short ones, one idea each, in the active voi
 
 ## This repository
 
-`mft` is a Rust parser for the NTFS Master File Table (`$MFT`). It also parses the USN change journal (`$UsnJrnl:$J`), INDX index records, the boot sector and `$Secure:$SDS`. The `mft` crate is in `src/`, and its command-line tool `mft_dump` is `src/bin/mft_dump.rs`. The crates under `crates/` (`forensic-image`, `aff`, `ewf`, `vmdk`, `vhdx`, `ntfs`, `dfxml`, `ntfs-explorer-gui`) are workspace members that are not published. `fuzz/` holds three cargo-fuzz targets. Only the paths in `include` in `Cargo.toml` go to crates.io, which accepts at most 10 MB: `samples/` is in that list and `testdata/` is not. `Cargo.lock` is not tracked.
+`mft` is a Rust parser for the NTFS Master File Table (`$MFT`). It also parses the USN change journal (`$UsnJrnl:$J`), INDX index records, the boot sector and `$Secure:$SDS`. The `mft` crate is in `src/`, and its command-line tool `mft_dump` is `src/bin/mft_dump.rs`. The crates under `crates/` (`forensic-image`, `aff`, `ewf`, `vmdk`, `vhdx`, `disk-image`, `ntfs`, `dfxml`, `ntfs-explorer-gui`) are workspace members that are not published. `fuzz/` holds three cargo-fuzz targets. Only the paths in `include` in `Cargo.toml` go to crates.io, which accepts at most 10 MB: `samples/` is in that list and `testdata/` is not. `Cargo.lock` is not tracked.
 
 ### Checks
 

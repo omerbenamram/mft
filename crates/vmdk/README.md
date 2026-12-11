@@ -14,11 +14,22 @@ Read-only reader for VMware virtual disks (VMDK). `VmdkImage` implements the wor
 - `ZERO` extents.
 - Snapshots (`parentCID`, `parentFileNameHint`): unallocated grains are read from the parent,
   after the parent's `CID` is checked. The parent is looked for at the hinted path and then by its
-  file name next to the snapshot.
+  file name next to the snapshot; a candidate that does not open or has another `CID` is skipped.
 
-Anything else is an error, not a guess: ESXi `VMFSSPARSE` (`COWD`) and `SESPARSE` extents and raw
+## Where extent files are looked for
+
+A descriptor names its extent files. A name relative to the descriptor's directory, without
+`..`, is joined to it, as VMware and qemu do. An absolute name, or one with `..`, is looked for by
+its file name beside the descriptor, with a warning in the log; libvmdk does this with every name.
+qemu would follow such a name, but evidence is rarely where the virtual machine kept it, and a
+crafted descriptor must not make a file of the examining machine read as the disk. Only regular
+files are opened, so a name that points at a FIFO or a device is refused.
+
+Anything else is an error, not a guess: a file that is neither a sparse extent nor a descriptor
+returns `Error::Unrecognized`, ESXi `VMFSSPARSE` (`COWD`) and `SESPARSE` extents and raw
 device mappings return `Error::Unsupported`, and a damaged table returns `Error::Corrupt` with the
-file and offset.
+file and offset. A grain directory entry of 1 in an extent with zeroed-grain entries is
+`Error::Corrupt`: VMware's specification defines 1 only for a grain table entry.
 
 ## Example
 

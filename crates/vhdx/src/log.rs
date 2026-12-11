@@ -5,13 +5,20 @@
 //! the log is replayed. Replay writes to the file; this reader never writes, so it applies the
 //! replayed sectors as an overlay that every later read of the file goes through, as [MS-VHDX]
 //! product note 5 describes for read-only opens.
+//!
+//! Replay would also extend the file to the size the log records (`LastFileOffset`). This reader
+//! keeps the file at its real size instead: the log only holds metadata, so the bytes past the
+//! real end were never saved, and a payload block that the replayed BAT places there is read as
+//! an error ("outside the file"), never as zeros. The parts of logged writes that lie past the
+//! real end are dropped for the same reason.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::io;
+use std::rc::Rc;
 
-use forensic_image::{RawImage, ReadAt};
+use forensic_image::{Error, RawImage, ReadAt, Result};
 
-use crate::error::{Error, Result};
 use crate::util::{Guid, crc32c_matches, le_u32, le_u64};
 
 const LOG_SECTOR: u64 = 4096;
@@ -27,45 +34,35 @@ enum Patch {
 }
 
 /// The VHDX file as the log's replay leaves it: the file's bytes, overlaid with the sectors the
-/// log writes and zeroes, and extended to the size the log records.
+/// log writes and zeroes.
 pub(crate) struct LoggedFile {
     file: RawImage,
-    len: u64,
     /// Non-overlapping ranges, by start offset: `start -> (end, patch)`.
     patches: BTreeMap<u64, (u64, Patch)>,
+    replayed: bool,
 }
 
 impl LoggedFile {
     pub(crate) fn plain(file: RawImage) -> Self {
-        let len = file.len();
         LoggedFile {
             file,
-            len,
             patches: BTreeMap::new(),
+            replayed: false,
         }
     }
 
     pub(crate) fn len(&self) -> u64 {
-        self.len
+        self.file.len()
     }
 
     pub(crate) fn is_replayed(&self) -> bool {
-        !self.patches.is_empty() || self.len != self.file.len()
+        self.replayed
     }
 
-    /// Reads `buf.len()` bytes at `offset`; `UnexpectedEof` past the end.
+    /// Reads `buf.len()` bytes at `offset`; `UnexpectedEof` past the end of the file.
     pub(crate) fn read(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
-        let end = offset
-            .checked_add(buf.len() as u64)
-            .filter(|&end| end <= self.len)
-            .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))?;
-        // Past the end of the file (extended by the log), the bytes are zeros.
-        let on_disk = (self.file.len().clamp(offset, end) - offset) as usize;
-        if on_disk > 0 {
-            self.file.read_exact_at(offset, &mut buf[..on_disk])?;
-        }
-        buf[on_disk..].fill(0);
-
+        self.file.read_exact_at(offset, buf)?;
+        let end = offset + buf.len() as u64;
         for (&start, (patch_end, patch)) in self.patches.range(..end).rev() {
             if *patch_end <= offset {
                 break;
@@ -84,10 +81,19 @@ impl LoggedFile {
     }
 
     /// Records that `[start, end)` now holds `patch`, replacing what earlier patches put there.
+    /// The part past the end of the file is dropped.
     fn patch(&mut self, start: u64, end: u64, patch: Patch) {
+        let end = end.min(self.len());
         if start >= end {
             return;
         }
+        let patch = match patch {
+            Patch::Data(mut data) => {
+                data.truncate((end - start) as usize);
+                Patch::Data(data)
+            }
+            zero => zero,
+        };
         let overlapping: Vec<u64> = self
             .patches
             .range(..end)
@@ -105,7 +111,6 @@ impl LoggedFile {
             }
         }
         self.patches.insert(start, (end, patch));
-        self.len = self.len.max(end);
     }
 
     /// Finds the log's active sequence and replays it ([MS-VHDX] 2.3.3).
@@ -153,8 +158,16 @@ impl LoggedFile {
                 head.flushed_file_offset
             )));
         }
+        if file_len < head.last_file_offset {
+            log::warn!(
+                "{name}: the log says the file was {} bytes, but it is {file_len}: data past its \
+                 end was not saved, and reads of it fail",
+                head.last_file_offset
+            );
+        }
 
         let mut out = LoggedFile::plain(file);
+        out.replayed = true;
         for entry in &sequence {
             for d in &entry.descriptors {
                 match d {
@@ -167,7 +180,6 @@ impl LoggedFile {
                 }
             }
         }
-        out.len = out.len.max(head.last_file_offset);
         log::info!(
             "{name}: replayed {} log entries (sequence numbers {} to {}) in memory",
             sequence.len(),
@@ -185,7 +197,7 @@ fn slice(patch: &Patch, start: u64, from: u64, to: u64) -> Patch {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 enum Descriptor {
     Zero {
         offset: u64,
@@ -198,7 +210,7 @@ enum Descriptor {
     },
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct Entry {
     /// Where the entry starts in the log.
     position: u64,
@@ -210,37 +222,40 @@ struct Entry {
     descriptors: Vec<Descriptor>,
 }
 
-/// Copies `len` bytes of the circular log starting at `position`, wrapping at its end.
-fn log_bytes(log: &[u8], position: u64, len: u64) -> Vec<u8> {
-    let mut out = Vec::with_capacity(len as usize);
-    let mut pos = position as usize;
-    while out.len() < len as usize {
-        let n = (len as usize - out.len()).min(log.len() - pos);
-        out.extend_from_slice(&log[pos..pos + n]);
-        pos = (pos + n) % log.len();
+/// The `len` bytes of the circular log starting at `position`, copied only when they wrap past
+/// its end.
+fn log_bytes(log: &[u8], position: u64, len: u64) -> Cow<'_, [u8]> {
+    let (position, len) = (position as usize, len as usize);
+    if position + len <= log.len() {
+        return Cow::Borrowed(&log[position..position + len]);
     }
-    out
+    let mut out = Vec::with_capacity(len);
+    out.extend_from_slice(&log[position..]);
+    out.extend_from_slice(&log[..len - (log.len() - position)]);
+    Cow::Owned(out)
 }
 
 /// Reads and validates the log entry at `position` ([MS-VHDX] 2.3.1): signature, sizes, log
 /// GUID, checksum, and every descriptor and data sector with its sequence number.
 fn parse_entry(log: &[u8], position: u64, log_guid: Guid) -> Option<Entry> {
     let log_len = log.len() as u64;
-    let head = log_bytes(log, position, 64);
+    // The header is checked first, in place: most positions hold no entry. Positions are whole
+    // log sectors, so the 64-byte header never wraps.
+    let head = &log[position as usize..position as usize + 64];
     if &head[0..4] != b"loge" {
         return None;
     }
-    let length = u64::from(le_u32(&head, 8));
-    let tail = u64::from(le_u32(&head, 12));
-    let sequence_number = le_u64(&head, 16);
-    let descriptor_count = u64::from(le_u32(&head, 24));
+    let length = u64::from(le_u32(head, 8));
+    let tail = u64::from(le_u32(head, 12));
+    let sequence_number = le_u64(head, 16);
+    let descriptor_count = u64::from(le_u32(head, 24));
     if length == 0
         || length % LOG_SECTOR != 0
         || length > log_len
         || tail % LOG_SECTOR != 0
         || tail >= log_len
         || sequence_number == 0
-        || Guid::read(&head, 32) != log_guid
+        || Guid::read(head, 32) != log_guid
     {
         return None;
     }
@@ -299,33 +314,40 @@ fn parse_entry(log: &[u8], position: u64, log_guid: Guid) -> Option<Entry> {
         length,
         tail,
         sequence_number,
-        flushed_file_offset: le_u64(&head, 48),
-        last_file_offset: le_u64(&head, 56),
+        flushed_file_offset: le_u64(head, 48),
+        last_file_offset: le_u64(head, 56),
         descriptors,
     })
 }
 
 /// Finds the active sequence with the procedure of [MS-VHDX] 2.3.3, and returns its entries from
 /// the tail entry to the head entry.
-fn active_sequence(log: &[u8], log_guid: Guid) -> Option<Vec<Entry>> {
+fn active_sequence(log: &[u8], log_guid: Guid) -> Option<Vec<Rc<Entry>>> {
     let log_len = log.len() as u64;
     let sectors = (log_len / LOG_SECTOR) as usize;
     // Each position is parsed at most once: the scan below can revisit it many times.
-    let mut parsed: Vec<Option<Option<Entry>>> = vec![None; sectors];
-    let mut entry_at = |position: u64| -> Option<Entry> {
+    let mut parsed: Vec<Option<Option<Rc<Entry>>>> = vec![None; sectors];
+    let mut entry_at = |position: u64| -> Option<Rc<Entry>> {
         parsed[(position / LOG_SECTOR) as usize]
-            .get_or_insert_with(|| parse_entry(log, position, log_guid))
+            .get_or_insert_with(|| parse_entry(log, position, log_guid).map(Rc::new))
             .clone()
     };
+    // Positions known to start no valid sequence. A walk that ends for any reason but the log's
+    // length gives the same last entry from each of its entries, so none of them can start a
+    // valid sequence either: without this, a log of chained entries with a bad tail is walked
+    // once from each of its entries.
+    let mut no_sequence = vec![false; sectors];
 
-    let mut candidate: Option<Vec<Entry>> = None;
+    let mut candidate: Option<Vec<Rc<Entry>>> = None;
     let mut current_tail = 0u64;
     let mut old_tail = 0u64;
     loop {
-        let mut sequence: Vec<Entry> = Vec::new();
+        let mut sequence: Vec<Rc<Entry>> = Vec::new();
         let mut head = current_tail;
         let mut total = 0u64;
-        while let Some(entry) = entry_at(head) {
+        let mut ran_out_of_log = false;
+        let known_invalid = no_sequence[(current_tail / LOG_SECTOR) as usize];
+        while !known_invalid && let Some(entry) = entry_at(head) {
             if let Some(last) = sequence.last()
                 && entry.sequence_number != last.sequence_number.wrapping_add(1)
             {
@@ -334,6 +356,7 @@ fn active_sequence(log: &[u8], log_guid: Guid) -> Option<Vec<Entry>> {
             // A sequence cannot be longer than the log; without this a wrapped log could be
             // walked round forever.
             if total + entry.length > log_len {
+                ran_out_of_log = true;
                 break;
             }
             total += entry.length;
@@ -360,6 +383,11 @@ fn active_sequence(log: &[u8], log_guid: Guid) -> Option<Vec<Entry>> {
             }
             current_tail = head;
         } else {
+            if !ran_out_of_log {
+                for e in &sequence {
+                    no_sequence[(e.position / LOG_SECTOR) as usize] = true;
+                }
+            }
             current_tail = (current_tail + LOG_SECTOR) % log_len;
         }
         // The spec stops when the tail moves backwards. It can also come back to where it
@@ -389,21 +417,19 @@ mod tests {
         let mut f = LoggedFile::plain(raw);
         f.patch(0, 12 * 1024, Patch::Zero);
         f.patch(4096, 8192, Patch::Data(vec![7u8; 4096]));
-        f.patch(20 * 1024, 24 * 1024, Patch::Data(vec![9u8; 4096]));
-        assert_eq!(f.len(), 24 * 1024);
+        // Past the end of the file: dropped, and the file keeps its size.
+        f.patch(14 * 1024, 24 * 1024, Patch::Data(vec![9u8; 10 * 1024]));
+        f.patch(20 * 1024, 24 * 1024, Patch::Zero);
+        assert_eq!(f.len(), 16 * 1024);
 
-        let mut buf = vec![0xffu8; 24 * 1024];
+        let mut buf = vec![0xffu8; 16 * 1024];
         f.read(0, &mut buf).unwrap();
         assert!(buf[..4096].iter().all(|&b| b == 0));
         assert!(buf[4096..8192].iter().all(|&b| b == 7));
         assert!(buf[8192..12 * 1024].iter().all(|&b| b == 0));
-        assert!(buf[12 * 1024..16 * 1024].iter().all(|&b| b == 1));
-        assert!(buf[16 * 1024..20 * 1024].iter().all(|&b| b == 0));
-        assert!(buf[20 * 1024..].iter().all(|&b| b == 9));
-        // Wholly past the end of the file on disk.
-        let mut past = [0u8; 4096];
-        f.read(16 * 1024, &mut past).unwrap();
-        assert_eq!(past, [0u8; 4096]);
+        assert!(buf[12 * 1024..14 * 1024].iter().all(|&b| b == 1));
+        assert!(buf[14 * 1024..].iter().all(|&b| b == 9));
+        assert!(f.read(16 * 1024, &mut [0u8; 1]).is_err());
 
         // A later zero range over part of a zero patch and part of a data patch.
         f.patch(2048, 6144, Patch::Zero);
@@ -415,6 +441,6 @@ mod tests {
         assert_eq!(piece, [0, 0, 0, 0, 7, 7, 7, 7, 7, 7]);
         f.read(0, &mut piece).unwrap();
         assert_eq!(piece, [0u8; 10]);
-        assert!(f.read(24 * 1024 - 1, &mut [0u8; 2]).is_err());
+        assert!(f.read(16 * 1024 - 1, &mut [0u8; 2]).is_err());
     }
 }

@@ -1,3 +1,5 @@
+//! Helpers for the tests that read the virtual disk fixtures of this directory. The tests of the
+//! `vmdk`, `vhdx` and `ntfs` crates include this file with `#[path]`.
 #![allow(dead_code)]
 
 use std::fs::File;
@@ -84,6 +86,7 @@ pub fn assert_reads_as(image: &dyn ReadAt, expected: &[u8]) {
     assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
 }
 
+/// Writes `bytes` to `name` in `dir` and returns its path.
 pub fn write(dir: &Path, name: &str, bytes: &[u8]) -> PathBuf {
     let path = dir.join(name);
     std::fs::write(&path, bytes).unwrap();

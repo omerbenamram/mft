@@ -1,6 +1,7 @@
 //! Damaged, crafted and hand-built VMDKs: each is read exactly or refused with an error, never
 //! with a panic, a hang or an unbounded allocation.
 
+#[path = "../../../testdata/vm/fixtures.rs"]
 mod common;
 
 use std::io::Write;
@@ -47,6 +48,8 @@ fn truncated_sparse_file_reads_to_an_error() {
         let (_dir, image) = mutated_sparse(|b| b.truncate(keep));
         match image {
             Err(Error::Corrupt(_)) => {}
+            // Without its signature, the file is neither a sparse extent nor a descriptor.
+            Err(Error::Unrecognized(_)) if keep < 4 => {}
             Ok(image) => {
                 let err = read_all(&image).unwrap_err();
                 assert!(matches!(err, Error::Corrupt(_)), "keep {keep}: {err}");
@@ -164,9 +167,10 @@ fn absurd_descriptor_extents_are_refused() {
             "RW 9223372036854775807 ZERO\nRW 9223372036854775807 ZERO\n",
             |e| matches!(e, Error::Corrupt(_)),
         ),
-        ("RW 10 FLAT \"missing.vmdk\" 0\n", |e| {
-            matches!(e, Error::Io(_))
-        }),
+        (
+            "RW 10 FLAT \"missing.vmdk\" 0\n",
+            |e| matches!(e, Error::Io(e) if e.kind() == std::io::ErrorKind::NotFound),
+        ),
         ("RW 10 SESPARSE \"x-sesparse.vmdk\"\n", |e| {
             matches!(e, Error::Unsupported(_))
         }),
@@ -264,6 +268,15 @@ fn snapshot_that_is_its_own_parent_stops_at_the_chain_limit() {
 #[test]
 fn large_file_without_signature_is_not_a_descriptor() {
     let (_dir, image) = open_bytes("big.vmdk", &vec![b'x'; 5 * 1024 * 1024]);
+    assert!(matches!(image, Err(Error::Unrecognized(_))));
+    let (_dir, image) = open_bytes("small.vmdk", &[0xffu8; 4096]);
+    assert!(matches!(image, Err(Error::Unrecognized(_))));
+    // With its header line, a file that does not parse is a damaged descriptor.
+    let (_dir, image) = open_bytes(
+        "d.vmdk",
+        b"# Disk DescriptorFile
+RW x FLAT \"a\"\n",
+    );
     assert!(matches!(image, Err(Error::Corrupt(_))));
 }
 
@@ -433,4 +446,153 @@ fn esxi_vmfs_extent_reads_as_its_flat_file() {
     let mut got = vec![0u8; data.len()];
     image.read_at(0, &mut got).unwrap();
     assert_eq!(got, data);
+}
+
+#[test]
+fn flat_extent_offset_near_2_pow_64_is_corrupt_when_read() {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "x.vmdk", &[0u8; 512]);
+    let path = write(
+        dir.path(),
+        "d.vmdk",
+        b"RW 4096 FLAT \"x.vmdk\" 36028797018963967\n",
+    );
+    let image = VmdkImage::open(&path).unwrap();
+    let mut buf = [0u8; 1024];
+    let err = image.read_at(1024, &mut buf).unwrap_err();
+    assert!(matches!(err, Error::Corrupt(_)), "{err}");
+}
+
+#[test]
+fn zeroed_grain_flag_does_not_give_a_directory_entry_of_1_a_meaning() {
+    let (_dir, image) = mutated_sparse(|b| {
+        let flags = le32(b, 8) | 0x4;
+        b[8..12].copy_from_slice(&flags.to_le_bytes());
+        let gd = le32(b, 56) as usize * SECTOR;
+        b[gd..gd + 4].copy_from_slice(&1u32.to_le_bytes());
+    });
+    let mut buf = [0u8; 512];
+    let err = image.unwrap().read_at(0, &mut buf).unwrap_err();
+    assert!(matches!(err, Error::Corrupt(_)), "{err}");
+}
+
+/// A snapshot of nothing but zero extents, whose parent has content ID `parent_cid`.
+fn snapshot(cid: u32, parent_cid: u32, hint: &str) -> String {
+    format!(
+        "# Disk DescriptorFile\nCID={cid:08x}\nparentCID={parent_cid:08x}\n\
+         parentFileNameHint=\"{hint}\"\nRW 8 ZERO\n"
+    )
+}
+
+#[test]
+fn files_that_name_each_other_as_parents_are_not_opened_one_inside_another() {
+    // Each file names itself twice (through two paths) as its parent, with a CID that is not
+    // its own. Opening every candidate with its own parents first took 2^31 opens.
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("sub")).unwrap();
+    let path = write(
+        dir.path(),
+        "d.vmdk",
+        snapshot(1, 2, "sub/../d.vmdk").as_bytes(),
+    );
+    let started = std::time::Instant::now();
+    let err = VmdkImage::open(&path).unwrap_err();
+    assert!(matches!(err, Error::MissingParent { .. }), "{err}");
+    assert!(
+        err.to_string().contains("has CID 00000001, not 00000002"),
+        "{err}"
+    );
+    assert!(started.elapsed().as_secs() < 5);
+}
+
+#[test]
+fn parent_search_goes_on_past_a_candidate_that_does_not_open() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("vm")).unwrap();
+    // The hinted path holds a file that is not a VMDK; the parent is beside the snapshot.
+    write(&dir.path().join("vm"), "base.vmdk", &[0xffu8; 4096]);
+    write(
+        dir.path(),
+        "base.vmdk",
+        b"# Disk DescriptorFile\nCID=00000007\nparentCID=ffffffff\nRW 8 ZERO\n",
+    );
+    let path = write(
+        dir.path(),
+        "d.vmdk",
+        snapshot(9, 7, "vm/base.vmdk").as_bytes(),
+    );
+    let image = VmdkImage::open(&path).unwrap();
+    assert_eq!(image.parent().unwrap().descriptor().cid, Some(7));
+}
+
+#[test]
+fn extent_names_outside_the_descriptor_directory_are_looked_for_beside_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let case = dir.path().join("case");
+    std::fs::create_dir(&case).unwrap();
+    // A file that the names point at, which must not be read.
+    write(dir.path(), "x-flat.vmdk", &[0xeeu8; 1024]);
+    write(&case, "x-flat.vmdk", &[0x11u8; 1024]);
+    let outside = dir.path().join("x-flat.vmdk");
+    for name in [
+        outside.to_str().unwrap(),
+        "../x-flat.vmdk",
+        r"C:\VMs\x-flat.vmdk",
+    ] {
+        let text = format!("RW 2 FLAT \"{name}\" 0\n");
+        let path = write(&case, "x.vmdk", text.as_bytes());
+        let image = VmdkImage::open(&path).unwrap();
+        let mut buf = [0u8; 1024];
+        image.read_at(0, &mut buf).unwrap();
+        assert_eq!(buf, [0x11u8; 1024], "{name}");
+    }
+    // A relative name that stays inside the directory is followed.
+    std::fs::create_dir(case.join("disks")).unwrap();
+    write(&case.join("disks"), "y-flat.vmdk", &[0x22u8; 1024]);
+    let path = write(&case, "y.vmdk", b"RW 2 FLAT \"disks/y-flat.vmdk\" 0\n");
+    let mut buf = [0u8; 1024];
+    VmdkImage::open(&path)
+        .unwrap()
+        .read_at(0, &mut buf)
+        .unwrap();
+    assert_eq!(buf, [0x22u8; 1024]);
+}
+
+#[cfg(unix)]
+#[test]
+fn extent_that_is_not_a_regular_file_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let fifo = dir.path().join("x-flat.vmdk");
+    let made = std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let path = write(dir.path(), "x.vmdk", b"RW 2 FLAT \"x-flat.vmdk\" 0\n");
+    let err = VmdkImage::open(&path).unwrap_err();
+    assert!(matches!(err, Error::Unsupported(_)), "{err}");
+    // A directory is not one either.
+    let path = write(dir.path(), "y.vmdk", b"RW 2 FLAT \".\" 0\n");
+    assert!(VmdkImage::open(&path).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn parent_search_stops_after_a_bounded_number_of_files() {
+    // Every snapshot of a 30-deep chain is found at two paths (`x/x` links back to `x`), and the
+    // base disk is missing. Each copy has the right CID, so each is opened with its own parents:
+    // without a limit on the files opened, that is 2^30 opens.
+    let dir = tempfile::tempdir().unwrap();
+    let x = dir.path().join("x");
+    std::fs::create_dir(&x).unwrap();
+    std::os::unix::fs::symlink(".", x.join("x")).unwrap();
+    for level in 0..30u32 {
+        let text = snapshot(level + 1, level + 2, &format!("x/l{}.vmdk", level + 1));
+        write(&x, &format!("l{level}.vmdk"), text.as_bytes());
+    }
+    let started = std::time::Instant::now();
+    let err = VmdkImage::open(x.join("l0.vmdk")).unwrap_err();
+    assert!(matches!(err, Error::Unsupported(_)), "{err}");
+    assert!(err.to_string().contains("files opened"), "{err}");
+    assert!(started.elapsed().as_secs() < 5);
 }

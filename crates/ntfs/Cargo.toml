@@ -29,18 +29,11 @@ hex = "0.4"
 # Shared random-access trait used by image backends.
 forensic-image = { path = "../forensic-image" }
 
-# Reuse the workspace AFF reader implementation.
-aff = { path = "../aff" }
+# Opens images of every format; re-exported as `ntfs::image`.
+disk-image = { path = "../disk-image" }
 
 # Reuse the existing MFT parser for record decoding (MIT/Apache).
 mft = { path = "../..", version = "0.11.0" }
-
-# EWF/E01 reader/writer (extracted from `ntfs::image::ewf`).
-ewf = { path = "../ewf" }
-
-# Virtual machine disks: VMDK, and VHDX/VHD.
-vmdk = { path = "../vmdk" }
-vhdx = { path = "../vhdx" }
 
 [dev-dependencies]
 # Used by regression tests that validate file content hashes against `testdata/ntfs/ntfs1-gen2.xml`.

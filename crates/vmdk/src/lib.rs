@@ -12,10 +12,9 @@
 #![cfg_attr(doctest, doc = include_str!("../README.md"))]
 
 mod descriptor;
-mod error;
 mod image;
 mod sparse;
 
-pub use descriptor::{AccessMode, Descriptor, ExtentDescriptor, ExtentType, MAX_DESCRIPTOR_BYTES};
-pub use error::{Error, Result};
+pub use descriptor::{AccessMode, Descriptor, ExtentDescriptor, ExtentType};
+pub use forensic_image::{Error, Result};
 pub use image::VmdkImage;

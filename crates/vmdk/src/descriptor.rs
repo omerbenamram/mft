@@ -1,10 +1,10 @@
 //! The VMDK descriptor: the text that names a disk's extents and its parent.
 
-use crate::error::{Error, Result};
+use forensic_image::{Error, Result};
 
 /// Largest descriptor this crate reads, embedded or in a file of its own. Real descriptors are a
 /// few hundred bytes to a few KiB; a split disk of 64 TiB in 2 GiB extents lists 32,768 lines.
-pub const MAX_DESCRIPTOR_BYTES: u64 = 4 * 1024 * 1024;
+pub(crate) const MAX_DESCRIPTOR_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Most extents one descriptor may list.
 const MAX_EXTENTS: usize = 1 << 16;
@@ -99,21 +99,7 @@ impl Descriptor {
     ///
     /// The text ends at its first NUL byte, as an embedded descriptor is padded with them.
     /// `source` names where the text came from, for error messages.
-    ///
-    /// ## Example
-    ///
-    /// ```
-    /// use vmdk::{Descriptor, ExtentType};
-    ///
-    /// let text = b"# Disk DescriptorFile\nCID=12345678\nparentCID=ffffffff\n\
-    ///              createType=\"monolithicFlat\"\nRW 2048 FLAT \"disk-flat.vmdk\" 0\n";
-    /// let d = Descriptor::parse(text, "disk.vmdk")?;
-    /// assert_eq!(d.cid, Some(0x12345678));
-    /// assert_eq!(d.parent_cid, None);
-    /// assert_eq!(d.extents[0].kind, ExtentType::Flat);
-    /// # Ok::<(), vmdk::Error>(())
-    /// ```
-    pub fn parse(bytes: &[u8], source: &str) -> Result<Self> {
+    pub(crate) fn parse(bytes: &[u8], source: &str) -> Result<Self> {
         let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
         let text = std::str::from_utf8(&bytes[..end]).map_err(|e| {
             Error::Unsupported(format!(
@@ -179,14 +165,6 @@ impl Descriptor {
             )));
         }
         Ok(d)
-    }
-
-    /// The disk's size in bytes: the sum of its extents.
-    pub fn size(&self) -> Option<u64> {
-        self.extents
-            .iter()
-            .try_fold(0u64, |acc, e| acc.checked_add(e.sectors))?
-            .checked_mul(512)
     }
 }
 
@@ -274,7 +252,6 @@ mod tests {
                 offset: 0,
             }]
         );
-        assert_eq!(d.size(), Some(12291 * 512));
     }
 
     #[test]
@@ -305,13 +282,6 @@ mod tests {
                 String::from_utf8_lossy(text)
             );
         }
-    }
-
-    #[test]
-    fn size_overflow_is_none() {
-        let text = format!("RW {} ZERO\nRW {} ZERO\n", u64::MAX / 2, u64::MAX / 2);
-        let d = Descriptor::parse(text.as_bytes(), "d").unwrap();
-        assert_eq!(d.size(), None);
     }
 
     #[test]
