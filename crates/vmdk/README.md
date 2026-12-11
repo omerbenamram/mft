@@ -18,26 +18,31 @@ Read-only reader for VMware virtual disks (VMDK). `VmdkImage` implements the wor
 
 ## Where extent files are looked for
 
-A descriptor names its extent files. A relative name whose parts are all plain file names (no
-`..`, and no `:`, so no drive letter in any part) is joined to the descriptor's directory, as
-VMware and qemu do. Any other name, such as an absolute one or one with `..`, is looked for by
-its file name beside the descriptor, with a warning in the log; libvmdk does this with every name.
-qemu would follow such a name, but evidence is rarely where the virtual machine kept it, and a
-crafted descriptor must not make a file of the examining machine read as the disk. The same
-names are accepted on every host. Only regular files are opened, so a name that points at a FIFO
-or a device is refused.
+A descriptor names its extent files. A relative name whose parts are all plain file names is
+joined to the descriptor's directory, as VMware and qemu do. A plain file name is not `..`; on
+Windows it also has no `:` (so no drive letter in any part), is not only dots and spaces, and is
+not a device name such as `NUL` or `COM1.vmdk`. Any other name, such as an absolute one or one
+with `..`, is looked for by its file name beside the descriptor, with a warning in the log;
+libvmdk does this with every name. qemu would follow such a name, but evidence is rarely where
+the virtual machine kept it, and a crafted descriptor must not make a file of the examining
+machine read as the disk. Only regular files are opened, so a name that points at a FIFO or a
+device is refused. The descriptor's own path is made absolute when the disk is opened, so a
+later change of the current directory does not change which files are read.
 
 Every extent file must exist when the disk is opened, and the header of each sparse extent is
 checked then. A file is only opened when it is first read, and its grain directory is loaded
-then. At most 32 extent files of a disk and its parents are open at one time, and the grain
-directories and caches held for them are kept to about 256 MiB; the least recently read are
-closed first. So a split disk with many snapshots does not run out of file descriptors.
+then. When another file is opened, idle extent files (ones that no read is using) are closed,
+least recently read first, until at most 32 of a disk and its parents are open and the grain
+directories and caches held for them add up to at most 256 MiB. Files that reads in progress use
+stay open until those reads end, so a read through a chain of snapshots can use more for a
+while. So a split disk with many snapshots does not run out of file descriptors.
 
 Anything else is an error, not a guess: a file that is neither a sparse extent nor a descriptor
 returns `Error::Unrecognized`. ESXi `VMFSSPARSE` (`COWD`) and `SESPARSE` extents, VMware
-change-tracking files (`-ctk.vmdk`, told by that name, since no reference documents how they
-start) and raw device mappings return `Error::Unsupported`, and a damaged table returns `Error::Corrupt` with the
-file and offset. A grain directory entry of 1 in an extent with zeroed-grain entries is
+change-tracking files and raw device mappings return `Error::Unsupported`. A change-tracking
+file is told by its name, `-ctk.vmdk`, when it is not a descriptor or a sparse extent: no
+reference documents how one starts. A damaged table returns `Error::Corrupt` with the file and
+offset. A grain directory entry of 1 in an extent with zeroed-grain entries is
 `Error::Corrupt`: VMware's specification defines 1 only for a grain table entry.
 
 ## Example

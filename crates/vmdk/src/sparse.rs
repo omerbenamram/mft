@@ -32,6 +32,12 @@ const MARKER_FOOTER: u32 = 3;
 const MAX_GRAIN_SECTORS: u64 = 1 << 16;
 /// VMware's grain tables hold 512 entries; a larger table is refused.
 const MAX_GTES_PER_GT: u32 = 512;
+/// Most entries in a grain directory: 2^21, an 8 MiB directory. At VMware's default 512 entries
+/// per grain table and 64 KiB grains, each table maps 32 MiB, so 2^21 tables map 64 TiB, more
+/// than the 62 TiB that VMware allows for any disk. Without a limit, a sparse file of grain size 1
+/// with 1 entry per table needs a 4-byte entry for each 512 bytes of capacity, as large as the
+/// file can be.
+const MAX_GD_ENTRIES: u64 = 1 << 21;
 /// Grain tables kept in memory: 512 tables of 2 KiB, which map 16 GiB of 64 KiB grains.
 const GRAIN_TABLE_CACHE: usize = 512;
 /// Memory for decompressed grains of a compressed extent.
@@ -174,15 +180,23 @@ fn read_u32_table(file: &RawImage, sector: u64, count: u64) -> Result<Option<Vec
     let Some((start, bytes)) = u32_table_range(file.len(), sector, count) else {
         return Ok(None);
     };
-    let mut raw = vec![0u8; bytes as usize];
-    file.read_exact_at(start, &mut raw)?;
-    Ok(Some(
-        raw.as_chunks::<4>()
-            .0
-            .iter()
-            .map(|c| u32::from_le_bytes(*c))
-            .collect(),
-    ))
+    // Read in pieces, so that the bytes are not held twice.
+    let mut table = Vec::with_capacity((bytes / 4) as usize);
+    let mut raw = vec![0u8; bytes.min(64 * 1024) as usize];
+    let mut at = start;
+    while at < start + bytes {
+        let piece = &mut raw[..(start + bytes - at).min(64 * 1024) as usize];
+        file.read_exact_at(at, piece)?;
+        table.extend(
+            piece
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| u32::from_le_bytes(*c)),
+        );
+        at += piece.len() as u64;
+    }
+    Ok(Some(table))
 }
 
 /// What the header of a hosted sparse extent (or the footer of a stream-optimized one) says: all
@@ -264,6 +278,13 @@ impl SparseLayout {
         })?;
         let gtes_per_gt = u64::from(header.num_gtes_per_gt);
         let gd_entries = header.capacity.div_ceil(gtes_per_gt * header.grain_size);
+        if gd_entries > MAX_GD_ENTRIES {
+            return Err(Error::Unsupported(format!(
+                "{name}: grain directory of {gd_entries} entries (more than {MAX_GD_ENTRIES}): \
+                 {} sectors in grains of {} sectors and tables of {gtes_per_gt} entries",
+                header.capacity, header.grain_size
+            )));
+        }
         let rgd_offset =
             (header.flags & FLAG_REDUNDANT_GRAIN_TABLE != 0).then_some(header.rgd_offset);
 
@@ -337,6 +358,12 @@ impl SparseLayout {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread loaded a sparse extent's grain directories.
+    pub(crate) static LOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// An open hosted sparse extent, with its grain directory in memory.
 pub(crate) struct SparseExtent {
     path: PathBuf,
@@ -364,6 +391,8 @@ impl SparseExtent {
     /// Opens the extent `file`, found at `path`, whose header gave `layout`: reads its grain
     /// directories.
     pub(crate) fn load(file: RawImage, path: &Path, layout: SparseLayout) -> Result<Self> {
+        #[cfg(test)]
+        LOADS.with(|n| n.set(n.get() + 1));
         let name = path.display().to_string();
         let file_len = file.len();
         let entries = layout.gd_entries;
@@ -412,17 +441,20 @@ impl SparseExtent {
         })
     }
 
-    /// The most memory that the extent holds: its grain directories, and its caches when full.
+    /// The memory that the extent holds now: its grain directories and its caches.
     pub(crate) fn memory_bytes(&self) -> u64 {
         let directories =
             self.grain_directory.len() + self.backup_directory.as_ref().map_or(0, Vec::len);
-        let tables = GRAIN_TABLE_CACHE as u64 * self.layout.gtes_per_gt * 4;
-        let grains = if self.layout.compressed {
-            self.grains.lock().expect("poisoned").cap().get() as u64 * self.layout.grain_bytes
-        } else {
-            0
-        };
-        directories as u64 * 4 + tables + grains
+        let tables = self.grain_tables.lock().expect("poisoned").len() as u64;
+        let grains = self.grains.lock().expect("poisoned").len() as u64;
+        directories as u64 * 4
+            + tables * self.layout.gtes_per_gt * 4
+            + grains * self.layout.grain_bytes
+    }
+
+    /// What the extent's header said when it was opened.
+    pub(crate) fn layout(&self) -> SparseLayout {
+        self.layout
     }
 
     /// Loads grain table `index` of the grain directory; `None` when its entry is unallocated.
@@ -441,7 +473,13 @@ impl SparseExtent {
                     })
             })
         };
-        let gde = self.grain_directory[index as usize];
+        let Some(&gde) = self.grain_directory.get(index as usize) else {
+            return Err(Error::Corrupt(format!(
+                "{}: grain table {index} is past the grain directory of {} entries",
+                self.path.display(),
+                self.grain_directory.len()
+            )));
+        };
         match gde {
             0 => return Ok(None),
             // VMware's specification defines 1 only for a grain table entry. qemu reads it as a
@@ -460,7 +498,7 @@ impl SparseExtent {
                 let Some(&backup) = self
                     .backup_directory
                     .as_ref()
-                    .map(|b| &b[index as usize])
+                    .and_then(|b| b.get(index as usize))
                     .filter(|&&b| b > 1)
                 else {
                     return Err(Error::Corrupt(why));
@@ -482,7 +520,14 @@ impl SparseExtent {
         let Some((_, Some(table))) = current else {
             return Ok(Grain::Unallocated);
         };
-        Ok(match table[(grain % self.layout.gtes_per_gt) as usize] {
+        let entry = (grain % self.layout.gtes_per_gt) as usize;
+        let Some(&gte) = table.get(entry) else {
+            return Err(Error::Corrupt(format!(
+                "{}: grain table {index} has no entry {entry}",
+                self.path.display()
+            )));
+        };
+        Ok(match gte {
             0 => Grain::Unallocated,
             1 if self.layout.zeroed_gte => Grain::Zero,
             sector => Grain::At(u64::from(sector) * SECTOR),

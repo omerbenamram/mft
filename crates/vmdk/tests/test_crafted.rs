@@ -571,14 +571,16 @@ fn extent_names_outside_the_descriptor_directory_are_looked_for_beside_it() {
     write(dir.path(), "x-flat.vmdk", &[0xeeu8; 1024]);
     write(&case, "x-flat.vmdk", &[0x11u8; 1024]);
     let outside = dir.path().join("x-flat.vmdk");
-    for name in [
+    let mut names = vec![
         outside.to_str().unwrap(),
         "../x-flat.vmdk",
         r"C:\VMs\x-flat.vmdk",
+    ];
+    if cfg!(windows) {
         // On Windows, joining the part `D:` would replace the descriptor's directory.
-        "sub/D:/cases/x-flat.vmdk",
-        r"sub\D:\cases\x-flat.vmdk",
-    ] {
+        names.extend(["sub/D:/cases/x-flat.vmdk", r"sub\D:\cases\x-flat.vmdk"]);
+    }
+    for name in names {
         let text = format!("RW 2 FLAT \"{name}\" 0\n");
         let path = write(&case, "x.vmdk", text.as_bytes());
         let image = VmdkImage::open(&path).unwrap();
@@ -596,6 +598,93 @@ fn extent_names_outside_the_descriptor_directory_are_looked_for_beside_it() {
         .read_at(0, &mut buf)
         .unwrap();
     assert_eq!(buf, [0x22u8; 1024]);
+}
+
+#[cfg(not(windows))]
+#[test]
+fn extent_name_with_colons_is_a_file_name_outside_windows() {
+    let dir = tempfile::tempdir().unwrap();
+    let name = "backup-2024-01-01T12:30:00-flat.vmdk";
+    write(dir.path(), name, &[0x33u8; 1024]);
+    // The text after the last colon names another file, which must not be read.
+    write(dir.path(), "00-flat.vmdk", &[0x44u8; 1024]);
+    let text = format!("RW 2 FLAT \"{name}\" 0\n");
+    let path = write(dir.path(), "x.vmdk", text.as_bytes());
+    let mut buf = [0u8; 1024];
+    VmdkImage::open(&path)
+        .unwrap()
+        .read_at(0, &mut buf)
+        .unwrap();
+    assert_eq!(buf, [0x33u8; 1024]);
+}
+
+#[test]
+fn disk_opened_by_a_relative_path_reads_its_files_after_the_directory_changes() {
+    // The child process runs only this test, so changing its current directory disturbs no
+    // other test.
+    if let Ok(case) = std::env::var("VMDK_TEST_RELATIVE_OPEN") {
+        let case = std::path::Path::new(&case);
+        std::env::set_current_dir(case).unwrap();
+        let image = VmdkImage::open("x.vmdk").unwrap();
+        // Another directory with a file of the same name, which must not be read.
+        std::env::set_current_dir(case.join("elsewhere")).unwrap();
+        let mut buf = [0u8; 1024];
+        image.read_at(0, &mut buf).unwrap();
+        assert_eq!(buf, [0x11u8; 1024]);
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "x-flat.vmdk", &[0x11u8; 1024]);
+    write(dir.path(), "x.vmdk", b"RW 2 FLAT \"x-flat.vmdk\" 0\n");
+    std::fs::create_dir(dir.path().join("elsewhere")).unwrap();
+    write(
+        &dir.path().join("elsewhere"),
+        "x-flat.vmdk",
+        &[0xeeu8; 1024],
+    );
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "disk_opened_by_a_relative_path_reads_its_files_after_the_directory_changes",
+            "--test-threads=1",
+        ])
+        .env("VMDK_TEST_RELATIVE_OPEN", dir.path())
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+#[test]
+fn descriptor_named_like_a_change_tracking_file_opens() {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "web-ctk-flat.vmdk", &[0x55u8; 1024]);
+    let path = write(
+        dir.path(),
+        "web-ctk.vmdk",
+        b"# Disk DescriptorFile\nRW 2 FLAT \"web-ctk-flat.vmdk\" 0\n",
+    );
+    let mut buf = [0u8; 1024];
+    VmdkImage::open(&path)
+        .unwrap()
+        .read_at(0, &mut buf)
+        .unwrap();
+    assert_eq!(buf, [0x55u8; 1024]);
+}
+
+#[test]
+fn grain_directory_larger_than_any_real_disk_needs_is_unsupported() {
+    // A grain of 1 sector and tables of 1 entry: a 4-byte directory entry for every 512 bytes.
+    // 2^26 sectors (32 GiB) need 2^26 entries.
+    let (_dir, image) = mutated_sparse(|b| {
+        b[12..20].copy_from_slice(&(1u64 << 26).to_le_bytes());
+        b[20..28].copy_from_slice(&1u64.to_le_bytes());
+        b[44..48].copy_from_slice(&1u32.to_le_bytes());
+    });
+    let err = image.unwrap_err();
+    assert!(
+        matches!(&err, Error::Unsupported(m) if m.contains("grain directory of")),
+        "{err}"
+    );
 }
 
 #[cfg(unix)]

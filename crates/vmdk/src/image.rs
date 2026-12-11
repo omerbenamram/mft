@@ -56,8 +56,9 @@ struct Extent {
 ///
 /// Extent files are looked for beside the descriptor (see the crate's README for names that point
 /// elsewhere), and only regular files are opened. Each must exist when the disk is opened, but
-/// it is only opened when it is first read, and at most 32 extent files of a disk and its parents
-/// are open at one time.
+/// it is only opened when it is first read. At most 32 extent files of a disk and its parents
+/// that no read is using are kept open; the files that reads in progress use stay open until
+/// those reads end.
 ///
 /// ESXi `VMFSSPARSE` (`COWD`) and `SESPARSE` extents, VMware change-tracking files
 /// (`-ctk.vmdk`) and raw device mappings are refused with [`Error::Unsupported`] when the disk
@@ -155,19 +156,23 @@ impl VmdkImage {
                 "{name} is an ESXi SESPARSE extent"
             )));
         }
-        // No reference documents how a change-tracking file starts (libvmdk lists a signature
-        // with a question mark), so it is told by the name VMware gives it. Its bytes are not
-        // disk content.
-        let file_name = path.file_name().unwrap_or_default().to_string_lossy();
-        if file_name.to_ascii_lowercase().ends_with("-ctk.vmdk") {
-            return Err(Error::Unsupported(format!(
-                "{name} is named as a VMware change-tracking file (-ctk.vmdk), which holds no \
-                 disk data"
-            )));
-        }
+        let unrecognized = |why: String| {
+            // No reference documents how a change-tracking file starts (libvmdk lists a
+            // signature with a question mark), so one that is not a descriptor is told by the
+            // name VMware gives it. Its bytes are not disk content.
+            let file_name = path.file_name().unwrap_or_default().to_string_lossy();
+            if file_name.to_ascii_lowercase().ends_with("-ctk.vmdk") {
+                Error::Unsupported(format!(
+                    "{name} is named as a VMware change-tracking file (-ctk.vmdk), which holds \
+                     no disk data, and {why}"
+                ))
+            } else {
+                Error::Unrecognized(format!("{name}: {why}"))
+            }
+        };
         if file.len() > MAX_DESCRIPTOR_BYTES {
-            return Err(Error::Unrecognized(format!(
-                "{name}: no sparse extent signature, and at {} bytes too large for a descriptor \
+            return Err(unrecognized(format!(
+                "has no sparse extent signature, and at {} bytes is too large for a descriptor \
                  file",
                 file.len()
             )));
@@ -175,8 +180,8 @@ impl VmdkImage {
         let mut text = vec![0u8; file.len() as usize];
         file.read_exact_at(0, &mut text)?;
         match Descriptor::parse(&text, &name) {
-            Err(e) if !Self::probe(&text) => Err(Error::Unrecognized(format!(
-                "{name}: no sparse extent signature and not a descriptor ({e})"
+            Err(e) if !Self::probe(&text) => Err(unrecognized(format!(
+                "has no sparse extent signature and is not a descriptor ({e})"
             ))),
             parsed => Ok((parsed?, None)),
         }
@@ -281,6 +286,10 @@ impl Layer for VmdkImage {
     }
 
     fn open_layer(path: &Path) -> Result<(Self, Option<ParentLink>)> {
+        // Extent files are opened by their path long after this returns, and again after they
+        // are closed: a path relative to the current directory would then name another file
+        // once the process changes directory.
+        let path = &std::path::absolute(path)?;
         let name = path.display().to_string();
         let (descriptor, mut embedded) = Self::read_descriptor(path)?;
 
@@ -496,5 +505,74 @@ mod tests {
         image.read_at(0, &mut buf).unwrap();
         assert!(buf.iter().all(|&b| b == 0));
         assert_eq!(image.files.open_count(), 1);
+    }
+
+    /// A compressed sparse extent of 256 sectors in 64 KiB grains, all unallocated, with an
+    /// embedded descriptor that makes it snapshot `level` of a chain (level 0 is the base).
+    fn compressed_snapshot(level: u32) -> Vec<u8> {
+        let mut f = vec![0u8; 8 * 512];
+        f[0..4].copy_from_slice(b"KDMV");
+        f[4..8].copy_from_slice(&3u32.to_le_bytes());
+        f[8..12].copy_from_slice(&0x1_0000u32.to_le_bytes());
+        f[12..20].copy_from_slice(&256u64.to_le_bytes());
+        f[20..28].copy_from_slice(&128u64.to_le_bytes());
+        f[28..36].copy_from_slice(&6u64.to_le_bytes());
+        f[36..44].copy_from_slice(&2u64.to_le_bytes());
+        f[44..48].copy_from_slice(&512u32.to_le_bytes());
+        f[56..64].copy_from_slice(&1u64.to_le_bytes());
+        f[77..79].copy_from_slice(&1u16.to_le_bytes());
+        f[512..516].copy_from_slice(&2u32.to_le_bytes());
+        let parent = match level {
+            0 => "parentCID=ffffffff\n".to_string(),
+            _ => format!(
+                "parentCID={level:08x}\nparentFileNameHint=\"l{}.vmdk\"\n",
+                level - 1
+            ),
+        };
+        let text = format!(
+            "# Disk DescriptorFile\nCID={:08x}\n{parent}RW 256 SPARSE \"l{level}.vmdk\"\n",
+            level + 1
+        );
+        f[6 * 512..6 * 512 + text.len()].copy_from_slice(text.as_bytes());
+        f
+    }
+
+    #[test]
+    fn chain_of_compressed_snapshots_loads_each_extent_once() {
+        // Each layer could cache 16 MiB of inflated grains, so 20 layers counted at that size
+        // exceed the memory limit: closing some on every read loaded them again on the next.
+        let dir = tempfile::tempdir().unwrap();
+        for level in 0..20 {
+            write(
+                dir.path(),
+                &format!("l{level}.vmdk"),
+                &compressed_snapshot(level),
+            );
+        }
+        let image = VmdkImage::open(dir.path().join("l19.vmdk")).unwrap();
+        let before = crate::sparse::LOADS.with(|n| n.get());
+        let mut buf = vec![0xffu8; 256 * 512];
+        for _ in 0..5 {
+            image.read_at(0, &mut buf).unwrap();
+        }
+        assert!(buf.iter().all(|&b| b == 0));
+        assert_eq!(crate::sparse::LOADS.with(|n| n.get()) - before, 20);
+    }
+
+    #[test]
+    fn sparse_header_that_changed_between_two_reads_is_corrupt() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write(dir.path(), "s.vmdk", &small_sparse_extent());
+        let read = |path: &Path| SparseLayout::read(&RawImage::open(path).unwrap(), path).unwrap();
+        let first = read(&path);
+        let mut changed = small_sparse_extent();
+        changed[12..20].copy_from_slice(&64u64.to_le_bytes());
+        std::fs::write(&path, &changed).unwrap();
+        let second = read(&path);
+        let files = ExtentFiles::default();
+        let key: Arc<Path> = path.into();
+        files.sparse(&key, second).unwrap();
+        let err = files.sparse(&key, first).unwrap_err();
+        assert!(matches!(err, Error::Corrupt(_)), "{err}");
     }
 }
