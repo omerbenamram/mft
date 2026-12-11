@@ -53,6 +53,24 @@ pub struct FileReport {
     pub read: FileRead,
 }
 
+impl FileReport {
+    pub(crate) fn has_unmapped_clusters(&self) -> bool {
+        self.clusters_missing > 0 || self.clusters_past_volume_end > 0
+    }
+
+    pub(crate) fn is_incomplete(&self) -> bool {
+        self.has_unmapped_clusters()
+            || match self.read {
+                FileRead::NotRead { .. } => true,
+                FileRead::Input {
+                    cut_short,
+                    file_header,
+                    ..
+                } => cut_short.is_some() || file_header == FileHeader::Unreadable,
+            }
+    }
+}
+
 /// Whether a file is allocated or deleted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]

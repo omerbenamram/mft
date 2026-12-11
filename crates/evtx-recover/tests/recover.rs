@@ -451,6 +451,7 @@ fn a_volume_whose_mft_cannot_be_read_is_reported_and_the_image_still_carved() {
     );
     assert!(report.files.is_empty());
     let json = serde_json::to_value(&report).unwrap();
+    assert_eq!(json["incomplete"], true);
     assert!(json["carve"]["chunks_by_place"].is_null());
     assert!(json["carve"]["lone_records_by_place"].is_null());
     let carved = log(

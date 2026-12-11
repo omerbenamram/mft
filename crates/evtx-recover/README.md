@@ -42,9 +42,16 @@ the summary. `--carve off` reads only the files; `--carve chunks`, `lone-records
 `lone-records-and-manifests` (the default) say what the image is carved for.
 `--no-slack-records` leaves out the old records in the slack of each chunk. It refuses to
 replace a file in the output directory unless given `--overwrite`, and never replaces the image.
-It exits with status 1 and a message when the image can't be opened, the image can't be read
-to carve it, or the output can't be written. An image with no NTFS volume, or with no logs, is
-no error: the summary says what was found.
+
+The exit status also applies to `--json`.
+
+- **0** means recovery completed, even if no NTFS volumes or logs were found. Gaps in record
+  IDs alone do not indicate a read failure.
+- **1** means the image could not be opened or carved, or the output could not be written.
+- **2** means the command-line arguments were invalid.
+- **3** means partial results were written. The scan skipped a volume or file, a read failed,
+  or the rebuild lost data. Check `incomplete` in `recover-report.json` for the whole run.
+  The same field in `rebuild-report.json` covers only the inputs passed to the rebuild.
 
 ## Library
 

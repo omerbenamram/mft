@@ -276,6 +276,10 @@ fn content_of(sector: &[u8; 512]) -> Content {
 /// behind, and its partitions are then looked at too, for what they hold.
 pub(crate) fn find(image: &dyn ReadAt) -> Found {
     let mut found = Found::default();
+    if image.len() < MBR_SECTOR_SIZE {
+        found.note(0, PartitionTableProblem::NoVolumeOrPartitionTable);
+        return found;
+    }
     let Some(sector0) = read_sector(image, 0) else {
         found.note(0, PartitionTableProblem::FirstSectorUnreadable);
         gpt(image, &mut found);

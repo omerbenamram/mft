@@ -38,12 +38,9 @@ fn prints_a_summary_and_writes_the_logs() {
         .arg(&out_dir)
         .output()
         .unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert_eq!(out.status.code(), Some(3));
     let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("2 records left out"), "{stdout}");
     assert!(
         stdout.contains("MBR partition 0 at offset 1048576: NTFS, 4 .evtx files"),
         "{stdout}"
@@ -76,6 +73,8 @@ fn skipping_files_makes_the_location_of_carved_data_unknown() {
         serde_json::from_slice(&std::fs::read(out_dir.join(evtx_recover::RECOVER_REPORT)).unwrap())
             .unwrap();
     assert_eq!(json["files_over_limit"], 4);
+    assert_eq!(out.status.code(), Some(3));
+    assert_eq!(json["incomplete"], true);
     let carve = &json["carve"];
     assert_eq!(carve["chunks"], 6);
     assert_eq!(carve["lone_records"], 8);
@@ -104,11 +103,76 @@ fn prints_the_report_as_json() {
     );
     let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     let report = &json["recover"];
+    assert_eq!(report["incomplete"], false);
     assert_eq!(report["files"].as_array().unwrap().len(), 4);
     assert_eq!(report["carve"], serde_json::Value::Null);
     assert_eq!(report["volumes"][0]["location"]["kind"], "mbr_partition");
     assert_eq!(report["volumes"][0]["status"], "read");
     assert_eq!(json["rebuild"]["inputs"].as_array().unwrap().len(), 4);
+}
+
+#[test]
+fn partial_json_distinguishes_rebuild_loss_from_a_skipped_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let image = unpack("disk.vmdk", dir.path());
+    for (name, args, rebuild_lost_records) in [
+        ("carve", &[][..], true),
+        (
+            "limited",
+            &["--carve", "off", "--max-files", "1"][..],
+            false,
+        ),
+    ] {
+        let out = Command::cargo_bin("evtx-recover")
+            .unwrap()
+            .arg(&image)
+            .args(args)
+            .args(["--json", "-o"])
+            .arg(dir.path().join(name))
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(3));
+        let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(json["recover"]["incomplete"], true);
+        assert_eq!(json["rebuild"]["incomplete"], rebuild_lost_records);
+    }
+}
+
+#[test]
+fn a_damaged_mft_record_makes_the_scan_partial() {
+    let mut bytes = SynthVolume::new(256, 32).into_image();
+    let at = synth::MFT_LCN as usize * synth::CLUSTER_SIZE + 20 * synth::MFT_RECORD_SIZE;
+    bytes[at..at + 4].copy_from_slice(b"BAD!");
+    let dir = tempfile::tempdir().unwrap();
+    let image = dir.path().join("damaged.raw");
+    std::fs::write(&image, bytes).unwrap();
+    let out = Command::cargo_bin("evtx-recover")
+        .unwrap()
+        .arg(image)
+        .arg("-o")
+        .arg(dir.path().join("out"))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(3));
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.contains("1 unreadable"), "{stdout}");
+    assert!(stdout.contains("allocation map is incomplete"), "{stdout}");
+}
+
+#[test]
+fn a_clean_image_without_logs_succeeds() {
+    let dir = tempfile::tempdir().unwrap();
+    let image = dir.path().join("blank.raw");
+    for size in [0, 4096] {
+        std::fs::write(&image, vec![0; size]).unwrap();
+        Command::cargo_bin("evtx-recover")
+            .unwrap()
+            .arg(&image)
+            .arg("-o")
+            .arg(dir.path().join(size.to_string()))
+            .assert()
+            .success();
+    }
 }
 
 #[test]
@@ -121,7 +185,7 @@ fn fails_with_a_message_when_the_image_cannot_be_opened() {
         .arg(dir.path().join("out"))
         .output()
         .unwrap();
-    assert!(!out.status.success());
+    assert_eq!(out.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("failed to open the image"), "{stderr}");
 }
@@ -153,11 +217,8 @@ fn summary_escapes_control_and_direction_characters_of_names_from_the_image() {
         .arg(dir.path().join("out"))
         .output()
         .unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    // The resident file is too small to contain an EVTX chunk and was skipped.
+    assert_eq!(out.status.code(), Some(3));
     let stdout = String::from_utf8(out.stdout).unwrap();
     assert!(!stdout.contains(['\u{1b}', '\u{202e}']), "{stdout:?}");
     assert!(

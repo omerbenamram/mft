@@ -18,6 +18,8 @@ use simplelog::{ColorChoice, ConfigBuilder, LevelFilter, TermLogger, TerminalMod
 /// allocated and deleted, read through the file system, and the chunks and records carved from
 /// the whole image. Writes the logs as rebuilt .evtx files, each record once, and reports where
 /// the records came from.
+///
+/// Exits with status 3 after writing partial results if inputs were skipped or data was lost.
 #[derive(Debug, Parser)]
 #[command(version)]
 struct Cli {
@@ -98,7 +100,7 @@ fn main() -> ExitCode {
         ColorChoice::Auto,
     );
     match run(&cli) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(status) => status,
         Err(err) => {
             eprintln!("evtx-recover: error: {err:#}");
             ExitCode::FAILURE
@@ -106,7 +108,7 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(cli: &Cli) -> anyhow::Result<()> {
+fn run(cli: &Cli) -> anyhow::Result<ExitCode> {
     let options = RecoverOptions::new()
         .carving(cli.carve.into())
         .slack_records(if cli.no_slack_records {
@@ -128,7 +130,13 @@ fn run(cli: &Cli) -> anyhow::Result<()> {
     } else {
         print!("{}", summary(cli, &report));
     }
-    Ok(())
+    if report.incomplete {
+        eprintln!(
+            "evtx-recover: incomplete recovery. See {RECOVER_REPORT} and {REBUILD_REPORT} for details."
+        );
+        return Ok(ExitCode::from(3));
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 /// `text`, from the image, with the characters that a terminal would act on written out as
@@ -190,15 +198,17 @@ fn summary(cli: &Cli, report: &Report) -> String {
             VolumeStatus::Read {
                 evtx_files,
                 mft_records_not_scanned: 0,
+                unreadable_mft_records: 0,
                 ..
             } => format!("NTFS, {evtx_files} .evtx files"),
             VolumeStatus::Read {
                 evtx_files,
                 mft_records_not_scanned,
+                unreadable_mft_records,
                 ..
             } => format!(
-                "NTFS, {evtx_files} .evtx files; {mft_records_not_scanned} MFT records that \
-                 the size of $MFT states past what its runs map were not looked at"
+                "NTFS, {evtx_files} .evtx files. MFT records: {unreadable_mft_records} unreadable, \
+                 {mft_records_not_scanned} beyond the mapped range"
             ),
             VolumeStatus::Failed { error } => format!("NTFS, not read: {}", shown(error)),
             VolumeStatus::BitLocker => "BitLocker, not decrypted".to_string(),

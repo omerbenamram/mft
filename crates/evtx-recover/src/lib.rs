@@ -207,6 +207,9 @@ pub enum Error {
 #[derive(Debug, Clone, Serialize)]
 #[non_exhaustive]
 pub struct Report {
+    /// A volume, file or record was skipped or could not be read in full, or the rebuild
+    /// reported losses. Gaps in record IDs alone do not imply an incomplete recovery.
+    pub incomplete: bool,
     /// The image's size in bytes.
     pub image_size: u64,
     /// Each place where a volume was looked for, and what was found there.
@@ -507,13 +510,13 @@ fn run(
         Carving::Off => None,
         Carving::Scan(scan) => Some(logs::carve(Arc::clone(&image), scan).map_err(Error::Carve)?),
     };
+    let scan_incomplete =
+        files_over_limit > 0 || volume_scan_incomplete(&volume_reports, &found.notes);
     let carve_counts = carve.as_ref().map(|carve| {
-        let mapped = files_over_limit == 0
-            && !volume_scan_incomplete(&volume_reports, &found.notes)
+        let mapped = !scan_incomplete
             && found_files.iter().all(|f| {
                 f.report.state != FileState::Allocated
-                    || (f.report.clusters_missing == 0
-                        && f.report.clusters_past_volume_end == 0
+                    || (!f.report.has_unmapped_clusters()
                         && matches!(f.stream, Ok(_) | Err(NotRead::ResidentData)))
             });
         logs::carve_counts(carve, mapped.then_some(found_files.as_slice()))
@@ -541,6 +544,9 @@ fn run(
     info!("the logs were rebuilt in {:.1?}", started.elapsed());
 
     let report = Report {
+        incomplete: scan_incomplete
+            || rebuild_report.is_incomplete()
+            || found_files.iter().any(|f| f.report.is_incomplete()),
         image_size: image.len(),
         volumes: volume_reports,
         partition_table_notes: found.notes,
@@ -632,6 +638,7 @@ mod tests {
 
     fn empty_report() -> Report {
         Report {
+            incomplete: false,
             image_size: 0,
             volumes: Vec::new(),
             partition_table_notes: Vec::new(),
