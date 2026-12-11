@@ -526,8 +526,9 @@ fn run(
 fn write_report(dir: &Path, existing: ExistingFiles, report: &Report) -> io::Result<()> {
     let target = dir.join(RECOVER_REPORT);
     let temporary = dir.join(format!("{RECOVER_REPORT}.{}.partial", std::process::id()));
+    // A file of that name that is there already is not this run's: leave it.
+    let mut file = std::fs::File::create_new(&temporary)?;
     let written = (|| {
-        let mut file = std::fs::File::create_new(&temporary)?;
         serde_json::to_writer_pretty(&mut file, report)?;
         file.write_all(b"\n")?;
         file.sync_all()?;
@@ -572,4 +573,36 @@ fn error_chain(err: &dyn std::error::Error) -> String {
         source = err.source();
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn empty_report() -> Report {
+        Report {
+            image_size: 0,
+            volumes: Vec::new(),
+            partition_table_notes: Vec::new(),
+            files: Vec::new(),
+            files_over_limit: 0,
+            carve: None,
+            rebuild: RebuildReport::default(),
+        }
+    }
+
+    #[test]
+    fn write_report_leaves_a_temporary_file_that_it_did_not_create() {
+        let dir = tempfile::tempdir().unwrap();
+        let temporary = dir
+            .path()
+            .join(format!("{RECOVER_REPORT}.{}.partial", std::process::id()));
+        std::fs::write(&temporary, b"someone else's").unwrap();
+
+        let result = write_report(dir.path(), ExistingFiles::Refuse, &empty_report());
+
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&temporary).unwrap(), b"someone else's");
+        assert!(!dir.path().join(RECOVER_REPORT).exists());
+    }
 }
