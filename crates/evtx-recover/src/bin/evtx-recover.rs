@@ -1,6 +1,7 @@
 //! `evtx-recover`: recovers the Windows event logs of a disk image into a directory.
 #![forbid(unsafe_code)]
 
+use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -130,6 +131,28 @@ fn run(cli: &Cli) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// `text`, from the image, with the characters that a terminal would act on written out as
+/// escapes: control characters (a crafted name can hold an escape sequence) and the Unicode
+/// characters that change the direction of the text after them.
+fn shown(text: &str) -> Cow<'_, str> {
+    fn acts_on_terminal(c: char) -> bool {
+        c.is_control()
+            || matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    }
+    if !text.chars().any(acts_on_terminal) {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len() + 8);
+    for c in text.chars() {
+        if acts_on_terminal(c) {
+            out.extend(c.escape_unicode());
+        } else {
+            out.push(c);
+        }
+    }
+    Cow::Owned(out)
+}
+
 /// The report, short, for a person.
 fn summary(cli: &Cli, report: &Report) -> String {
     let mut out = String::new();
@@ -160,12 +183,12 @@ fn summary(cli: &Cli, report: &Report) -> String {
                 format!("logical partition {number}")
             }
             VolumeLocation::GptPartition { index, name } => {
-                format!("GPT partition {index} ({name})")
+                format!("GPT partition {index} ({})", shown(name))
             }
         };
         let status = match &volume.status {
             VolumeStatus::Read { evtx_files, .. } => format!("NTFS, {evtx_files} .evtx files"),
-            VolumeStatus::Failed { error } => format!("NTFS, not read: {error}"),
+            VolumeStatus::Failed { error } => format!("NTFS, not read: {}", shown(error)),
             VolumeStatus::BitLocker => "BitLocker, not decrypted".to_string(),
             VolumeStatus::NotNtfs => "not NTFS".to_string(),
             VolumeStatus::Unreadable => "its first sector can't be read".to_string(),
@@ -173,7 +196,12 @@ fn summary(cli: &Cli, report: &Report) -> String {
         let _ = writeln!(w, "  {place} at offset {}: {status}", volume.offset);
     }
     for note in &report.partition_table_notes {
-        let _ = writeln!(w, "  at offset {}: {}", note.offset, note.problem);
+        let _ = writeln!(
+            w,
+            "  at offset {}: {}",
+            note.offset,
+            shown(&note.problem.to_string())
+        );
     }
 
     let allocated = report
@@ -215,8 +243,10 @@ fn summary(cli: &Cli, report: &Report) -> String {
         if let FileRead::NotRead { reason } = &file.read {
             let _ = writeln!(
                 w,
-                "  not read: {} (MFT record {}): {reason}",
-                file.path, file.record
+                "  not read: {} (MFT record {}): {}",
+                shown(&file.path),
+                file.record,
+                shown(&reason.to_string())
             );
         }
     }
@@ -283,7 +313,7 @@ fn summary(cli: &Cli, report: &Report) -> String {
     );
     for log in &logs {
         let name = match &log.log {
-            Some(log) => format!("{} on {}", log.channel, log.computer),
+            Some(log) => format!("{} on {}", shown(&log.channel), shown(&log.computer)),
             None => "records of no known log".to_string(),
         };
         let _ = writeln!(
@@ -302,4 +332,19 @@ fn summary(cli: &Cli, report: &Report) -> String {
         cli.output.join(REBUILD_REPORT).display()
     );
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shown_escapes_control_and_direction_characters_only() {
+        assert_eq!(shown("Sécurité.evtx"), "Sécurité.evtx");
+        assert_eq!(shown("a\u{1b}[2Jb\nc\u{7f}"), "a\\u{1b}[2Jb\\u{a}c\\u{7f}");
+        assert_eq!(
+            shown("x\u{202e}y\u{2066}z\u{200f}"),
+            "x\\u{202e}y\\u{2066}z\\u{200f}"
+        );
+    }
 }

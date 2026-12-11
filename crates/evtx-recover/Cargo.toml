@@ -34,3 +34,6 @@ simplelog = "0.12"
 tempfile = "3.27"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 assert_cmd = "2.2.2"
+# For the synthetic NTFS volumes of `crates/ntfs/tests/common/synth.rs`.
+md-5 = "0.11"
+hex = "0.4"

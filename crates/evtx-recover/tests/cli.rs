@@ -7,6 +7,12 @@ use std::path::PathBuf;
 use assert_cmd::Command;
 use flate2::read::GzDecoder;
 
+#[allow(dead_code)]
+#[path = "../../ntfs/tests/common/synth.rs"]
+mod synth;
+
+use synth::{ATTR_DATA, ATTR_FILE_NAME, Record, SynthVolume, file_name_value, resident_attr};
+
 fn unpack(name: &str, dir: &std::path::Path) -> PathBuf {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../testdata/evtx-recover")
@@ -92,4 +98,44 @@ fn fails_with_a_message_when_the_image_cannot_be_opened() {
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("failed to open the image"), "{stderr}");
+}
+
+#[test]
+fn summary_escapes_control_and_direction_characters_of_names_from_the_image() {
+    // A file name that would set the terminal's colour and reverse the text after it.
+    let name = "\u{1b}[31mevil\u{202e}gol.evtx";
+    let mut volume = SynthVolume::new(256, 32);
+    volume.set_record(
+        20,
+        Record::file()
+            .attr(resident_attr(
+                ATTR_FILE_NAME,
+                "",
+                0,
+                &file_name_value(5, name),
+            ))
+            .attr(resident_attr(ATTR_DATA, "", 1, b"x")),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let image = dir.path().join("volume.raw");
+    std::fs::write(&image, volume.into_image()).unwrap();
+
+    let out = Command::cargo_bin("evtx-recover")
+        .unwrap()
+        .arg(&image)
+        .args(["--carve", "off", "-o"])
+        .arg(dir.path().join("out"))
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(!stdout.contains(['\u{1b}', '\u{202e}']), "{stdout:?}");
+    assert!(
+        stdout.contains("\\u{1b}[31mevil\\u{202e}gol.evtx"),
+        "{stdout}"
+    );
 }
