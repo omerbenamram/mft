@@ -12,6 +12,7 @@
 #![cfg_attr(doctest, doc = include_str!("../README.md"))]
 
 mod descriptor;
+mod extent_files;
 mod image;
 mod sparse;
 

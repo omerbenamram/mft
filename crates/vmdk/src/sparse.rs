@@ -159,14 +159,19 @@ fn cached<K: Hash + Eq, V: Clone>(
     Ok(v)
 }
 
+/// Where `count` `u32`s at sector `sector` are, as `(byte offset, bytes)`; `None` when they are
+/// not all inside a file of `file_len` bytes.
+fn u32_table_range(file_len: u64, sector: u64, count: u64) -> Option<(u64, u64)> {
+    sector
+        .checked_mul(SECTOR)
+        .and_then(|start| Some((start, count.checked_mul(4)?)))
+        .filter(|(start, bytes)| start.checked_add(*bytes).is_some_and(|e| e <= file_len))
+}
+
 /// Reads `count` little-endian `u32`s at sector `sector` of `file`; `None` when they are not all
 /// inside the file.
 fn read_u32_table(file: &RawImage, sector: u64, count: u64) -> Result<Option<Vec<u32>>> {
-    let range = sector
-        .checked_mul(SECTOR)
-        .and_then(|start| Some((start, count.checked_mul(4)?)))
-        .filter(|(start, bytes)| start.checked_add(*bytes).is_some_and(|e| e <= file.len()));
-    let Some((start, bytes)) = range else {
+    let Some((start, bytes)) = u32_table_range(file.len(), sector, count) else {
         return Ok(None);
     };
     let mut raw = vec![0u8; bytes as usize];
@@ -180,10 +185,11 @@ fn read_u32_table(file: &RawImage, sector: u64, count: u64) -> Result<Option<Vec
     ))
 }
 
-/// An open hosted sparse extent.
-pub(crate) struct SparseExtent {
-    path: PathBuf,
-    file: RawImage,
+/// What the header of a hosted sparse extent (or the footer of a stream-optimized one) says: all
+/// that is needed to read the extent but its grain directory. Reading it takes two or three
+/// sector reads, so a disk checks each of its extents with it when it is opened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SparseLayout {
     grain_sectors: u64,
     grain_bytes: u64,
     gtes_per_gt: u64,
@@ -192,29 +198,19 @@ pub(crate) struct SparseExtent {
     capacity_bytes: u64,
     /// The embedded descriptor: `(sector, sectors)`.
     descriptor: (u64, u64),
-    grain_directory: Vec<u32>,
-    /// The redundant grain directory, used for a table that the primary one places outside the
-    /// file.
-    backup_directory: Option<Vec<u32>>,
-    grain_tables: Mutex<GrainTableCache>,
-    /// Inflated grains of a compressed extent, for reads of part of a grain.
-    grains: Mutex<LruCache<u64, Arc<Vec<u8>>>>,
+    /// The grain directory's sector.
+    gd_offset: u64,
+    /// The redundant grain directory's sector, when the flags say that there is one.
+    rgd_offset: Option<u64>,
+    /// Entries in a grain directory.
+    gd_entries: u64,
+    unclean_shutdown: bool,
 }
 
-impl std::fmt::Debug for SparseExtent {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SparseExtent")
-            .field("path", &self.path)
-            .field("grain_bytes", &self.grain_bytes)
-            .field("compressed", &self.compressed)
-            .field("capacity_bytes", &self.capacity_bytes)
-            .finish_non_exhaustive()
-    }
-}
-
-impl SparseExtent {
-    /// Opens the extent `file`, found at `path`.
-    pub(crate) fn open(file: RawImage, path: &Path) -> Result<Self> {
+impl SparseLayout {
+    /// Reads the header of the extent `file`, found at `path`, and for a stream-optimized extent
+    /// the footer that holds its grain directory's place.
+    pub(crate) fn read(file: &RawImage, path: &Path) -> Result<Self> {
         let name = path.display().to_string();
         let file_len = file.len();
         let mut buf = [0u8; 512];
@@ -259,10 +255,6 @@ impl SparseExtent {
             header = footer;
         }
 
-        if header.unclean_shutdown {
-            log::warn!("{name}: the extent was not closed cleanly (uncleanShutdown is set)");
-        }
-
         let grain_bytes = header.grain_size * SECTOR;
         let capacity_bytes = header.capacity.checked_mul(SECTOR).ok_or_else(|| {
             Error::Corrupt(format!(
@@ -271,42 +263,23 @@ impl SparseExtent {
             ))
         })?;
         let gtes_per_gt = u64::from(header.num_gtes_per_gt);
-        let entries = header.capacity.div_ceil(gtes_per_gt * header.grain_size);
+        let gd_entries = header.capacity.div_ceil(gtes_per_gt * header.grain_size);
+        let rgd_offset =
+            (header.flags & FLAG_REDUNDANT_GRAIN_TABLE != 0).then_some(header.rgd_offset);
 
-        let read_directory = |sector: u64| match sector {
-            0 => Ok(None),
-            _ => read_u32_table(&file, sector, entries),
-        };
-        let primary = read_directory(header.gd_offset)?;
-        let redundant = if header.flags & FLAG_REDUNDANT_GRAIN_TABLE != 0 {
-            read_directory(header.rgd_offset)?
-        } else {
-            None
-        };
-        let (grain_directory, backup_directory) = match (primary, redundant) {
-            (Some(p), r) => (p, r),
-            (None, Some(r)) => {
-                log::warn!(
-                    "{name}: grain directory at sector {} is outside the file; using the \
-                     redundant one at sector {}",
-                    header.gd_offset,
-                    header.rgd_offset
-                );
-                (r, None)
-            }
-            (None, None) => {
-                return Err(Error::Corrupt(format!(
-                    "{name}: grain directory of {entries} entries at sector {} is outside the \
-                     file ({file_len} bytes)",
-                    header.gd_offset
-                )));
-            }
-        };
+        // The directories are read when the extent is first read; that one of them is inside
+        // the file is checked now.
+        let fits =
+            |sector: u64| sector != 0 && u32_table_range(file_len, sector, gd_entries).is_some();
+        if !fits(header.gd_offset) && !rgd_offset.is_some_and(fits) {
+            return Err(Error::Corrupt(format!(
+                "{name}: grain directory of {gd_entries} entries at sector {} is outside the \
+                 file ({file_len} bytes)",
+                header.gd_offset
+            )));
+        }
 
-        let grain_cache = (GRAIN_CACHE_BYTES / grain_bytes).clamp(1, 256) as usize;
-        Ok(SparseExtent {
-            path: path.to_path_buf(),
-            file,
+        Ok(SparseLayout {
             grain_sectors: header.grain_size,
             grain_bytes,
             gtes_per_gt,
@@ -314,6 +287,120 @@ impl SparseExtent {
             compressed: header.flags & FLAG_COMPRESSED != 0,
             capacity_bytes,
             descriptor: (header.descriptor_offset, header.descriptor_size),
+            gd_offset: header.gd_offset,
+            rgd_offset,
+            gd_entries,
+            unclean_shutdown: header.unclean_shutdown,
+        })
+    }
+
+    /// The extent's size in bytes.
+    pub(crate) fn capacity_bytes(&self) -> u64 {
+        self.capacity_bytes
+    }
+
+    /// Whether the extent was not closed cleanly (`uncleanShutdown`).
+    pub(crate) fn unclean_shutdown(&self) -> bool {
+        self.unclean_shutdown
+    }
+
+    /// Reads the embedded descriptor, or `None` when the extent has none or an empty one.
+    pub(crate) fn embedded_descriptor(
+        &self,
+        file: &RawImage,
+        path: &Path,
+    ) -> Result<Option<Vec<u8>>> {
+        let (sector, sectors) = self.descriptor;
+        if sectors == 0 {
+            return Ok(None);
+        }
+        let start = sector.checked_mul(SECTOR);
+        let len = sectors.checked_mul(SECTOR);
+        match (start, len) {
+            (Some(start), Some(len))
+                if len <= MAX_DESCRIPTOR_BYTES
+                    && start.checked_add(len).is_some_and(|end| end <= file.len()) =>
+            {
+                let mut buf = vec![0u8; len as usize];
+                file.read_exact_at(start, &mut buf)?;
+                // qemu reserves room for a descriptor in every extent of a split disk, but only
+                // the descriptor file holds one.
+                let text = &buf[..buf.iter().position(|&b| b == 0).unwrap_or(buf.len())];
+                Ok((!text.trim_ascii().is_empty()).then_some(buf))
+            }
+            _ => Err(Error::Corrupt(format!(
+                "{}: embedded descriptor of {sectors} sectors at sector {sector} is outside the \
+                 file or larger than {MAX_DESCRIPTOR_BYTES} bytes",
+                path.display(),
+            ))),
+        }
+    }
+}
+
+/// An open hosted sparse extent, with its grain directory in memory.
+pub(crate) struct SparseExtent {
+    path: PathBuf,
+    file: RawImage,
+    layout: SparseLayout,
+    grain_directory: Vec<u32>,
+    /// The redundant grain directory, used for a table that the primary one places outside the
+    /// file.
+    backup_directory: Option<Vec<u32>>,
+    grain_tables: Mutex<GrainTableCache>,
+    /// Inflated grains of a compressed extent, for reads of part of a grain.
+    grains: Mutex<LruCache<u64, Arc<Vec<u8>>>>,
+}
+
+impl std::fmt::Debug for SparseExtent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SparseExtent")
+            .field("path", &self.path)
+            .field("layout", &self.layout)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SparseExtent {
+    /// Opens the extent `file`, found at `path`, whose header gave `layout`: reads its grain
+    /// directories.
+    pub(crate) fn load(file: RawImage, path: &Path, layout: SparseLayout) -> Result<Self> {
+        let name = path.display().to_string();
+        let file_len = file.len();
+        let entries = layout.gd_entries;
+        let read_directory = |sector: u64| match sector {
+            0 => Ok(None),
+            _ => read_u32_table(&file, sector, entries),
+        };
+        let primary = read_directory(layout.gd_offset)?;
+        let redundant = match layout.rgd_offset {
+            Some(sector) => read_directory(sector)?,
+            None => None,
+        };
+        let (grain_directory, backup_directory) = match (primary, redundant) {
+            (Some(p), r) => (p, r),
+            (None, Some(r)) => {
+                log::warn!(
+                    "{name}: grain directory at sector {} is outside the file; using the \
+                     redundant one at sector {}",
+                    layout.gd_offset,
+                    layout.rgd_offset.unwrap_or(0)
+                );
+                (r, None)
+            }
+            (None, None) => {
+                return Err(Error::Corrupt(format!(
+                    "{name}: grain directory of {entries} entries at sector {} is outside the \
+                     file ({file_len} bytes)",
+                    layout.gd_offset
+                )));
+            }
+        };
+
+        let grain_cache = (GRAIN_CACHE_BYTES / layout.grain_bytes).clamp(1, 256) as usize;
+        Ok(SparseExtent {
+            path: path.to_path_buf(),
+            file,
+            layout,
             grain_directory,
             backup_directory,
             grain_tables: Mutex::new(LruCache::new(
@@ -325,45 +412,24 @@ impl SparseExtent {
         })
     }
 
-    pub(crate) fn capacity_bytes(&self) -> u64 {
-        self.capacity_bytes
-    }
-
-    /// Reads the embedded descriptor, or `None` when the extent has none or an empty one.
-    pub(crate) fn embedded_descriptor(&self) -> Result<Option<Vec<u8>>> {
-        let (sector, sectors) = self.descriptor;
-        if sectors == 0 {
-            return Ok(None);
-        }
-        let start = sector.checked_mul(SECTOR);
-        let len = sectors.checked_mul(SECTOR);
-        match (start, len) {
-            (Some(start), Some(len))
-                if len <= MAX_DESCRIPTOR_BYTES
-                    && start
-                        .checked_add(len)
-                        .is_some_and(|end| end <= self.file.len()) =>
-            {
-                let mut buf = vec![0u8; len as usize];
-                self.file.read_exact_at(start, &mut buf)?;
-                // qemu reserves room for a descriptor in every extent of a split disk, but only
-                // the descriptor file holds one.
-                let text = &buf[..buf.iter().position(|&b| b == 0).unwrap_or(buf.len())];
-                Ok((!text.trim_ascii().is_empty()).then_some(buf))
-            }
-            _ => Err(Error::Corrupt(format!(
-                "{}: embedded descriptor of {sectors} sectors at sector {sector} is outside the \
-                 file or larger than {MAX_DESCRIPTOR_BYTES} bytes",
-                self.path.display(),
-            ))),
-        }
+    /// The most memory that the extent holds: its grain directories, and its caches when full.
+    pub(crate) fn memory_bytes(&self) -> u64 {
+        let directories =
+            self.grain_directory.len() + self.backup_directory.as_ref().map_or(0, Vec::len);
+        let tables = GRAIN_TABLE_CACHE as u64 * self.layout.gtes_per_gt * 4;
+        let grains = if self.layout.compressed {
+            self.grains.lock().expect("poisoned").cap().get() as u64 * self.layout.grain_bytes
+        } else {
+            0
+        };
+        directories as u64 * 4 + tables + grains
     }
 
     /// Loads grain table `index` of the grain directory; `None` when its entry is unallocated.
     fn grain_table(&self, index: u64) -> Result<Option<Arc<[u32]>>> {
         let load = |backup: bool, sector: u32| {
             cached(&self.grain_tables, (backup, index), || {
-                read_u32_table(&self.file, u64::from(sector), self.gtes_per_gt)?
+                read_u32_table(&self.file, u64::from(sector), self.layout.gtes_per_gt)?
                     .map(Arc::from)
                     .ok_or_else(|| {
                         Error::Corrupt(format!(
@@ -380,7 +446,7 @@ impl SparseExtent {
             0 => return Ok(None),
             // VMware's specification defines 1 only for a grain table entry. qemu reads it as a
             // table at sector 1, inside the header; libvmdk does not say.
-            1 if self.zeroed_gte => {
+            1 if self.layout.zeroed_gte => {
                 return Err(Error::Corrupt(format!(
                     "{}: grain directory entry {index} is 1, which no reference defines for a \
                      directory entry",
@@ -409,16 +475,16 @@ impl SparseExtent {
     /// Finds grain `grain` (counted from the start of the extent). `current` keeps the grain
     /// table of the previous lookup, so a read looks each table up once.
     fn grain(&self, grain: u64, current: &mut CurrentTable) -> Result<Grain> {
-        let index = grain / self.gtes_per_gt;
+        let index = grain / self.layout.gtes_per_gt;
         if current.as_ref().is_none_or(|(i, _)| *i != index) {
             *current = Some((index, self.grain_table(index)?));
         }
         let Some((_, Some(table))) = current else {
             return Ok(Grain::Unallocated);
         };
-        Ok(match table[(grain % self.gtes_per_gt) as usize] {
+        Ok(match table[(grain % self.layout.gtes_per_gt) as usize] {
             0 => Grain::Unallocated,
-            1 if self.zeroed_gte => Grain::Zero,
+            1 if self.layout.zeroed_gte => Grain::Zero,
             sector => Grain::At(u64::from(sector) * SECTOR),
         })
     }
@@ -435,23 +501,26 @@ impl SparseExtent {
         let mut done = 0usize;
         while done < buf.len() {
             let pos = offset + done as u64;
-            let index = pos / self.grain_bytes;
-            let within = pos % self.grain_bytes;
+            let index = pos / self.layout.grain_bytes;
+            let within = pos % self.layout.grain_bytes;
             let grain = self.grain(index, &mut current)?;
-            let mut end = (done as u64 + self.grain_bytes - within).min(buf.len() as u64) as usize;
+            let mut end =
+                (done as u64 + self.layout.grain_bytes - within).min(buf.len() as u64) as usize;
             // Extend the run over the following grains of the same kind: unallocated, zeroed, or
             // stored next to each other, as they are in a file written in order.
-            if !(self.compressed && matches!(grain, Grain::At(_))) {
+            if !(self.layout.compressed && matches!(grain, Grain::At(_))) {
                 let mut next = index + 1;
                 while end < buf.len() {
                     let same = match (grain, self.grain(next, &mut current)?) {
-                        (Grain::At(a), Grain::At(b)) => b == a + (next - index) * self.grain_bytes,
+                        (Grain::At(a), Grain::At(b)) => {
+                            b == a + (next - index) * self.layout.grain_bytes
+                        }
                         (a, b) => a == b,
                     };
                     if !same {
                         break;
                     }
-                    end = (end as u64 + self.grain_bytes).min(buf.len() as u64) as usize;
+                    end = (end as u64 + self.layout.grain_bytes).min(buf.len() as u64) as usize;
                     next += 1;
                 }
             }
@@ -459,7 +528,9 @@ impl SparseExtent {
             match grain {
                 Grain::Unallocated => parent(pos, out)?,
                 Grain::Zero => out.fill(0),
-                Grain::At(at) if self.compressed => self.read_compressed(index, at, within, out)?,
+                Grain::At(at) if self.layout.compressed => {
+                    self.read_compressed(index, at, within, out)?
+                }
                 Grain::At(at) => self.read_file(at + within, out, index)?,
             }
             done = end;
@@ -484,11 +555,11 @@ impl SparseExtent {
     /// Reads `out.len()` bytes at `within` of compressed grain `grain`, stored at `at`. A whole
     /// grain is inflated straight into `out`; part of one goes through the grain cache.
     fn read_compressed(&self, grain: u64, at: u64, within: u64, out: &mut [u8]) -> Result<()> {
-        if out.len() as u64 == self.grain_bytes {
+        if out.len() as u64 == self.layout.grain_bytes {
             return self.inflate(grain, at, out);
         }
         let data = cached(&self.grains, grain, || {
-            let mut data = vec![0u8; self.grain_bytes as usize];
+            let mut data = vec![0u8; self.layout.grain_bytes as usize];
             self.inflate(grain, at, &mut data)?;
             Ok(Arc::new(data))
         })?;
@@ -501,12 +572,12 @@ impl SparseExtent {
     fn inflate(&self, grain: u64, at: u64, out: &mut [u8]) -> Result<()> {
         let name = self.path.display();
         // The marker and the data in one read: deflated data is rarely larger than the grain.
-        let first = (12 + self.grain_bytes).min(self.file.len().saturating_sub(at));
+        let first = (12 + self.layout.grain_bytes).min(self.file.len().saturating_sub(at));
         let mut stored = vec![0u8; first.max(12) as usize];
         self.read_file(at, &mut stored, grain)?;
         let lba = le_u64(&stored, 0);
         let size = u64::from(le_u32(&stored, 8));
-        let expected_lba = grain * self.grain_sectors;
+        let expected_lba = grain * self.layout.grain_sectors;
         if lba != expected_lba {
             return Err(Error::Corrupt(format!(
                 "{name}: compressed grain at offset {at} is for sector {lba}, not {expected_lba}"
@@ -514,10 +585,10 @@ impl SparseExtent {
         }
         // Deflate can make data a little larger; anything this far past the grain size is not a
         // grain.
-        if size == 0 || size > 2 * self.grain_bytes + 4096 {
+        if size == 0 || size > 2 * self.layout.grain_bytes + 4096 {
             return Err(Error::Corrupt(format!(
                 "{name}: compressed grain at offset {at} has size {size} (grain is {} bytes)",
-                self.grain_bytes
+                self.layout.grain_bytes
             )));
         }
         let have = stored.len() as u64;
@@ -542,11 +613,12 @@ impl SparseExtent {
         // The last grain of an extent whose capacity is not a whole number of grains may be
         // shorter.
         let needed = self
+            .layout
             .grain_bytes
-            .min(self.capacity_bytes - grain * self.grain_bytes);
+            .min(self.layout.capacity_bytes - grain * self.layout.grain_bytes);
         if status != Status::StreamEnd || inflated < needed {
-            let what = if inflated == self.grain_bytes {
-                format!("more than the grain's {} bytes", self.grain_bytes)
+            let what = if inflated == self.layout.grain_bytes {
+                format!("more than the grain's {} bytes", self.layout.grain_bytes)
             } else {
                 format!("{inflated} bytes, expected {needed}")
             };

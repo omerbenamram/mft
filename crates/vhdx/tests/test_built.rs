@@ -244,6 +244,39 @@ fn unknown_required_metadata_item_is_unsupported() {
     assert!(matches!(image, Err(Error::Unsupported(_))), "{image:?}");
 }
 
+#[test]
+fn metadata_item_listed_twice_is_corrupt() {
+    // A copy of the virtual disk size entry (entry 1) as a sixth entry: 2,047 such entries of
+    // 1 MiB each were all read into memory.
+    let mut bytes = build::vhdx(&spec(base_blocks().0));
+    let table = build::METADATA_OFFSET;
+    let count = u16::from_le_bytes([bytes[table + 10], bytes[table + 11]]) as usize;
+    let entry = bytes[table + 64..table + 96].to_vec();
+    let at = table + 32 + 32 * count;
+    bytes[at..at + 32].copy_from_slice(&entry);
+    bytes[table + 10..table + 12].copy_from_slice(&(count as u16 + 1).to_le_bytes());
+    let (_dir, image) = open_vhdx(&bytes);
+    let err = image.unwrap_err();
+    assert!(
+        matches!(&err, Error::Corrupt(why) if why.contains("more than once")),
+        "{err}"
+    );
+}
+
+#[test]
+fn user_metadata_item_with_a_system_item_id_is_not_read_as_it() {
+    // The virtual disk size entry (entry 1) marked as a user item: the disk has no size item.
+    let mut bytes = build::vhdx(&spec(base_blocks().0));
+    let flags = build::METADATA_OFFSET + 64 + 24;
+    bytes[flags] = 1;
+    let (_dir, image) = open_vhdx(&bytes);
+    let err = image.unwrap_err();
+    assert!(
+        matches!(&err, Error::Corrupt(why) if why.contains("no virtual disk size")),
+        "{err}"
+    );
+}
+
 // ---- Log replay ----
 
 const LOG_GUID: [u8; 16] = [0x42; 16];
@@ -485,6 +518,37 @@ fn largest_log_of_chained_entries_with_a_bad_tail_is_scanned_quickly() {
     let (_dir, image) = open_vhdx(&bytes);
     assert!(matches!(image, Err(Error::Corrupt(_))), "{image:?}");
     assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
+}
+
+#[test]
+fn largest_log_of_entry_headers_that_each_claim_the_whole_log_is_refused_quickly() {
+    // A 32 MiB log with an entry header at each of its 8,192 sectors, each with a length of the
+    // whole log and a wrong checksum. Checksumming each one in full is 256 GiB of work.
+    const LOG_BYTES: usize = 32 * MIB;
+    let mut bytes = build::vhdx(&spec(base_blocks().0));
+    let log_offset = bytes.len();
+    bytes.resize(log_offset + LOG_BYTES, 0);
+    for i in 0..LOG_BYTES / 4096 {
+        let at = log_offset + 4096 * i;
+        let head = &mut bytes[at..at + 64];
+        head[0..4].copy_from_slice(b"loge");
+        head[4..8].copy_from_slice(&0xdead_beefu32.to_le_bytes());
+        head[8..12].copy_from_slice(&(LOG_BYTES as u32).to_le_bytes());
+        head[16..24].copy_from_slice(&(i as u64 + 1).to_le_bytes());
+        head[32..48].copy_from_slice(&LOG_GUID);
+    }
+    let h = build::HEADER_1;
+    bytes[h + 68..h + 72].copy_from_slice(&(LOG_BYTES as u32).to_le_bytes());
+    bytes[h + 72..h + 80].copy_from_slice(&(log_offset as u64).to_le_bytes());
+    build::set_log_guid(&mut bytes, LOG_GUID);
+    let started = std::time::Instant::now();
+    let (_dir, image) = open_vhdx(&bytes);
+    let err = image.unwrap_err();
+    assert!(
+        matches!(&err, Error::Corrupt(why) if why.contains("times its")),
+        "{err}"
+    );
+    assert!(started.elapsed().as_secs() < 20, "{:?}", started.elapsed());
 }
 
 #[test]

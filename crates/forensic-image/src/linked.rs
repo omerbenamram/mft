@@ -154,11 +154,18 @@ pub fn read_parent<P: ReadAt>(parent: Option<&P>, offset: u64, buf: &mut [u8]) -
     Ok(())
 }
 
-/// Opens a file that an image names (a VMDK extent). Anything but a regular file is refused with
-/// [`Error::Unsupported`]; a missing file is an [`Error::Io`] of kind `NotFound` that names it.
+/// Opens a file that an image names (a VMDK extent), after [`check_linked_file`].
 pub fn open_linked_file(path: &Path) -> Result<RawImage> {
+    check_linked_file(path)?;
+    Ok(RawImage::open(path)?)
+}
+
+/// Checks, without opening it, that a file that an image names is a regular file. Anything else
+/// is refused with [`Error::Unsupported`]; a missing file is an [`Error::Io`] of kind `NotFound`
+/// that names it.
+pub fn check_linked_file(path: &Path) -> Result<()> {
     match std::fs::metadata(path) {
-        Ok(m) if m.is_file() => Ok(RawImage::open(path)?),
+        Ok(m) if m.is_file() => Ok(()),
         Ok(_) => Err(Error::Unsupported(format!(
             "{} is not a regular file",
             path.display()
@@ -190,12 +197,24 @@ fn check_regular_file(path: &Path) -> std::result::Result<(), String> {
 /// (`..\base.vhdx`, `C:\VMs\base.vhd`, `\\?\D:\base.vhdx`) or an ESXi path
 /// (`/vmfs/volumes/ds1/vm/base.vmdk`).
 ///
-/// The candidates are, in order: the hint as a path relative to the child's directory (when it is
-/// relative, with `\` and `/` both taken as separators), the hint as an absolute path on this
-/// host (when it is absolute), and the hint's file name in the child's directory. With
-/// `file_name_only`, only the last is given: for a path that cannot name a file on this host,
-/// such as a VHDX `volume_path` (`\\?\Volume{GUID}\...`). Duplicates are left out. A candidate is
-/// only a place to look: [`open_chain`] checks the parent's identity before it uses the file.
+/// The candidates are, in order:
+///
+/// 1. For a relative hint, the hint joined to the child's directory, with `\` and `/` both taken
+///    as separators. It is left out when a part of the hint is not a plain file name (see
+///    [`stays_in_directory`]; `..` is allowed here), because on Windows a part such as `D:`
+///    replaces the path built so far.
+/// 2. For an absolute hint written for the kind of host this runs on, the hint itself: a path
+///    with a drive letter (`C:\...`), a UNC path or a `\`-rooted path on Windows, a `/`-rooted
+///    path elsewhere. An absolute hint of the other kind is left out: on Linux,
+///    `C:\VMs\base.vhdx` would be a relative path in the process's current directory.
+/// 3. The hint's file name in the child's directory. The part after the last `:` is taken, so
+///    `C:base.vhd` gives `base.vhd`. When that is not a plain file name (`..`, `D:`), there are
+///    no candidates at all.
+///
+/// With `file_name_only`, only the last is given: for a path that cannot name a file on this
+/// host, such as a VHDX `volume_path` (`\\?\Volume{GUID}\...`). Duplicates are left out. A
+/// candidate is only a place to look: [`open_chain`] checks the parent's identity before it uses
+/// the file.
 ///
 /// ## Example
 ///
@@ -209,31 +228,83 @@ fn check_regular_file(path: &Path) -> std::result::Result<(), String> {
 pub fn parent_candidates(child: &Path, hint: &str, file_name_only: bool) -> Vec<PathBuf> {
     let dir = child.parent().unwrap_or_else(|| Path::new(""));
     let hint = hint.strip_prefix(r"\\?\").unwrap_or(hint);
-    let parts: Vec<&str> = hint
-        .split(['\\', '/'])
-        .filter(|part| !part.is_empty() && *part != ".")
-        .collect();
-    let Some(file_name) = parts.last() else {
+    let parts = path_parts(hint);
+    let sibling = parts
+        .last()
+        .map(|last| last.rsplit(':').next().unwrap_or(last))
+        .filter(|name| is_plain_name(name))
+        .map(|name| dir.join(name));
+    let Some(sibling) = sibling else {
         return Vec::new();
     };
-    let sibling = dir.join(file_name);
     if file_name_only {
         return vec![sibling];
     }
 
-    let has_drive = hint.len() >= 2 && hint.as_bytes()[1] == b':';
-    let first = if has_drive || hint.starts_with(['\\', '/']) {
-        PathBuf::from(hint)
-    } else {
+    let first = if is_rooted(hint) {
+        let host_absolute = if cfg!(windows) {
+            hint.starts_with('\\') || has_drive_and_separator(hint)
+        } else {
+            hint.starts_with('/')
+        };
+        host_absolute.then(|| PathBuf::from(hint))
+    } else if parts
+        .iter()
+        .all(|part| *part == ".." || is_plain_name(part))
+    {
         let mut relative = dir.to_path_buf();
         relative.extend(&parts);
-        relative
-    };
-    if first == sibling {
-        vec![sibling]
+        Some(relative)
     } else {
-        vec![first, sibling]
+        None
+    };
+    match first {
+        Some(first) if first != sibling => vec![first, sibling],
+        _ => vec![sibling],
     }
+}
+
+/// Tells whether `name`, a path that an image stores, stays in the directory that it is read
+/// from: it is relative, and each of its parts (split at `\` and `/`) is a plain file name, with
+/// no `..`, no `:` (a drive letter or a stream name), and not only dots and spaces. The answer
+/// is the same on every host.
+///
+/// ## Example
+///
+/// ```
+/// use forensic_image::linked::stays_in_directory;
+///
+/// assert!(stays_in_directory(r"disks\base-s001.vmdk"));
+/// assert!(!stays_in_directory("x/D:/cases/other.raw"));
+/// assert!(!stays_in_directory("../base.vmdk"));
+/// ```
+pub fn stays_in_directory(name: &str) -> bool {
+    let parts = path_parts(name);
+    !is_rooted(name) && !parts.is_empty() && parts.iter().all(|part| is_plain_name(part))
+}
+
+/// The parts of a stored path, split at `\` and `/`, without empty parts and `.`.
+fn path_parts(path: &str) -> Vec<&str> {
+    path.split(['\\', '/'])
+        .filter(|part| !part.is_empty() && *part != ".")
+        .collect()
+}
+
+/// Whether a stored path starts at a root or a drive: `/...`, `\...` or `C:...`.
+fn is_rooted(path: &str) -> bool {
+    path.starts_with(['/', '\\']) || path.as_bytes().get(1) == Some(&b':')
+}
+
+/// Whether a stored path starts with a drive letter and a separator (`C:\`, `C:/`).
+fn has_drive_and_separator(path: &str) -> bool {
+    let b = path.as_bytes();
+    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/')
+}
+
+/// Whether `part` names a file in a directory on every host: no separator, `:` or NUL, and not
+/// only dots and spaces (Windows trims those, so `...` is `..` there).
+fn is_plain_name(part: &str) -> bool {
+    !part.contains([':', '\0', '/', '\\']) && !part.trim_matches([' ', '.']).is_empty()
 }
 
 #[cfg(test)]
@@ -269,27 +340,88 @@ mod tests {
     }
 
     #[test]
-    fn absolute_paths_are_tried_before_the_sibling() {
-        let found = parent_candidates(
+    fn absolute_paths_of_this_kind_of_host_are_tried_before_the_sibling() {
+        let unix = parent_candidates(
             Path::new("child.vmdk"),
             "/vmfs/volumes/ds/vm/base.vmdk",
             false,
         );
-        assert_eq!(
-            found,
-            vec![
-                PathBuf::from("/vmfs/volumes/ds/vm/base.vmdk"),
-                PathBuf::from("base.vmdk"),
-            ]
-        );
-        let found = parent_candidates(Path::new("/e/child.vhdx"), r"\\?\D:\vms\base.vhdx", false);
-        assert_eq!(
-            found,
-            vec![
-                PathBuf::from(r"D:\vms\base.vhdx"),
-                PathBuf::from("/e/base.vhdx")
-            ]
-        );
+        let windows = parent_candidates(Path::new("/e/child.vhdx"), r"\\?\D:\vms\base.vhdx", false);
+        if cfg!(windows) {
+            assert_eq!(unix, vec![PathBuf::from("base.vmdk")]);
+            assert_eq!(
+                windows,
+                vec![
+                    PathBuf::from(r"D:\vms\base.vhdx"),
+                    PathBuf::from("/e/base.vhdx")
+                ]
+            );
+        } else {
+            assert_eq!(
+                unix,
+                vec![
+                    PathBuf::from("/vmfs/volumes/ds/vm/base.vmdk"),
+                    PathBuf::from("base.vmdk"),
+                ]
+            );
+            assert_eq!(windows, vec![PathBuf::from("/e/base.vhdx")]);
+        }
+    }
+
+    #[test]
+    fn windows_absolute_hints_give_only_the_sibling_on_other_hosts() {
+        for hint in [
+            r"C:\VMs\base.vhdx",
+            r"\\server\share\base.vhdx",
+            r"\VMs\base.vhdx",
+            "C:base.vhdx",
+        ] {
+            let found = parent_candidates(Path::new("/e/child.vhdx"), hint, false);
+            assert_eq!(found.last().unwrap(), Path::new("/e/base.vhdx"), "{hint}");
+            if !cfg!(windows) || hint == "C:base.vhdx" {
+                assert_eq!(found.len(), 1, "{hint}: {found:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn relative_hint_with_a_drive_in_a_part_is_not_joined() {
+        let found = parent_candidates(Path::new("/e/child.vmdk"), "x/D:/cases/base.vmdk", false);
+        assert_eq!(found, vec![PathBuf::from("/e/base.vmdk")]);
+    }
+
+    #[test]
+    fn file_names_that_are_not_plain_give_no_sibling() {
+        for hint in ["x/..", "x/...", "x/D:", "x/. ."] {
+            assert!(
+                parent_candidates(Path::new("/e/child.vmdk"), hint, true).is_empty(),
+                "{hint}"
+            );
+        }
+    }
+
+    #[test]
+    fn names_stay_in_the_directory_only_when_every_part_is_a_plain_file_name() {
+        for inside in ["base.vmdk", r"disks\base.vmdk", "./a/b.vmdk", "a//b.vmdk"] {
+            assert!(stays_in_directory(inside), "{inside}");
+        }
+        for outside in [
+            "",
+            "/abs/base.vmdk",
+            r"\abs\base.vmdk",
+            r"\\server\share\base.vmdk",
+            r"C:\base.vmdk",
+            "C:base.vmdk",
+            "x/D:/cases/other/secret.raw",
+            r"x\D:\secret.raw",
+            "../base.vmdk",
+            r"a\..\..\base.vmdk",
+            "a/.../base.vmdk",
+            "a/. ./base.vmdk",
+            "file.vmdk:stream",
+        ] {
+            assert!(!stays_in_directory(outside), "{outside}");
+        }
     }
 
     #[test]

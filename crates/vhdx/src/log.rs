@@ -25,6 +25,11 @@ const LOG_SECTOR: u64 = 4096;
 const MIB: u64 = 1024 * 1024;
 /// Largest log replayed: it is read into memory. Hyper-V and qemu make 1 MiB logs.
 const MAX_LOG_BYTES: u64 = 32 * MIB;
+/// Most bytes of log entries checksummed while one log is searched, as a multiple of the log's
+/// length. The entries of a real log do not overlap, so their lengths add up to at most the log's
+/// length; a crafted log with an entry header at every sector, each claiming the whole log, would
+/// otherwise be checksummed once per sector.
+const CHECKSUM_BUDGET_LOGS: u64 = 4;
 
 /// What a range of the replayed file holds instead of the bytes on disk.
 #[derive(Debug, Clone)]
@@ -144,7 +149,7 @@ impl LoggedFile {
         let mut log = vec![0u8; log_length as usize];
         file.read_exact_at(log_offset, &mut log)?;
 
-        let sequence = active_sequence(&log, log_guid).ok_or_else(|| {
+        let sequence = active_sequence(&log, log_guid, name)?.ok_or_else(|| {
             Error::Corrupt(format!(
                 "{name}: the header says the log needs replay, but the log at {log_offset} has \
                  no valid sequence of entries"
@@ -235,9 +240,19 @@ fn log_bytes(log: &[u8], position: u64, len: u64) -> Cow<'_, [u8]> {
     Cow::Owned(out)
 }
 
+/// Bytes of log entries that may still be checksummed while one log is searched.
+struct Budget {
+    left: u64,
+    /// Set when an entry was skipped because the budget did not cover it.
+    exceeded: bool,
+}
+
 /// Reads and validates the log entry at `position` ([MS-VHDX] 2.3.1): signature, sizes, log
 /// GUID, checksum, and every descriptor and data sector with its sequence number.
-fn parse_entry(log: &[u8], position: u64, log_guid: Guid) -> Option<Entry> {
+///
+/// The entry's length is taken from `budget` before the entry is copied or checksummed. An entry
+/// that the budget does not cover is not read, and `budget.exceeded` is set.
+fn parse_entry(log: &[u8], position: u64, log_guid: Guid, budget: &mut Budget) -> Option<Entry> {
     let log_len = log.len() as u64;
     // The header is checked first, in place: most positions hold no entry. Positions are whole
     // log sectors, so the 64-byte header never wraps.
@@ -264,6 +279,11 @@ fn parse_entry(log: &[u8], position: u64, log_guid: Guid) -> Option<Entry> {
     if descriptor_sectors > length / LOG_SECTOR {
         return None;
     }
+    let Some(left) = budget.left.checked_sub(length) else {
+        budget.exceeded = true;
+        return None;
+    };
+    budget.left = left;
     let bytes = log_bytes(log, position, length);
     if !crc32c_matches(&bytes, 4) {
         return None;
@@ -321,15 +341,21 @@ fn parse_entry(log: &[u8], position: u64, log_guid: Guid) -> Option<Entry> {
 }
 
 /// Finds the active sequence with the procedure of [MS-VHDX] 2.3.3, and returns its entries from
-/// the tail entry to the head entry.
-fn active_sequence(log: &[u8], log_guid: Guid) -> Option<Vec<Rc<Entry>>> {
+/// the tail entry to the head entry. Fails when the log holds more entry bytes than
+/// [`CHECKSUM_BUDGET_LOGS`] logs: no real log does, and the result could depend on the entries
+/// that were not read.
+fn active_sequence(log: &[u8], log_guid: Guid, name: &str) -> Result<Option<Vec<Rc<Entry>>>> {
     let log_len = log.len() as u64;
     let sectors = (log_len / LOG_SECTOR) as usize;
+    let mut budget = Budget {
+        left: CHECKSUM_BUDGET_LOGS * log_len,
+        exceeded: false,
+    };
     // Each position is parsed at most once: the scan below can revisit it many times.
     let mut parsed: Vec<Option<Option<Rc<Entry>>>> = vec![None; sectors];
     let mut entry_at = |position: u64| -> Option<Rc<Entry>> {
         parsed[(position / LOG_SECTOR) as usize]
-            .get_or_insert_with(|| parse_entry(log, position, log_guid).map(Rc::new))
+            .get_or_insert_with(|| parse_entry(log, position, log_guid, &mut budget).map(Rc::new))
             .clone()
     };
     // Positions known to start no valid sequence. A walk that ends for any reason but the log's
@@ -397,7 +423,13 @@ fn active_sequence(log: &[u8], log_guid: Guid) -> Option<Vec<Rc<Entry>>> {
         }
         old_tail = current_tail;
     }
-    candidate
+    if budget.exceeded {
+        return Err(Error::Corrupt(format!(
+            "{name}: the log's entries claim more than {CHECKSUM_BUDGET_LOGS} times its {log_len} \
+             bytes; it cannot be the log of a real disk"
+        )));
+    }
+    Ok(candidate)
 }
 
 #[cfg(test)]

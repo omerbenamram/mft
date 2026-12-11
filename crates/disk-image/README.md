@@ -7,7 +7,8 @@ VHDX.
 `Image::open` chooses the format by the file's content: the signature at its start, or a VHD
 footer at its end. The file's extension decides only when no signature matches. A `.vmdk`
 without a signature is opened as a descriptor when it is one, and as raw data otherwise (an ESXi
-`-flat.vmdk`). A file with the extension of another format, but without its signature, gets that
+`-flat.vmdk`). An ESXi `SESPARSE` extent (under any name) and a change-tracking file
+(`-ctk.vmdk`) are refused as unsupported, not read as raw data. A file with the extension of another format, but without its signature, gets that
 format's error. Anything else is a raw image.
 
 The crate exists so that a tool can open any image without depending on a file system crate.

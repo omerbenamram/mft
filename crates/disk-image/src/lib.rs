@@ -37,12 +37,15 @@ impl Image {
     /// The signature at the start of the file picks EWF (`EVF`), AFF (`AFF10`), VHDX
     /// (`vhdxfile`) or VMDK (a sparse extent, or a descriptor that starts with
     /// `# Disk DescriptorFile`); a VHD footer at its end (or its copy at the start) picks VHD.
+    /// ESXi `COWD` and `SESPARSE` extents are told by their signature too, and refused as
+    /// unsupported.
     ///
     /// The extension decides only when no signature matches. A `.vmdk` is then opened as a
     /// descriptor when it is one, and as a raw image otherwise: it is a flat extent (such as an
-    /// ESXi `-flat.vmdk` whose descriptor is missing), whose bytes are the disk. A file named
-    /// `.E01`/`.S01`/`.Ex01`, `.aff`, `.vhd`/`.avhd` or `.vhdx`/`.avhdx` gets that format's
-    /// error. Any other file is a raw image.
+    /// ESXi `-flat.vmdk` whose descriptor is missing), whose bytes are the disk. A change-tracking
+    /// file (`-ctk.vmdk`) is refused as unsupported instead. A file named `.E01`/`.S01`/`.Ex01`,
+    /// `.aff`, `.vhd`/`.avhd` or `.vhdx`/`.avhdx` gets that format's error. Any other file is a
+    /// raw image.
     ///
     /// ## Example
     ///

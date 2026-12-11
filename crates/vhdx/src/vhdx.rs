@@ -592,16 +592,20 @@ fn metadata(file: &LoggedFile, name: &str, (region, region_len): (u64, u64)) -> 
         let offset = u64::from(le_u32(e, 16));
         let length = u64::from(le_u32(e, 20));
         let required = le_u32(e, 24) & 4 != 0;
-        let known = [
-            FILE_PARAMETERS,
-            VIRTUAL_DISK_SIZE,
-            VIRTUAL_DISK_ID,
-            LOGICAL_SECTOR_SIZE,
-            PHYSICAL_SECTOR_SIZE,
-            PARENT_LOCATOR,
-        ]
-        .contains(&guid);
-        if !known {
+        let is_user = le_u32(e, 24) & 1 != 0;
+        // The size of each known system item ([MS-VHDX] 2.6.2): only the first bytes of a longer
+        // item are read. The parent locator has no fixed size. A user item (IsUser) is never one
+        // of them, whatever its ID.
+        let wanted = match guid {
+            _ if is_user => 0,
+            FILE_PARAMETERS => 8,
+            VIRTUAL_DISK_SIZE => 8,
+            VIRTUAL_DISK_ID => 16,
+            LOGICAL_SECTOR_SIZE | PHYSICAL_SECTOR_SIZE => 4,
+            PARENT_LOCATOR => MIB,
+            _ => 0,
+        };
+        if wanted == 0 {
             if required {
                 return Err(Error::Unsupported(format!(
                     "{name}: required metadata item {guid}"
@@ -615,7 +619,13 @@ fn metadata(file: &LoggedFile, name: &str, (region, region_len): (u64, u64)) -> 
                  metadata region"
             )));
         }
-        let mut data = vec![0u8; length as usize];
+        // [MS-VHDX] 2.6.1.2: an ItemId and IsUser pair appears once in the table.
+        if items.iter().any(|(g, _)| *g == guid) {
+            return Err(Error::Corrupt(format!(
+                "{name}: metadata item {guid} is listed more than once"
+            )));
+        }
+        let mut data = vec![0u8; length.min(wanted) as usize];
         file.read(region + offset, &mut data)?;
         items.push((guid, data));
     }

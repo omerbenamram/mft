@@ -250,6 +250,43 @@ fn noaccess_extent_is_refused_when_read() {
 }
 
 #[test]
+fn noaccess_extent_of_no_sectors_does_not_stop_a_read_across_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write(
+        dir.path(),
+        "d.vmdk",
+        b"RW 1 ZERO\nNOACCESS 0 FLAT \"secret.bin\" 0\nRW 1 ZERO\n",
+    );
+    let image = VmdkImage::open(&path).unwrap();
+    let mut buf = [0xffu8; 1024];
+    image.read_at(0, &mut buf).unwrap();
+    assert_eq!(buf, [0u8; 1024]);
+    let mut buf = [0xffu8; 512];
+    image.read_at(512, &mut buf).unwrap();
+}
+
+#[test]
+fn sesparse_and_change_tracking_files_are_unsupported() {
+    let mut bytes = vec![0u8; 4096];
+    bytes[..8].copy_from_slice(&0xcafe_babe_u64.to_le_bytes());
+    let (_dir, image) = open_bytes("x-sesparse.vmdk", &bytes);
+    let err = image.unwrap_err();
+    assert!(
+        matches!(&err, Error::Unsupported(m) if m.contains("SESPARSE")),
+        "{err}"
+    );
+    let (_dir, image) = open_bytes("x-ctk.vmdk", &[0x5au8; 4096]);
+    let err = image.unwrap_err();
+    assert!(
+        matches!(&err, Error::Unsupported(m) if m.contains("change-tracking")),
+        "{err}"
+    );
+    // A file that is not a change-tracking file is still unrecognized.
+    let (_dir, image) = open_bytes("x-other.vmdk", &[0x5au8; 4096]);
+    assert!(matches!(image, Err(Error::Unrecognized(_))), "{image:?}");
+}
+
+#[test]
 fn cowd_extent_is_unsupported() {
     let mut bytes = vec![0u8; 2048];
     bytes[..4].copy_from_slice(b"COWD");
@@ -538,6 +575,9 @@ fn extent_names_outside_the_descriptor_directory_are_looked_for_beside_it() {
         outside.to_str().unwrap(),
         "../x-flat.vmdk",
         r"C:\VMs\x-flat.vmdk",
+        // On Windows, joining the part `D:` would replace the descriptor's directory.
+        "sub/D:/cases/x-flat.vmdk",
+        r"sub\D:\cases\x-flat.vmdk",
     ] {
         let text = format!("RW 2 FLAT \"{name}\" 0\n");
         let path = write(&case, "x.vmdk", text.as_bytes());

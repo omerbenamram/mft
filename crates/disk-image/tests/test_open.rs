@@ -113,3 +113,20 @@ fn damaged_vmdk_descriptor_is_an_error_not_a_raw_image() {
     let err = Image::open(&path).unwrap_err();
     assert_eq!(err.kind(), std::io::ErrorKind::NotFound, "{err}");
 }
+
+#[test]
+fn sesparse_and_change_tracking_vmdk_files_are_unsupported_not_raw() {
+    let dir = tempfile::tempdir().unwrap();
+    // An ESXi SESPARSE extent starts with the little-endian u64 0xcafebabe, under any name.
+    let mut sesparse = vec![0u8; 64 * 1024];
+    sesparse[..8].copy_from_slice(&0xcafe_babe_u64.to_le_bytes());
+    for name in ["disk-sesparse.vmdk", "disk.img"] {
+        let path = write(dir.path(), name, &sesparse);
+        let err = Image::open(&path).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::Unsupported, "{name}: {err}");
+    }
+    // A change-tracking file is told by its name.
+    let path = write(dir.path(), "disk-ctk.vmdk", &[0x5au8; 4096]);
+    let err = Image::open(&path).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::Unsupported, "{err}");
+}
