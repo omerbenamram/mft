@@ -552,13 +552,19 @@ fn write_report(dir: &Path, existing: ExistingFiles, report: &Report) -> io::Res
 }
 
 /// Gives `temporary` the name `target` only if no file has it: in one step with a hard link,
-/// or, on a file system without hard links, by copying it into a new file of that name.
+/// which fails when `target` exists, or, on a file system without hard links, by copying it
+/// into a file of that name made with `create_new`, which fails the same way. A copy that fails
+/// halfway is removed: that file is this run's.
 fn keep_new(temporary: &Path, target: &Path) -> io::Result<()> {
     match std::fs::hard_link(temporary, target) {
         Err(err) if err.kind() != io::ErrorKind::AlreadyExists => {
             let mut new = std::fs::File::create_new(target)?;
-            io::copy(&mut std::fs::File::open(temporary)?, &mut new)?;
-            new.sync_all()
+            let copied = io::copy(&mut std::fs::File::open(temporary)?, &mut new)
+                .and_then(|_| new.sync_all());
+            if copied.is_err() {
+                let _ = std::fs::remove_file(target);
+            }
+            copied
         }
         linked => linked,
     }
@@ -613,5 +619,43 @@ mod tests {
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(std::fs::read(&temporary).unwrap(), b"someone else's");
         assert!(!dir.path().join(RECOVER_REPORT).exists());
+    }
+
+    fn temporary_files(dir: &Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".partial"))
+            .collect()
+    }
+
+    #[test]
+    fn write_report_refuses_to_replace_a_report_and_removes_its_temporary_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join(RECOVER_REPORT);
+        std::fs::write(&target, b"earlier").unwrap();
+
+        let result = write_report(dir.path(), ExistingFiles::Refuse, &empty_report());
+
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&target).unwrap(), b"earlier");
+        assert!(temporary_files(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn write_report_writes_a_new_report_or_replaces_one_when_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join(RECOVER_REPORT);
+
+        write_report(dir.path(), ExistingFiles::Refuse, &empty_report()).unwrap();
+        let written: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&target).unwrap()).unwrap();
+        assert_eq!(written["image_size"], 0);
+        assert!(temporary_files(dir.path()).is_empty());
+
+        std::fs::write(&target, b"earlier").unwrap();
+        write_report(dir.path(), ExistingFiles::Replace, &empty_report()).unwrap();
+        assert_ne!(std::fs::read(&target).unwrap(), b"earlier");
+        assert!(temporary_files(dir.path()).is_empty());
     }
 }
