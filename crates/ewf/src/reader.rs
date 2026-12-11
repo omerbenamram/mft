@@ -32,6 +32,8 @@ use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use rayon::prelude::*;
+
 // --- EWF signatures (file header; first 8 bytes) ---
 const ADCRYPT_SIGNATURE: [u8; 8] = *b"ADCRYPT\0";
 
@@ -807,28 +809,9 @@ impl Ewf2Reader {
     }
 
     fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
-        if offset.saturating_add(buf.len() as u64) > self.len() {
-            return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
-        }
-
-        let mut remaining = buf.len();
-        let mut out_pos = 0usize;
-        let mut cur = offset;
-
-        while remaining > 0 {
-            let chunk_index = cur / self.chunk_size as u64;
-            let within = (cur % self.chunk_size as u64) as usize;
-
-            let chunk = self.read_chunk(chunk_index)?;
-            let take = remaining.min(self.chunk_size - within);
-            chunk.copy_to(within, &mut buf[out_pos..out_pos + take]);
-
-            out_pos += take;
-            remaining -= take;
-            cur = cur.saturating_add(take as u64);
-        }
-
-        Ok(())
+        read_chunks(self.len(), self.chunk_size, offset, buf, &|chunk_index| {
+            self.read_chunk(chunk_index)
+        })
     }
 
     fn read_chunk(&self, chunk_index: u64) -> Result<Chunk> {
@@ -1494,28 +1477,9 @@ impl Ewf1Reader {
 
     /// Reads exactly `buf.len()` bytes from the logical image at `offset`.
     pub fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
-        if offset.saturating_add(buf.len() as u64) > self.len() {
-            return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
-        }
-
-        let mut remaining = buf.len();
-        let mut out_pos = 0usize;
-        let mut cur = offset;
-
-        while remaining > 0 {
-            let chunk_index = cur / self.chunk_size as u64;
-            let within = (cur % self.chunk_size as u64) as usize;
-
-            let chunk = self.read_chunk(chunk_index)?;
-            let take = remaining.min(self.chunk_size - within);
-            chunk.copy_to(within, &mut buf[out_pos..out_pos + take]);
-
-            out_pos += take;
-            remaining -= take;
-            cur = cur.saturating_add(take as u64);
-        }
-
-        Ok(())
+        read_chunks(self.len(), self.chunk_size, offset, buf, &|chunk_index| {
+            self.read_chunk(chunk_index)
+        })
     }
 
     fn open_ewf1(path: &Path, hinted_segment_number: u16) -> Result<Self> {
@@ -2026,6 +1990,86 @@ impl Chunk {
             }
         }
     }
+}
+
+/// A read decodes its chunks on rayon's thread pool when it needs at least this many.
+const PARALLEL_MIN_CHUNKS: u64 = 4;
+/// Most bytes of decoded chunks that one read holds at once, past what the chunk cache holds:
+/// a longer read decodes its chunks this many bytes at a time.
+const PARALLEL_WINDOW_BYTES: usize = 16 * 1024 * 1024;
+
+/// Reads `buf.len()` bytes at `offset` of media of `media_len` bytes in chunks of `chunk_size`,
+/// each decoded by `read_chunk`.
+///
+/// A read of [`PARALLEL_MIN_CHUNKS`] chunks or more decodes them in parallel, a window of at
+/// most [`PARALLEL_WINDOW_BYTES`] at a time, and then copies them in order. The result is the
+/// same as decoding them one after the other: the same bytes, or the error of the first chunk,
+/// by offset, that fails. Chunks after that one may have been decoded, and cached, by then.
+fn read_chunks(
+    media_len: u64,
+    chunk_size: usize,
+    offset: u64,
+    buf: &mut [u8],
+    read_chunk: &(dyn Fn(u64) -> Result<Chunk> + Sync),
+) -> Result<()> {
+    read_chunks_in_windows(
+        media_len,
+        chunk_size,
+        offset,
+        buf,
+        read_chunk,
+        PARALLEL_WINDOW_BYTES,
+    )
+}
+
+/// [`read_chunks`], with windows of at most `window_bytes` of decoded chunks.
+fn read_chunks_in_windows(
+    media_len: u64,
+    chunk_size: usize,
+    offset: u64,
+    buf: &mut [u8],
+    read_chunk: &(dyn Fn(u64) -> Result<Chunk> + Sync),
+    window_bytes: usize,
+) -> Result<()> {
+    if offset.saturating_add(buf.len() as u64) > media_len {
+        return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
+    }
+    if buf.is_empty() {
+        return Ok(());
+    }
+    let size = chunk_size as u64;
+    let first = offset / size;
+    // No overflow: the read ends within the media.
+    let last = (offset + buf.len() as u64 - 1) / size;
+    let window = (window_bytes / chunk_size.max(1)).max(1) as u64;
+    let parallel = rayon::current_num_threads() > 1;
+
+    let mut out_pos = 0usize;
+    let mut cur = offset;
+    let mut copy = |chunk: &Chunk, out_pos: &mut usize, cur: &mut u64| {
+        let within = (*cur % size) as usize;
+        let take = (buf.len() - *out_pos).min(chunk_size - within);
+        chunk.copy_to(within, &mut buf[*out_pos..*out_pos + take]);
+        *out_pos += take;
+        *cur += take as u64;
+    };
+    let mut start = first;
+    while start <= last {
+        let end = last.min(start.saturating_add(window - 1));
+        if parallel && end - start + 1 >= PARALLEL_MIN_CHUNKS {
+            let chunks: Vec<Result<Chunk>> =
+                (start..=end).into_par_iter().map(read_chunk).collect();
+            for chunk in chunks {
+                copy(&chunk?, &mut out_pos, &mut cur);
+            }
+        } else {
+            for chunk_index in start..=end {
+                copy(&read_chunk(chunk_index)?, &mut out_pos, &mut cur);
+            }
+        }
+        start = end + 1;
+    }
+    Ok(())
 }
 
 /// How many decoded chunks a reader keeps: up to 256, less when the chunks are so large that
@@ -4285,6 +4329,109 @@ mod tests {
         stored.extend_from_slice(&adler32_rfc1950(&[9u8; 1000]).to_le_bytes());
         let out = decode_chunk_v1(&stored, false, huge, 1000)?;
         assert_eq!(out, vec![9u8; 1000]);
+        Ok(())
+    }
+
+    /// Chunk `i` of [`test_chunk`]: 8 bytes that name it, repeated.
+    fn test_chunk(i: u64) -> Chunk {
+        Chunk::Pattern(i.to_le_bytes())
+    }
+
+    /// What reading `len` bytes at `offset` of chunks of `size` gives, one chunk at a time,
+    /// as the reader did before it decoded chunks in parallel.
+    fn read_one_by_one(
+        size: usize,
+        offset: u64,
+        len: usize,
+        read_chunk: &dyn Fn(u64) -> Result<Chunk>,
+    ) -> Result<Vec<u8>> {
+        let mut out = vec![0u8; len];
+        let mut done = 0;
+        while done < len {
+            let at = offset + done as u64;
+            let within = (at % size as u64) as usize;
+            let take = (len - done).min(size - within);
+            read_chunk(at / size as u64)?.copy_to(within, &mut out[done..done + take]);
+            done += take;
+        }
+        Ok(out)
+    }
+
+    #[test]
+    fn test_parallel_read_gives_the_bytes_of_a_read_one_chunk_at_a_time() -> Result<()> {
+        let size = 64usize;
+        let chunks = 100u64;
+        let media_len = size as u64 * chunks;
+        let read_chunk = |i: u64| Ok(test_chunk(i));
+        // Windows of 3 chunks, and of all of them; reads that start and end inside chunks.
+        for window in [3 * size, PARALLEL_WINDOW_BYTES] {
+            for (offset, len) in [
+                (0, media_len as usize),
+                (5, 1000),
+                (63, 2),
+                (640, 6400 - 640),
+            ] {
+                let mut buf = vec![0xAAu8; len];
+                read_chunks_in_windows(media_len, size, offset, &mut buf, &read_chunk, window)?;
+                assert_eq!(buf, read_one_by_one(size, offset, len, &read_chunk)?);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_parallel_read_fails_with_the_first_corrupt_chunk() {
+        let size = 64usize;
+        let media_len = size as u64 * 100;
+        let read_chunk = |i: u64| {
+            if i == 40 || i == 70 {
+                Err(Error::Corrupt(format!("chunk {i} is corrupt")))
+            } else {
+                Ok(test_chunk(i))
+            }
+        };
+        for window in [3 * size, PARALLEL_WINDOW_BYTES] {
+            for (offset, len, first_bad) in
+                [(0, 6400, 40), (41 * 64, 2000, 70), (39 * 64 + 10, 100, 40)]
+            {
+                let mut buf = vec![0u8; len];
+                let err =
+                    read_chunks_in_windows(media_len, size, offset, &mut buf, &read_chunk, window)
+                        .unwrap_err();
+                let one_by_one = read_one_by_one(size, offset, len, &read_chunk).unwrap_err();
+                assert_eq!(err.to_string(), one_by_one.to_string());
+                assert!(
+                    err.to_string().contains(&format!("chunk {first_bad} ")),
+                    "{err}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_reads_at_and_past_the_end() -> Result<()> {
+        let size = 64usize;
+        let media_len = size as u64 * 10 - 7;
+        let read_chunk = |i: u64| Ok(test_chunk(i));
+        let read = |offset: u64, len: usize| {
+            let mut buf = vec![0u8; len];
+            read_chunks(media_len, size, offset, &mut buf, &read_chunk).map(|()| buf)
+        };
+        assert_eq!(read(media_len, 0)?, Vec::<u8>::new());
+        assert_eq!(read(u64::MAX, 0).map(|b| b.len()).ok(), None);
+        for (offset, len) in [(media_len, 1), (media_len - 10, 11), (u64::MAX - 2, 8)] {
+            let err = read(offset, len).unwrap_err();
+            assert!(
+                matches!(&err, Error::Io(e) if e.kind() == io::ErrorKind::UnexpectedEof),
+                "{err:?}"
+            );
+        }
+        // The whole media, up to its last byte.
+        let all = read(0, media_len as usize)?;
+        assert_eq!(
+            all,
+            read_one_by_one(size, 0, media_len as usize, &read_chunk)?
+        );
         Ok(())
     }
 
