@@ -1,0 +1,598 @@
+//! Finding the NTFS volumes of an image: the image itself, and the partitions of an MBR (with
+//! its extended partitions) or a GPT.
+
+use std::collections::HashSet;
+
+use forensic_image::ReadAt;
+use log::debug;
+use serde::Serialize;
+
+/// The sector size that MBR partition entries count in. A disk with 4 KiB sectors is looked
+/// for only through its GPT (see [`GPT_SECTOR_SIZES`]).
+const MBR_SECTOR_SIZE: u64 = 512;
+/// The sector sizes that a GPT header is looked for with, at LBA 1.
+const GPT_SECTOR_SIZES: [u64; 2] = [512, 4096];
+/// How many logical partitions of an extended partition are followed. Each takes one read; a
+/// crafted chain could otherwise loop or go on without end.
+const MAX_LOGICAL_PARTITIONS: usize = 128;
+/// How many GPT entries are read: the specification's minimum array (16 KiB of 128-byte entries)
+/// holds 128, and no tool writes more than a few thousand.
+const MAX_GPT_ENTRIES: u32 = 4096;
+/// The largest GPT entry size taken. The specification requires a multiple of 8, of at least 128
+/// bytes; every tool writes 128.
+const MAX_GPT_ENTRY_SIZE: u32 = 4096;
+/// The OEM ID of an NTFS boot sector.
+const NTFS_OEM_ID: &[u8; 8] = b"NTFS    ";
+/// The OEM ID of a BitLocker-encrypted volume's boot sector.
+const BITLOCKER_OEM_ID: &[u8; 8] = b"-FVE-FS-";
+
+/// Where a candidate volume was found.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum VolumeLocation {
+    /// The image is the volume: its boot sector is at offset 0.
+    WholeImage,
+    /// An entry of the MBR's partition table (0 to 3).
+    MbrPartition {
+        /// The entry's number.
+        index: usize,
+        /// Its partition type byte.
+        partition_type: u8,
+    },
+    /// A logical partition in an extended partition, the first being 1.
+    LogicalPartition {
+        /// Its number in the chain of extended boot records, from 1.
+        number: usize,
+        /// Its partition type byte.
+        partition_type: u8,
+    },
+    /// An entry of the GPT's partition array.
+    GptPartition {
+        /// The entry's number, from 0.
+        index: u32,
+        /// The partition's name, as the entry stores it.
+        name: String,
+    },
+}
+
+/// A place in the image that could hold a volume, and what is there.
+#[derive(Debug, Clone)]
+pub(crate) struct Candidate {
+    pub location: VolumeLocation,
+    pub offset: u64,
+    /// The partition's size in bytes, from the partition table. `None` for the whole image.
+    pub size: Option<u64>,
+    pub content: Content,
+}
+
+/// What the boot sector of a candidate says it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Content {
+    Ntfs,
+    BitLocker,
+    /// Not NTFS: another file system, or nothing.
+    Other,
+    /// The boot sector could not be read.
+    Unreadable,
+}
+
+/// Something wrong with a partition table, which the report states.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PartitionTableNote {
+    /// Where in the image.
+    pub offset: u64,
+    /// What is wrong.
+    pub message: String,
+}
+
+/// The candidates of an image, and what was wrong with its partition tables.
+#[derive(Debug, Default)]
+pub(crate) struct Found {
+    pub candidates: Vec<Candidate>,
+    pub notes: Vec<PartitionTableNote>,
+}
+
+impl Found {
+    fn note(&mut self, offset: u64, message: impl Into<String>) {
+        let message = message.into();
+        debug!("partition table at {offset}: {message}");
+        self.notes.push(PartitionTableNote { offset, message });
+    }
+
+    fn add(
+        &mut self,
+        image: &dyn ReadAt,
+        location: VolumeLocation,
+        offset: u64,
+        size: Option<u64>,
+    ) {
+        if self.candidates.iter().any(|c| c.offset == offset) {
+            return;
+        }
+        let content = match read_sector(image, offset) {
+            Some(sector) => content_of(&sector),
+            None => Content::Unreadable,
+        };
+        self.candidates.push(Candidate {
+            location,
+            offset,
+            size,
+            content,
+        });
+    }
+}
+
+fn read_sector(image: &dyn ReadAt, offset: u64) -> Option<[u8; 512]> {
+    let mut sector = [0u8; 512];
+    image.read_exact_at(offset, &mut sector).ok()?;
+    Some(sector)
+}
+
+fn content_of(sector: &[u8; 512]) -> Content {
+    match &sector[3..11] {
+        oem if oem == NTFS_OEM_ID => Content::Ntfs,
+        oem if oem == BITLOCKER_OEM_ID => Content::BitLocker,
+        _ => Content::Other,
+    }
+}
+
+/// The places in `image` that could hold a volume: the image itself when it starts with a boot
+/// sector, else the partitions of its GPT or its MBR.
+pub(crate) fn find(image: &dyn ReadAt) -> Found {
+    let mut found = Found::default();
+    let Some(sector0) = read_sector(image, 0) else {
+        found.note(0, "the first sector of the image can't be read");
+        return found;
+    };
+
+    // A boot sector at offset 0 is a volume, not an MBR, though it ends in 55 AA too.
+    let content = content_of(&sector0);
+    if matches!(content, Content::Ntfs | Content::BitLocker) {
+        found.add(image, VolumeLocation::WholeImage, 0, None);
+        return found;
+    }
+    if sector0[510..512] != [0x55, 0xaa] {
+        found.note(
+            0,
+            "no NTFS boot sector and no partition table at the start of the image",
+        );
+        return found;
+    }
+
+    let entries = mbr_entries(&sector0);
+    if entries.iter().any(|e| e.partition_type == 0xee) {
+        if gpt(image, &mut found) {
+            return found;
+        }
+        found.note(
+            0,
+            "the MBR is a GPT's protective MBR, but no GPT could be read; its entries are used",
+        );
+    }
+
+    for (index, entry) in entries.iter().enumerate() {
+        if entry.is_empty() || entry.partition_type == 0xee {
+            continue;
+        }
+        let Some(offset) = entry.start_lba.checked_mul(MBR_SECTOR_SIZE) else {
+            continue;
+        };
+        if is_extended(entry.partition_type) {
+            logical_partitions(image, offset, &mut found);
+            continue;
+        }
+        let location = VolumeLocation::MbrPartition {
+            index,
+            partition_type: entry.partition_type,
+        };
+        found.add(
+            image,
+            location,
+            offset,
+            Some(entry.sectors * MBR_SECTOR_SIZE),
+        );
+    }
+    found
+}
+
+#[derive(Debug, Clone, Copy)]
+struct MbrEntry {
+    partition_type: u8,
+    start_lba: u64,
+    sectors: u64,
+}
+
+impl MbrEntry {
+    fn is_empty(&self) -> bool {
+        self.partition_type == 0 || self.sectors == 0
+    }
+}
+
+fn mbr_entries(sector: &[u8; 512]) -> [MbrEntry; 4] {
+    std::array::from_fn(|i| {
+        let e = &sector[446 + i * 16..446 + (i + 1) * 16];
+        MbrEntry {
+            partition_type: e[4],
+            start_lba: u64::from(u32::from_le_bytes([e[8], e[9], e[10], e[11]])),
+            sectors: u64::from(u32::from_le_bytes([e[12], e[13], e[14], e[15]])),
+        }
+    })
+}
+
+fn is_extended(partition_type: u8) -> bool {
+    matches!(partition_type, 0x05 | 0x0f | 0x85)
+}
+
+/// Follows the chain of extended boot records from the extended partition at `base`.
+///
+/// Each EBR holds a logical partition (relative to its own EBR) and a link to the next EBR
+/// (relative to the extended partition's start).
+fn logical_partitions(image: &dyn ReadAt, base: u64, found: &mut Found) {
+    let mut ebr = base;
+    let mut seen = HashSet::new();
+    for number in 1..=MAX_LOGICAL_PARTITIONS {
+        if !seen.insert(ebr) {
+            found.note(
+                ebr,
+                "the chain of extended boot records loops; it ends here",
+            );
+            return;
+        }
+        let Some(sector) = read_sector(image, ebr) else {
+            found.note(
+                ebr,
+                "an extended boot record can't be read; the chain ends here",
+            );
+            return;
+        };
+        if sector[510..512] != [0x55, 0xaa] {
+            found.note(
+                ebr,
+                "an extended boot record has no 55 AA signature; the chain ends here",
+            );
+            return;
+        }
+        let [logical, next, ..] = mbr_entries(&sector);
+        if !logical.is_empty()
+            && let Some(offset) = logical
+                .start_lba
+                .checked_mul(MBR_SECTOR_SIZE)
+                .and_then(|o| o.checked_add(ebr))
+        {
+            let location = VolumeLocation::LogicalPartition {
+                number,
+                partition_type: logical.partition_type,
+            };
+            found.add(
+                image,
+                location,
+                offset,
+                Some(logical.sectors * MBR_SECTOR_SIZE),
+            );
+        }
+        if next.is_empty() || !is_extended(next.partition_type) {
+            return;
+        }
+        match next
+            .start_lba
+            .checked_mul(MBR_SECTOR_SIZE)
+            .and_then(|o| o.checked_add(base))
+        {
+            Some(next) => ebr = next,
+            None => return,
+        }
+    }
+    found.note(
+        ebr,
+        format!("more than {MAX_LOGICAL_PARTITIONS} logical partitions; the rest are not read"),
+    );
+}
+
+/// Reads the GPT, the primary one or else its backup. Returns `false` when there is none that
+/// holds up.
+fn gpt(image: &dyn ReadAt, found: &mut Found) -> bool {
+    for sector_size in GPT_SECTOR_SIZES {
+        let Some(primary) = GptHeader::read(image, sector_size) else {
+            continue;
+        };
+        let header = match primary {
+            Ok(header) => header,
+            Err(problem) => {
+                found.note(sector_size, format!("the primary GPT header {problem}"));
+                // The backup header is at the disk's last LBA.
+                let Some(last_lba) = (image.len() / sector_size).checked_sub(1) else {
+                    return false;
+                };
+                match GptHeader::read_at(image, sector_size, last_lba) {
+                    Some(Ok(backup)) => backup,
+                    Some(Err(problem)) => {
+                        found.note(
+                            last_lba * sector_size,
+                            format!("the backup GPT header {problem}"),
+                        );
+                        return false;
+                    }
+                    None => return false,
+                }
+            }
+        };
+        match header.entries(image, sector_size) {
+            Ok(entries) => {
+                for (index, offset, size, name) in entries {
+                    let location = VolumeLocation::GptPartition { index, name };
+                    found.add(image, location, offset, Some(size));
+                }
+                return true;
+            }
+            Err(problem) => {
+                found.note(
+                    header.entries_lba.saturating_mul(sector_size),
+                    format!("the GPT partition array {problem}"),
+                );
+                return false;
+            }
+        }
+    }
+    false
+}
+
+struct GptHeader {
+    entries_lba: u64,
+    entry_count: u32,
+    entry_size: u32,
+    entries_crc: u32,
+}
+
+impl GptHeader {
+    /// The header at LBA 1, if the signature is there: `Err` says why it does not hold up.
+    fn read(image: &dyn ReadAt, sector_size: u64) -> Option<Result<Self, String>> {
+        Self::read_at(image, sector_size, 1)
+    }
+
+    fn read_at(image: &dyn ReadAt, sector_size: u64, lba: u64) -> Option<Result<Self, String>> {
+        let sector = read_sector(image, lba.checked_mul(sector_size)?)?;
+        if &sector[0..8] != b"EFI PART" {
+            return None;
+        }
+        Some(Self::parse(&sector))
+    }
+
+    fn parse(sector: &[u8; 512]) -> Result<Self, String> {
+        let u32_at = |at: usize| u32::from_le_bytes(sector[at..at + 4].try_into().expect("4"));
+        let u64_at = |at: usize| u64::from_le_bytes(sector[at..at + 8].try_into().expect("8"));
+        let header_size = u32_at(12) as usize;
+        if !(92..=512).contains(&header_size) {
+            return Err(format!("has a header size of {header_size} bytes"));
+        }
+        let mut copy = sector[..header_size].to_vec();
+        copy[16..20].fill(0);
+        if crc32fast::hash(&copy) != u32_at(16) {
+            return Err("has a CRC32 that does not match".to_string());
+        }
+        let header = GptHeader {
+            entries_lba: u64_at(72),
+            entry_count: u32_at(80),
+            entry_size: u32_at(84),
+            entries_crc: u32_at(88),
+        };
+        if header.entry_size < 128
+            || !header.entry_size.is_multiple_of(8)
+            || header.entry_size > MAX_GPT_ENTRY_SIZE
+        {
+            return Err(format!("names entries of {} bytes", header.entry_size));
+        }
+        if header.entry_count > MAX_GPT_ENTRIES {
+            return Err(format!(
+                "names {} entries, more than the {MAX_GPT_ENTRIES} read",
+                header.entry_count
+            ));
+        }
+        Ok(header)
+    }
+
+    /// The partitions in the array: entry number, offset, size and name.
+    fn entries(
+        &self,
+        image: &dyn ReadAt,
+        sector_size: u64,
+    ) -> Result<Vec<(u32, u64, u64, String)>, String> {
+        let len = self.entry_count as usize * self.entry_size as usize;
+        let mut array = vec![0u8; len];
+        let offset = self
+            .entries_lba
+            .checked_mul(sector_size)
+            .ok_or("is past the end of the image")?;
+        image
+            .read_exact_at(offset, &mut array)
+            .map_err(|err| format!("can't be read: {err}"))?;
+        if crc32fast::hash(&array) != self.entries_crc {
+            return Err("has a CRC32 that does not match".to_string());
+        }
+        let mut out = Vec::new();
+        for (index, entry) in array.chunks_exact(self.entry_size as usize).enumerate() {
+            if entry[0..16].iter().all(|&b| b == 0) {
+                continue;
+            }
+            let first = u64::from_le_bytes(entry[32..40].try_into().expect("8"));
+            let last = u64::from_le_bytes(entry[40..48].try_into().expect("8"));
+            let (Some(offset), Some(end)) = (
+                first.checked_mul(sector_size),
+                last.checked_add(1).and_then(|l| l.checked_mul(sector_size)),
+            ) else {
+                continue;
+            };
+            let (name, _) = entry[56..128].as_chunks::<2>();
+            let name: Vec<u16> = name
+                .iter()
+                .map(|&c| u16::from_le_bytes(c))
+                .take_while(|&c| c != 0)
+                .collect();
+            out.push((
+                index as u32,
+                offset,
+                end.saturating_sub(offset),
+                String::from_utf16_lossy(&name),
+            ));
+        }
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io;
+
+    struct Mem(Vec<u8>);
+
+    impl ReadAt for Mem {
+        fn len(&self) -> u64 {
+            self.0.len() as u64
+        }
+
+        fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+            let start = usize::try_from(offset).map_err(|_| io::ErrorKind::UnexpectedEof)?;
+            let src = start
+                .checked_add(buf.len())
+                .and_then(|end| self.0.get(start..end))
+                .ok_or(io::ErrorKind::UnexpectedEof)?;
+            buf.copy_from_slice(src);
+            Ok(())
+        }
+    }
+
+    fn boot_sector(oem: &[u8; 8]) -> [u8; 512] {
+        let mut s = [0u8; 512];
+        s[3..11].copy_from_slice(oem);
+        s[510] = 0x55;
+        s[511] = 0xaa;
+        s
+    }
+
+    fn mbr_entry(sector: &mut [u8], i: usize, ptype: u8, start: u32, sectors: u32) {
+        let e = &mut sector[446 + i * 16..446 + (i + 1) * 16];
+        e[4] = ptype;
+        e[8..12].copy_from_slice(&start.to_le_bytes());
+        e[12..16].copy_from_slice(&sectors.to_le_bytes());
+    }
+
+    #[test]
+    fn a_boot_sector_at_offset_0_is_the_whole_image() {
+        let mut disk = vec![0u8; 4096];
+        disk[..512].copy_from_slice(&boot_sector(NTFS_OEM_ID));
+        let found = find(&Mem(disk));
+        assert_eq!(found.candidates.len(), 1);
+        assert_eq!(found.candidates[0].location, VolumeLocation::WholeImage);
+        assert_eq!(found.candidates[0].content, Content::Ntfs);
+    }
+
+    #[test]
+    fn mbr_and_logical_partitions_are_found_and_a_looping_chain_ends() {
+        let mut disk = vec![0u8; 64 * 512];
+        mbr_entry(&mut disk[..512], 0, 0x07, 4, 4);
+        mbr_entry(&mut disk[..512], 1, 0x05, 16, 40);
+        disk[510] = 0x55;
+        disk[511] = 0xaa;
+        disk[4 * 512..5 * 512].copy_from_slice(&boot_sector(NTFS_OEM_ID));
+        // EBR 1 at sector 16: a logical partition 2 sectors on, and the next EBR at 16 + 8.
+        let ebr1 = 16 * 512;
+        mbr_entry(&mut disk[ebr1..ebr1 + 512], 0, 0x07, 2, 4);
+        mbr_entry(&mut disk[ebr1..ebr1 + 512], 1, 0x05, 8, 8);
+        disk[ebr1 + 510] = 0x55;
+        disk[ebr1 + 511] = 0xaa;
+        disk[18 * 512..19 * 512].copy_from_slice(&boot_sector(BITLOCKER_OEM_ID));
+        // EBR 2 at sector 24 links back to EBR 2 itself.
+        let ebr2 = 24 * 512;
+        mbr_entry(&mut disk[ebr2..ebr2 + 512], 0, 0x0b, 2, 4);
+        mbr_entry(&mut disk[ebr2..ebr2 + 512], 1, 0x05, 8, 8);
+        disk[ebr2 + 510] = 0x55;
+        disk[ebr2 + 511] = 0xaa;
+
+        let found = find(&Mem(disk));
+        let got: Vec<_> = found
+            .candidates
+            .iter()
+            .map(|c| (c.offset / 512, c.content))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (4, Content::Ntfs),
+                (18, Content::BitLocker),
+                (26, Content::Other)
+            ]
+        );
+        assert!(found.notes.iter().any(|n| n.message.contains("loops")));
+    }
+
+    fn gpt_disk(corrupt_primary: bool) -> Vec<u8> {
+        let sectors = 128u64;
+        let mut disk = vec![0u8; sectors as usize * 512];
+        mbr_entry(&mut disk[..512], 0, 0xee, 1, (sectors - 1) as u32);
+        disk[510] = 0x55;
+        disk[511] = 0xaa;
+
+        let mut array = vec![0u8; 128 * 128];
+        array[0..16].copy_from_slice(&[1; 16]);
+        array[32..40].copy_from_slice(&40u64.to_le_bytes());
+        array[40..48].copy_from_slice(&47u64.to_le_bytes());
+        for (i, c) in "data".encode_utf16().enumerate() {
+            array[56 + 2 * i..58 + 2 * i].copy_from_slice(&c.to_le_bytes());
+        }
+        let header = |entries_lba: u64| {
+            let mut h = [0u8; 512];
+            h[0..8].copy_from_slice(b"EFI PART");
+            h[12..16].copy_from_slice(&92u32.to_le_bytes());
+            h[72..80].copy_from_slice(&entries_lba.to_le_bytes());
+            h[80..84].copy_from_slice(&128u32.to_le_bytes());
+            h[84..88].copy_from_slice(&128u32.to_le_bytes());
+            h[88..92].copy_from_slice(&crc32fast::hash(&array).to_le_bytes());
+            let crc = crc32fast::hash(&h[..92]);
+            h[16..20].copy_from_slice(&crc.to_le_bytes());
+            h
+        };
+        disk[512..1024].copy_from_slice(&header(2));
+        disk[1024..1024 + array.len()].copy_from_slice(&array);
+        let backup_array = (sectors - 33) as usize * 512;
+        disk[backup_array..backup_array + array.len()].copy_from_slice(&array);
+        let last = (sectors - 1) as usize * 512;
+        disk[last..last + 512].copy_from_slice(&header(sectors - 33));
+        disk[40 * 512..41 * 512].copy_from_slice(&boot_sector(NTFS_OEM_ID));
+        if corrupt_primary {
+            disk[512 + 72] ^= 1;
+        }
+        disk
+    }
+
+    #[test]
+    fn gpt_partitions_are_found_and_a_damaged_primary_header_falls_back_to_the_backup() {
+        for corrupt in [false, true] {
+            let found = find(&Mem(gpt_disk(corrupt)));
+            assert_eq!(found.candidates.len(), 1, "corrupt={corrupt}");
+            let c = &found.candidates[0];
+            assert_eq!(
+                (c.offset, c.size, c.content),
+                (40 * 512, Some(8 * 512), Content::Ntfs)
+            );
+            assert_eq!(
+                c.location,
+                VolumeLocation::GptPartition {
+                    index: 0,
+                    name: "data".into()
+                }
+            );
+            assert_eq!(
+                found.notes.iter().any(|n| n.message.contains("CRC32")),
+                corrupt
+            );
+        }
+    }
+
+    #[test]
+    fn an_image_without_volume_or_partition_table_has_no_candidates() {
+        let found = find(&Mem(vec![0xa5; 4096]));
+        assert!(found.candidates.is_empty());
+        assert_eq!(found.notes.len(), 1);
+        assert!(find(&Mem(vec![0; 100])).candidates.is_empty());
+    }
+}

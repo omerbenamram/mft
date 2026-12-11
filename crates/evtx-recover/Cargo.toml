@@ -1,0 +1,37 @@
+[package]
+name = "evtx-recover"
+description = "Recovers Windows event logs (EVTX) from a disk image: the .evtx files of its NTFS volumes, allocated and deleted, and the chunks and records carved from the whole image"
+repository = "https://github.com/omerbenamram/mft"
+license = "MIT/Apache-2.0"
+readme = "README.md"
+
+version = "0.1.0"
+authors = ["Omer Ben-Amram <omerbenamram@gmail.com>"]
+edition = "2024"
+rust-version = "1.90"
+# Depends on evtx from git (for `evtx::rebuild` and the carving of lone and compressed records,
+# which no release of evtx has yet), so it can't be published.
+publish = false
+
+[dependencies]
+forensic-image = { path = "../forensic-image" }
+disk-image = { path = "../disk-image" }
+ntfs = { path = "../ntfs" }
+mft = { path = "../..", default-features = false }
+evtx = { git = "https://github.com/omerbenamram/evtx", rev = "f1bc826f0b5b7a479d2692a75b907d2a23cf4fda", default-features = false, features = ["multithreading"] }
+crc32fast = "1"
+rayon = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+log = "0.4"
+
+# The command-line tool.
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+simplelog = "0.12"
+
+[dev-dependencies]
+tempfile = "3.27"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+assert_cmd = "2.2.2"
