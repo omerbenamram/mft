@@ -83,7 +83,10 @@ for log in report.logs() {
   files, or outside any volume read).
 - **Deleted files.** A deleted file is read from the clusters its MFT record names. Those
   clusters are free, and may hold another file's data since: `clusters_now_in_use` says how many
-  of them `$Bitmap` marks in use now, and the rebuild keeps only what reads as EVTX chunks.
+  of them `$Bitmap` marks in use now, and the rebuild keeps only what reads as EVTX chunks. Of
+  the extension records its attribute list names, only those that still point back at it are
+  read: another file may have reused the rest. `clusters_missing` counts the clusters that no
+  record maps any more, which read as zeros.
 - **A file whose header is gone.** Each file is read with a file header made by this tool in
   place of its own first 4 KiB, which holds no records: its chunks are at fixed offsets. So a
   file whose header was overwritten still gives its chunks; `file_header` says what was there.
