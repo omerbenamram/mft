@@ -1,10 +1,10 @@
 # `forensic-image` — shared random-access trait
 
 This crate provides a tiny abstraction (`ReadAt`) for random-access reads over disk-image-like
-sources (raw files, AFF, EWF, etc.). It also holds what the image readers share: `RawImage`, the
-`Error` type of the VMDK, VHD and VHDX readers, and the `linked` module, which finds and checks
-the files that an image names by path (the parent of a differencing disk, a VMDK extent) and
-opens a chain of parents.
+sources (raw files, AFF, EWF, etc.). It also holds what the image readers share: `RawImage`,
+`ReadAtCursor` (which reads any `ReadAt` as `Read + Seek`), the `Error` type of the VMDK, VHD
+and VHDX readers, and the `linked` module, which finds and checks the files that an image names
+by path (the parent of a differencing disk, a VMDK extent) and opens a chain of parents.
 
 ## Example
 
