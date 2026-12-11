@@ -21,8 +21,8 @@ const BITMAP_RECORD: u64 = 6;
 /// covers 2^27 clusters (512 GiB with 4 KiB clusters). The rest is reported as not checked.
 const MAX_BITMAP_BYTES_PER_FILE: u64 = 16 << 20;
 
-/// One `.evtx` file that an MFT names, and what reading it gave.
-#[derive(Debug, Clone, Serialize)]
+/// One `.evtx` file that an MFT names, and what was done with it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct FileReport {
     /// The volume it is on, by index in [`Report::volumes`](crate::Report::volumes).
     pub volume: usize,
@@ -33,46 +33,149 @@ pub struct FileReport {
     /// Its path in the volume, as the MFT gives it. A file whose parent directory's record
     /// was reused is under `[Orphaned]`.
     pub path: String,
-    /// Whether its MFT record is in use. `false` for a deleted file.
-    pub allocated: bool,
+    /// Whether its MFT record is in use, and for a deleted file, whether its clusters are.
+    #[serde(flatten)]
+    pub state: FileState,
     /// Its size in bytes, from its `$DATA` attribute.
     pub size: u64,
-    /// Whether NTFS compressed it.
-    pub compressed: bool,
-    /// Whether it is sparse.
-    pub sparse: bool,
-    /// How many runs of stored clusters its data runs have: more than 1 for a fragmented file.
+    /// How NTFS stores its data.
+    pub storage: Storage,
+    /// How many runs of clusters its data is in: more than 1 for a fragmented file. Runs that
+    /// follow each other on the volume count as one.
     pub fragments: u64,
     /// How many clusters its data runs map to the volume.
     pub clusters: u64,
-    /// For a deleted file: how many of its clusters `$Bitmap` now marks in use, which belong to
-    /// another file since. `None` for an allocated file, or when `$Bitmap` can't be read.
-    pub clusters_now_in_use: Option<u64>,
-    /// Whether it starts with the EVTX file header magic (`ElfFile\0`).
-    pub header_magic: bool,
-    /// How many of its 64 KiB chunk slots start with the chunk magic (`ElfChnk\0`). Only these
-    /// are read as chunks.
-    pub chunks: u64,
-    /// How many records were read from its chunks, slack included when records are recovered.
-    pub records: u64,
-    /// Why it was not read, if it was not.
-    pub skipped: Option<String>,
-    /// What else a reader of the report should know about it.
-    pub notes: Vec<String>,
+    /// How many of those clusters lie past the end of the volume, which the boot sector gives:
+    /// they read as nothing. Not 0 only for a damaged or crafted MFT record.
+    pub clusters_past_volume_end: u64,
+    /// Whether it was given to the rebuild, and if not, why.
+    #[serde(flatten)]
+    pub read: FileRead,
 }
 
-impl FileReport {
-    /// Whether its content parsed as EVTX: some of its chunks gave records.
-    pub fn parsed_as_evtx(&self) -> bool {
-        self.records > 0
+/// Whether a file is allocated or deleted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum FileState {
+    /// Its MFT record is in use.
+    Allocated,
+    /// Its MFT record is free, but still names its data runs. Its clusters are free too, and
+    /// may hold another file's data since: the rebuild keeps only what reads as EVTX chunks.
+    Deleted {
+        /// How many of its clusters `$Bitmap` marks in use now, which another file has taken
+        /// since. `None` when `$Bitmap` can't be read.
+        clusters_now_in_use: Option<u64>,
+        /// How many of its clusters were not looked up in `$Bitmap`: past its end, or past the
+        /// 16 MiB of it that are read for one file.
+        clusters_not_checked: u64,
+    },
+}
+
+/// How NTFS stores a file's data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Storage {
+    /// As it is, in its clusters.
+    Plain,
+    /// As it is, with runs of zeros that have no clusters (the sparse flag).
+    Sparse,
+    /// In LZNT1 compression units. Whether the file is also flagged sparse is not told: a
+    /// compressed file's units leave out clusters either way.
+    Compressed,
+}
+
+/// Whether a file was given to the rebuild.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "read", rename_all = "snake_case")]
+pub enum FileRead {
+    /// It was: its records are counted in the rebuild report's input `input`.
+    Input {
+        /// Its number among the rebuild's inputs, as `RebuildReport::inputs` and
+        /// `RebuiltFile::inputs` count them.
+        input: usize,
+        /// What its first 8 bytes are.
+        file_header: FileHeader,
+        /// How many of its bytes the rebuild was given. Fewer than its size only when
+        /// `cut_short` says why.
+        bytes: u64,
+        /// Why it was given in part, if it was.
+        cut_short: Option<CutShort>,
+    },
+    /// It was not.
+    NotRead {
+        /// Why.
+        reason: NotRead,
+    },
+}
+
+/// What a file read through NTFS starts with. The rebuild reads its chunks either way: they
+/// are at fixed offsets, and a file header holds no records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileHeader {
+    /// The EVTX file header magic, `ElfFile\0`.
+    Evtx,
+    /// Something else: the start of the file was overwritten, or it is no EVTX file.
+    NotEvtx,
+    /// Its first bytes can't be read.
+    Unreadable,
+}
+
+/// Why a file was given to the rebuild in part.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CutShort {
+    /// It is larger than an EVTX file can be: a file header and 65,535 chunks.
+    LargerThanEvtx,
+    /// The limit on the bytes read from all files together was reached
+    /// ([`RecoverOptions::max_file_bytes`](crate::RecoverOptions::max_file_bytes)).
+    ByteLimit,
+}
+
+/// Why a file was not given to the rebuild.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "reason", rename_all = "snake_case")]
+pub enum NotRead {
+    /// Its MFT record has no unnamed `$DATA` attribute (any more).
+    NoData,
+    /// Its data is resident in its MFT record: too small to hold a chunk.
+    ResidentData,
+    /// It is no larger than an EVTX file header, so it holds no chunk.
+    TooSmall,
+    /// It is EFS-encrypted, which is not decrypted.
+    EfsEncrypted,
+    /// NTFS could not open its data.
+    CannotOpen {
+        /// The error, as text.
+        error: String,
+    },
+    /// The limit on the bytes read from all files together had been reached
+    /// ([`RecoverOptions::max_file_bytes`](crate::RecoverOptions::max_file_bytes)).
+    ByteLimit,
+}
+
+impl std::fmt::Display for NotRead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            NotRead::NoData => f.write_str("its MFT record has no $DATA attribute"),
+            NotRead::ResidentData => {
+                f.write_str("its data is resident in its MFT record: too small to hold a chunk")
+            }
+            NotRead::TooSmall => f.write_str("it is too small to hold a chunk"),
+            NotRead::EfsEncrypted => f.write_str("it is EFS-encrypted, which is not decrypted"),
+            NotRead::CannotOpen { error } => write!(f, "its data can't be opened: {error}"),
+            NotRead::ByteLimit => {
+                f.write_str("the limit on the bytes read from all files had been reached")
+            }
+        }
     }
 }
 
 /// A `.evtx` file found, with what is needed to read it.
 pub(crate) struct FoundFile {
     pub report: FileReport,
-    /// Its default `$DATA` stream, as NTFS presents it. `None` when it is not read.
-    pub stream: Option<Arc<dyn ReadAt>>,
+    /// Its default `$DATA` stream, as NTFS presents it, or why it can't be read.
+    pub stream: Result<Arc<dyn ReadAt>, NotRead>,
     /// The bytes of the image its clusters are at.
     pub extents: Vec<Range<u64>>,
 }
@@ -181,34 +284,29 @@ fn read_file(
     path: String,
 ) -> FoundFile {
     let record = entry.header.record_number;
-    let allocated = entry.is_allocated();
     let layout = DataLayout::of(entry, extensions);
-    let mut report = FileReport {
-        volume: volume_index,
-        record,
-        sequence: entry.header.sequence,
-        path,
-        allocated,
-        size: layout.size,
-        compressed: layout.compressed,
-        sparse: layout.sparse,
-        fragments: layout.fragments(),
-        clusters: layout.clusters(),
-        clusters_now_in_use: None,
-        header_magic: false,
-        chunks: 0,
-        records: 0,
-        skipped: None,
-        notes: Vec::new(),
+
+    let state = if entry.is_allocated() {
+        FileState::Allocated
+    } else {
+        let (clusters_now_in_use, clusters_not_checked) = match bitmap {
+            Some(bitmap) => {
+                let (in_use, unchecked) = clusters_in_use(bitmap, &layout.runs);
+                (Some(in_use), unchecked)
+            }
+            None => (None, layout.clusters()),
+        };
+        FileState::Deleted {
+            clusters_now_in_use,
+            clusters_not_checked,
+        }
     };
 
     let cluster_size = u64::from(volume.header.cluster_size);
     let volume_clusters = volume.header.volume_size_bytes() / cluster_size.max(1);
-    if layout.runs.iter().any(|run| run.end > volume_clusters) {
-        report
-            .notes
-            .push("some of its data runs point past the end of the volume".to_string());
-    }
+    let clusters_past_volume_end = layout.runs.iter().fold(0u64, |n, run| {
+        n.saturating_add(run.end - run.start.max(volume_clusters).min(run.end))
+    });
     let extents = layout
         .runs
         .iter()
@@ -220,45 +318,33 @@ fn read_file(
         })
         .collect();
 
-    if !allocated {
-        report.notes.push(
-            "deleted: its clusters are free and may hold another file's data since; only what \
-             parses as EVTX is kept"
-                .to_string(),
-        );
-        if let Some(bitmap) = bitmap {
-            let (in_use, unchecked) = clusters_in_use(bitmap, &layout.runs);
-            report.clusters_now_in_use = Some(in_use);
-            if unchecked > 0 {
-                report.notes.push(format!(
-                    "{unchecked} of its clusters were not checked against $Bitmap"
-                ));
-            }
-        }
-    }
-
     let stream = if !layout.has_data {
-        report.skipped = Some(if allocated {
-            "its MFT record has no $DATA attribute".to_string()
-        } else {
-            "its MFT record no longer has a $DATA attribute".to_string()
-        });
-        None
+        Err(NotRead::NoData)
     } else if layout.resident {
-        report.skipped =
-            Some("its data is resident in its MFT record: too small to hold a chunk".to_string());
-        None
+        Err(NotRead::ResidentData)
     } else if fs.is_entry_efs_encrypted(record).unwrap_or(false) {
-        report.skipped = Some("it is EFS-encrypted, which is not decrypted".to_string());
-        None
+        Err(NotRead::EfsEncrypted)
     } else {
-        match fs.open_file_default_stream_read_at(record) {
-            Ok(stream) => Some(stream),
-            Err(err) => {
-                report.skipped = Some(format!("its data can't be opened: {err}"));
-                None
-            }
-        }
+        fs.open_file_default_stream_read_at(record)
+            .map_err(|err| NotRead::CannotOpen {
+                error: err.to_string(),
+            })
+    };
+    let report = FileReport {
+        volume: volume_index,
+        record,
+        sequence: entry.header.sequence,
+        path,
+        state,
+        size: layout.size,
+        storage: layout.storage(),
+        fragments: layout.fragments(),
+        clusters: layout.clusters(),
+        clusters_past_volume_end,
+        // Set once the files given to the rebuild are known.
+        read: FileRead::NotRead {
+            reason: stream.as_ref().err().cloned().unwrap_or(NotRead::ByteLimit),
+        },
     };
     FoundFile {
         report,
@@ -316,6 +402,16 @@ impl DataLayout {
             }
         }
         layout
+    }
+
+    fn storage(&self) -> Storage {
+        if self.compressed {
+            Storage::Compressed
+        } else if self.sparse {
+            Storage::Sparse
+        } else {
+            Storage::Plain
+        }
     }
 
     fn fragments(&self) -> u64 {

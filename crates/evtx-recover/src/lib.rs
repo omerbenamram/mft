@@ -6,16 +6,16 @@
 //!
 //! 1. finds its NTFS volumes: the image itself, or the partitions of its MBR (with extended
 //!    partitions) or GPT;
-//! 2. reads each `.evtx` file that a volume's MFT names, allocated or deleted, through NTFS:
-//!    its data runs are followed, so a fragmented or NTFS-compressed log comes out whole. A
-//!    deleted file is read when its MFT record still holds its data runs;
-//! 3. carves the whole image for EVTX chunks and for records outside any chunk, with
-//!    `evtx::carve`, which also covers slack, unallocated space, non-NTFS areas and the
+//! 2. finds each `.evtx` file that a volume's MFT names, allocated or deleted. A deleted file is
+//!    read when its MFT record still holds its data runs;
+//! 3. carves the whole image for EVTX chunks, records outside any chunk and template manifests,
+//!    with `evtx::carve`, which also covers slack, unallocated space, non-NTFS areas and the
 //!    unpartitioned parts of the disk;
-//! 4. writes the records of both, without copies, as one EVTX file for each log (computer and
-//!    channel), with `evtx::rebuild`;
-//! 5. tells, for each log, how many records were found only through the file system, only by
-//!    carving, and by both.
+//! 4. gives each file, read through NTFS as the rebuild asks for it (so a fragmented or
+//!    NTFS-compressed log comes out whole), and the carve to `evtx::rebuild` as inputs of their
+//!    own. The rebuild writes each record once, into a set of EVTX files for each log (computer
+//!    and channel), and reports, for each file written, how many of its records came from each
+//!    input.
 //!
 //! The image is read in place: nothing is converted or copied.
 //!
@@ -24,11 +24,11 @@
 //! ```no_run
 //! use evtx_recover::{RecoverOptions, recover_path};
 //!
-//! let report = recover_path("evidence/disk.E01", "recovered", &RecoverOptions::default())?;
-//! for log in &report.logs {
+//! let report = recover_path("evidence/disk.E01", "recovered", &RecoverOptions::new())?;
+//! for log in report.logs() {
 //!     println!(
-//!         "{:?}: {} through the file system only, {} carved only, {} both",
-//!         log.channel, log.sources.file_system_only, log.sources.carved_only, log.sources.both
+//!         "{:?}: {} records, {} from files read through NTFS, {} from the carve",
+//!         log.log, log.records, log.from_files, log.from_carve
 //!     );
 //! }
 //! # Ok::<(), evtx_recover::Error>(())
@@ -41,92 +41,167 @@ mod files;
 mod logs;
 mod volumes;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 
-use evtx::ParserSettings;
-use evtx::rebuild::DirectorySink;
 use forensic_image::ReadAt;
 use log::{info, warn};
 use ntfs::ntfs::Volume;
 use serde::Serialize;
 
-pub use files::FileReport;
-pub use volumes::{PartitionTableNote, VolumeLocation};
+pub use evtx::carve::Scan;
+pub use evtx::rebuild::{
+    ExistingFiles, InputReport, LogName, REPORT_FILE_NAME as REBUILD_REPORT, RebuildFailure,
+    RebuildReport, RebuiltFile,
+};
+pub use files::{CutShort, FileHeader, FileRead, FileReport, FileState, NotRead, Storage};
+pub use logs::PlaceCounts;
+pub use volumes::{GptFault, PartitionTableNote, PartitionTableProblem, VolumeLocation};
 
-/// The name of the report of a run, written into the output directory.
+/// The name of this tool's own report, which [`recover`] writes into the output directory next
+/// to the rebuild's ([`REBUILD_REPORT`]).
 pub const RECOVER_REPORT: &str = "recover-report.json";
-/// The name of `evtx::rebuild`'s report, written into the output directory: for each file
-/// written, its records and the record IDs missing from it.
-pub const REBUILD_REPORT: &str = "rebuild-report.json";
 
-/// What [`recover`] reads, and how.
+/// The most `.evtx` files that are read: the rebuild takes 65,536 inputs, and the carve is one.
+pub const MAX_FILES: usize = logs::MAX_FILE_INPUTS;
+
+/// Whether [`recover`] carves the image, and what for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Carving {
+    /// The image is not carved: only the `.evtx` files of its NTFS volumes are read.
+    Off,
+    /// The whole image is carved, for what the [`Scan`] says.
+    Scan(Scan),
+}
+
+impl Default for Carving {
+    /// Carving for chunks, lone records and template manifests.
+    fn default() -> Self {
+        Carving::Scan(Scan::LoneRecordsAndManifests)
+    }
+}
+
+/// Whether the rebuild takes the old records in the slack of each chunk, past its last record:
+/// records of a chunk that was written again, which the chunk no longer counts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SlackRecords {
+    /// They are taken, where they still read as records.
+    #[default]
+    Recover,
+    /// They are left out.
+    Ignore,
+}
+
+/// What [`recover`] reads, and how it writes.
 #[derive(Debug, Clone)]
 pub struct RecoverOptions {
-    /// Carve the whole image for chunks and records. On by default.
-    pub carve: bool,
-    /// When carving, also look for records outside every chunk (`evtx::carve`'s lone records).
-    /// On by default.
-    pub lone_records: bool,
-    /// Also take the old records in the slack of each chunk, past its last record
-    /// (`ParserSettings::recover_records`). On by default.
-    pub recover_records: bool,
-    /// The most `.evtx` files read from all volumes. The rest are counted in
-    /// [`Report::files_over_limit`]. 65,536 by default.
-    pub max_files: usize,
-    /// The most bytes read from all `.evtx` files together, which bounds the work that a
-    /// crafted MFT can make. By default 16 times the image's size, plus 4 GiB: NTFS compression
-    /// stores a log in a sixteenth of its size at best.
-    pub max_file_bytes: Option<u64>,
-    /// Replace files of the same name in the output directory. Off by default: then such a
-    /// file is an error, before anything is read.
-    pub overwrite: bool,
+    carving: Carving,
+    slack_records: SlackRecords,
+    max_files: usize,
+    max_file_bytes: Option<u64>,
+    existing_files: ExistingFiles,
 }
 
 impl Default for RecoverOptions {
     fn default() -> Self {
         RecoverOptions {
-            carve: true,
-            lone_records: true,
-            recover_records: true,
-            max_files: 65_536,
+            carving: Carving::default(),
+            slack_records: SlackRecords::Recover,
+            max_files: MAX_FILES,
             max_file_bytes: None,
-            overwrite: false,
+            existing_files: ExistingFiles::Refuse,
         }
+    }
+}
+
+impl RecoverOptions {
+    /// The defaults: carve for chunks, lone records and template manifests; take the records
+    /// in the slack of each chunk too; read up to [`MAX_FILES`] files and the default byte limit
+    /// (see [`max_file_bytes`](Self::max_file_bytes)); refuse to replace files.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Whether to carve the image, and what for.
+    pub fn carving(mut self, carving: Carving) -> Self {
+        self.carving = carving;
+        self
+    }
+
+    /// Whether to take the old records in the slack of each chunk, past its last record.
+    /// [`SlackRecords::Recover`] by default.
+    pub fn slack_records(mut self, slack_records: SlackRecords) -> Self {
+        self.slack_records = slack_records;
+        self
+    }
+
+    /// The most `.evtx` files read from all volumes, at most [`MAX_FILES`] (a larger number
+    /// counts as that). The rest are counted in [`Report::files_over_limit`].
+    pub fn max_files(mut self, max_files: usize) -> Self {
+        self.max_files = max_files.min(MAX_FILES);
+        self
+    }
+
+    /// The most bytes read from all `.evtx` files together, which bounds the work that a
+    /// crafted MFT can make. By default 16 times the image's size, plus 4 GiB: NTFS compression
+    /// stores a log in a sixteenth of its size at best. A file past the limit is read in part
+    /// or not at all, and its [`FileReport::read`] says so.
+    pub fn max_file_bytes(mut self, bytes: u64) -> Self {
+        self.max_file_bytes = Some(bytes);
+        self
+    }
+
+    /// What to do with a file in the output directory that has the name of one written:
+    /// [`ExistingFiles::Refuse`] (the default) fails before anything is read if a report is
+    /// there, and when the rebuild comes to a log file that is there.
+    pub fn existing_files(mut self, existing: ExistingFiles) -> Self {
+        self.existing_files = existing;
+        self
     }
 }
 
 /// Why [`recover`] stopped.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum Error {
     /// The image could not be opened.
     #[error("failed to open the image {path}")]
     OpenImage {
+        /// The image's path.
         path: PathBuf,
+        /// Why.
         #[source]
-        source: std::io::Error,
+        source: io::Error,
     },
-    /// The output directory could not be created, or holds a file that would be replaced.
-    #[error("can't write into the output directory {path}")]
+    /// A report could not be written into the output directory, or one is there already and
+    /// may not be replaced.
+    #[error("can't write {path}")]
     Output {
+        /// The report's path.
         path: PathBuf,
+        /// Why.
         #[source]
-        source: std::io::Error,
+        source: io::Error,
     },
     /// Nothing of the image could be read to carve it.
     #[error("failed to carve the image")]
-    Carve(#[source] std::io::Error),
-    /// The chunks found could not be read as EVTX.
-    #[error("failed to read the chunks found")]
-    Read(#[from] evtx::err::EvtxError),
-    /// The logs could not be rebuilt or written.
-    #[error("failed to rebuild the logs")]
-    Rebuild(#[from] evtx::rebuild::RebuildError),
+    Carve(#[source] io::Error),
+    /// The rebuild stopped. The log files that it had completed are whole, and listed.
+    #[error(transparent)]
+    Rebuild(#[from] RebuildFailure),
 }
 
-/// What a run found and wrote. [`recover`] also writes it as JSON, as [`RECOVER_REPORT`].
+/// What a run found and wrote.
+///
+/// [`recover`] writes it into the output directory as [`RECOVER_REPORT`], all but
+/// [`rebuild`](Self::rebuild), which it writes as [`REBUILD_REPORT`]. The rebuild report counts
+/// the inputs of the rebuild by number: [`FileRead::Input`] and [`CarveReport::input`] say
+/// which input is which.
 #[derive(Debug, Clone, Serialize)]
+#[non_exhaustive]
 pub struct Report {
     /// The image's size in bytes.
     pub image_size: u64,
@@ -134,26 +209,21 @@ pub struct Report {
     pub volumes: Vec<VolumeReport>,
     /// What was wrong with the image's partition tables.
     pub partition_table_notes: Vec<PartitionTableNote>,
-    /// Each `.evtx` file found through NTFS, read or not.
+    /// Each `.evtx` file found through NTFS, read or not, in the order of the volumes and of
+    /// their MFT records.
     pub files: Vec<FileReport>,
-    /// `.evtx` files found past [`RecoverOptions::max_files`], which were not read.
+    /// `.evtx` files found past [`RecoverOptions::max_files`], which were not looked at.
     pub files_over_limit: u64,
     /// What carving found. `None` when the image was not carved.
     pub carve: Option<CarveReport>,
-    /// Records by where they were found, over all logs.
-    pub records: SourceCounts,
-    /// Each log (computer and channel) that records were found for.
-    pub logs: Vec<LogReport>,
-    /// What the rebuild wrote and left out.
-    pub rebuild: RebuildSummary,
-    /// Chunks found (in files or carved) that could not be read as chunks.
-    pub unreadable_chunks: u64,
-    /// Records in readable chunks that could not be read or rendered.
-    pub unreadable_records: u64,
+    /// What the rebuild wrote and lost, for each input.
+    #[serde(skip)]
+    pub rebuild: RebuildReport,
 }
 
 /// A place in the image where a volume was looked for.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
 pub struct VolumeReport {
     /// Where it was found.
     pub location: VolumeLocation,
@@ -162,11 +232,12 @@ pub struct VolumeReport {
     /// Its size in bytes, as the partition table gives it. `None` for the whole image.
     pub size: Option<u64>,
     /// What was there, and what reading it gave.
+    #[serde(flatten)]
     pub status: VolumeStatus,
 }
 
 /// What reading a volume gave.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum VolumeStatus {
     /// An NTFS volume whose MFT was read.
@@ -175,13 +246,13 @@ pub enum VolumeStatus {
         mft_records: u64,
         /// MFT records that could not be read.
         unreadable_mft_records: u64,
-        /// `.evtx` files found on it.
+        /// `.evtx` files found on it, including those past the limit on files.
         evtx_files: u64,
     },
     /// An NTFS boot sector, but the volume could not be opened or its MFT read: only carving
     /// covers it.
     Failed {
-        /// Why.
+        /// The error and its causes, as text.
         error: String,
     },
     /// A BitLocker-encrypted volume, which is not decrypted: carving finds nothing in it.
@@ -192,123 +263,159 @@ pub enum VolumeStatus {
     Unreadable,
 }
 
-/// What carving the image found.
-#[derive(Debug, Clone, Serialize)]
+/// What carving the image found. What the carve lost (bytes that could not be read, lone
+/// records left out) is in the rebuild report's input [`input`](Self::input).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
 pub struct CarveReport {
-    /// Chunks carved, raw and decoded from NTFS-compressed data.
+    /// The carve's number among the rebuild's inputs: the last one.
+    pub input: usize,
+    /// Chunks carved: found as they are, decoded from NTFS-compressed data, or put together
+    /// from pieces.
     pub chunks: u64,
     /// Of them, those decoded from NTFS-compressed data.
     pub compressed_chunks: u64,
+    /// Of them, those put together from pieces in more than one place of the image, as a
+    /// fragmented file leaves a chunk.
+    pub reassembled_chunks: u64,
+    /// Where the chunks are, compared with the clusters of the allocated `.evtx` files.
+    pub chunks_by_place: PlaceCounts,
     /// Records found outside every carved chunk.
     pub lone_records: u64,
-    /// Of them, those that come out with a template made up from their values, which names
-    /// none of them.
-    pub lone_records_with_made_up_templates: u64,
-    /// Of them, those left out: too large for a chunk, or not readable again.
-    pub lone_records_left_out: u64,
+    /// Of them, those for which no template was found: they come out with a template made up
+    /// from their values, which names none of them.
+    pub lone_records_with_synthetic_templates: u64,
+    /// Where the lone records are, compared with the clusters of the allocated `.evtx` files.
+    pub lone_records_by_place: PlaceCounts,
     /// Template manifests of event providers found in the image.
     pub template_manifests: u64,
-    /// Bytes of the image that could not be read, and so were not searched.
-    pub unreadable_bytes: u64,
 }
 
-/// Records, each counted once however many copies were found, by where they were found.
-///
-/// A record is one record of a log: the same log, record ID, timestamp and rendering. Records
-/// in a chunk's slack count as found where their chunk was.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
-pub struct SourceCounts {
-    /// Records found in all.
-    pub found: u64,
-    /// Found only in `.evtx` files read through NTFS.
-    pub file_system_only: u64,
-    /// Found only by carving.
-    pub carved_only: u64,
-    /// Found both ways.
-    pub both: u64,
-    /// Of the records found only by carving, those carved only outside the clusters of
-    /// allocated `.evtx` files: in unallocated space, deleted files, slack, other files or
-    /// areas outside any volume.
-    pub carved_only_outside_evtx_files: u64,
-}
-
-/// One log: a channel of one computer.
-#[derive(Debug, Clone, Serialize)]
-pub struct LogReport {
-    /// The `Computer` of its records. `None` (with `channel`) for records that do not name
-    /// both as text: their log is not known.
-    pub computer: Option<String>,
-    /// The `Channel` of its records.
-    pub channel: Option<String>,
-    /// The files written for it, in the output directory: one for each generation of the log
-    /// (see `evtx::rebuild`).
+/// One log (a channel of one computer), and where the records written for it came from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
+pub struct LogSummary {
+    /// The log, or `None` for records that name none.
+    pub log: Option<LogName>,
+    /// The files written for it, by name: one for each generation and part.
     pub files: Vec<String>,
     /// Records written into those files.
-    pub records_written: u64,
-    /// Records found, by where.
-    #[serde(flatten)]
-    pub sources: SourceCounts,
+    pub records: u64,
+    /// Of them, those written from an `.evtx` file read through NTFS. The rebuild writes a
+    /// record from a file whenever a file holds it in a chunk, so these include records that
+    /// carving found too.
+    pub from_files: u64,
+    /// Of them, those written from the carve: found in no file, or found in a file only in a
+    /// chunk's slack while the carve found it in a chunk.
+    pub from_carve: u64,
 }
 
-/// What `evtx::rebuild` wrote and left out (all of it is in [`REBUILD_REPORT`]).
-#[derive(Debug, Clone, Default, Serialize)]
-pub struct RebuildSummary {
-    /// Files written.
-    pub files_written: u64,
-    /// Records written into them.
-    pub records_written: u64,
-    /// Copies of a record that were dropped: in files and carved, or found twice.
-    pub duplicates: u64,
-    /// Records found but not written: unreadable, too large to rewrite, or over its limits.
-    pub records_left_out: u64,
-    /// Record IDs missing between the first and last of each file, summed.
-    pub missing_records: u64,
+impl Report {
+    /// The rebuild's report on `file`'s input, or `None` when the file was not read.
+    pub fn input_report(&self, file: &FileReport) -> Option<&InputReport> {
+        match file.read {
+            FileRead::Input { input, .. } => self.rebuild.inputs.get(input),
+            FileRead::NotRead { .. } => None,
+        }
+    }
+
+    /// Each log that files were written for, with the unknown log last, and where its records
+    /// came from.
+    pub fn logs(&self) -> Vec<LogSummary> {
+        let carve = self.carve.as_ref().map(|carve| carve.input);
+        let mut logs: BTreeMap<(bool, Option<(String, String)>), LogSummary> = BTreeMap::new();
+        for file in &self.rebuild.files {
+            let key = file
+                .log
+                .as_ref()
+                .map(|log| (log.computer.clone(), log.channel.clone()));
+            let summary = logs
+                .entry((key.is_none(), key))
+                .or_insert_with(|| LogSummary {
+                    log: file.log.clone(),
+                    files: Vec::new(),
+                    records: 0,
+                    from_files: 0,
+                    from_carve: 0,
+                });
+            summary.files.push(file.file_name.clone());
+            summary.records += file.records;
+            for input in &file.inputs {
+                if Some(input.input) == carve {
+                    summary.from_carve += input.records;
+                } else {
+                    summary.from_files += input.records;
+                }
+            }
+        }
+        logs.into_values().collect()
+    }
 }
 
-/// Opens the image at `image` and runs [`recover`] on it.
+/// Opens the image at `image` and runs [`recover`] on it. The image's own file is never
+/// replaced, even when it is in `out_dir` under the name of a file written.
 pub fn recover_path(
     image: impl AsRef<Path>,
     out_dir: impl AsRef<Path>,
     options: &RecoverOptions,
 ) -> Result<Report, Error> {
     let path = image.as_ref();
-    let image = disk_image::Image::open(path).map_err(|source| Error::OpenImage {
+    let opened = disk_image::Image::open(path).map_err(|source| Error::OpenImage {
         path: path.to_path_buf(),
         source,
     })?;
-    recover(Arc::new(image), out_dir.as_ref(), options)
+    run(Arc::new(opened), out_dir.as_ref(), Some(path), options)
 }
 
-/// Recovers the event logs of `image` into `out_dir` (created if it is not there): one EVTX
-/// file for each log, [`REBUILD_REPORT`] and [`RECOVER_REPORT`]. Returns the report.
+/// Recovers the event logs of `image` into `out_dir`, which is created if it is not there:
+/// one EVTX file for each generation of each log, [`REBUILD_REPORT`] and [`RECOVER_REPORT`].
+/// Returns the report.
 ///
-/// An image without an NTFS volume is no error: it is carved only. A volume that can't be read
-/// is reported, not an error; so is a file that can't be read.
+/// An image without an NTFS volume is no error: it is carved only. A volume or a file that
+/// can't be read is reported, not an error.
 pub fn recover(
     image: Arc<dyn ReadAt>,
     out_dir: &Path,
     options: &RecoverOptions,
 ) -> Result<Report, Error> {
-    let output_error = |source| Error::Output {
-        path: out_dir.to_path_buf(),
-        source,
+    run(image, out_dir, None, options)
+}
+
+fn run(
+    image: Arc<dyn ReadAt>,
+    out_dir: &Path,
+    image_path: Option<&Path>,
+    options: &RecoverOptions,
+) -> Result<Report, Error> {
+    let output_error = |name: &str| {
+        let path = out_dir.join(name);
+        move |source| Error::Output { path, source }
     };
-    let mut sink = DirectorySink::new(out_dir)
-        .map_err(output_error)?
-        .overwrite(options.overwrite);
-    if !options.overwrite {
+    if options.existing_files == ExistingFiles::Refuse {
         for name in [RECOVER_REPORT, REBUILD_REPORT] {
             let path = out_dir.join(name);
             if std::fs::symlink_metadata(&path).is_ok() {
-                return Err(output_error(std::io::Error::new(
-                    std::io::ErrorKind::AlreadyExists,
-                    format!("{} is there already", path.display()),
+                return Err(output_error(name)(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "a file is there already",
                 )));
             }
         }
     }
+    let mut dir = evtx::rebuild::OutputDir::new(out_dir).existing_files(options.existing_files);
+    if let Some(path) = image_path {
+        // The rebuild never replaces the image; nor may this tool's report.
+        if is_same_file(path, &out_dir.join(RECOVER_REPORT)) {
+            return Err(output_error(RECOVER_REPORT)(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "it is the image",
+            )));
+        }
+        dir = dir.protect(path);
+    }
 
     // 1. Volumes, and the `.evtx` files of each.
+    let started = Instant::now();
     let found = volumes::find(image.as_ref());
     let mut volume_reports = Vec::new();
     let mut found_files = Vec::new();
@@ -351,116 +458,108 @@ pub fn recover(
         });
     }
     info!(
-        "{} volumes looked at, {} .evtx files found",
+        "{} volumes looked at, {} .evtx files found, in {:.1?}",
         volume_reports.len(),
-        found_files.len()
+        found_files.len(),
+        started.elapsed()
     );
 
-    // 2. The chunks of the files.
+    // 2. The carve.
+    let started = Instant::now();
+    let mut carve = match options.carving {
+        Carving::Off => None,
+        Carving::Scan(scan) => Some(logs::carve(Arc::clone(&image), scan).map_err(Error::Carve)?),
+    };
+    let carve_counts = carve
+        .as_ref()
+        .map(|carve| logs::carve_counts(carve, &found_files));
+    if carve.is_some() {
+        info!("the image was carved in {:.1?}", started.elapsed());
+    }
+
+    // 3. The rebuild: the files, then the carve.
+    let started = Instant::now();
     let budget = options
         .max_file_bytes
         .unwrap_or_else(|| image.len().saturating_mul(16).saturating_add(4 << 30));
-    let file_slots = logs::file_slots(&mut found_files, budget);
-
-    // 3. The carve.
-    let mut carve = if options.carve {
-        Some(logs::carve(Arc::clone(&image), options.lone_records).map_err(Error::Carve)?)
-    } else {
-        None
-    };
-    let origins = carve
-        .as_ref()
-        .map(|carve| logs::CarveOrigins::new(carve, &found_files));
-    let carve_counts = carve.as_ref().map(|carve| {
-        let lone = carve.lone_records();
-        (
-            carve.chunk_offsets().len() as u64,
-            carve.chunks().filter(|c| c.compressed.is_some()).count() as u64,
-            lone.len() as u64,
-            lone.iter().filter(|r| r.has_made_up_template()).count() as u64,
-            lone.iter().filter(|r| !r.is_rendered()).count() as u64,
-            carve.template_manifests().len() as u64,
-            carve.unreadable_bytes(),
-        )
-    });
-
-    // 4. Which source found each record, and the rebuild.
-    let settings = ParserSettings::new().recover_records(options.recover_records);
-    let mut combined = logs::Combined::new(&found_files, file_slots, carve.as_mut())
-        .map_err(|err| Error::Read(err.into()))?;
-    let (attribution, rebuild_report) = if combined.chunk_count() == 0 {
-        (logs::Attribution::default(), None)
-    } else {
-        let attribution = logs::attribute(
-            &mut combined,
-            &settings,
-            origins.as_ref(),
-            found_files.len(),
-        )?;
-        let report = logs::rebuild(&mut combined, &settings, &mut sink)?;
-        (attribution, Some(report))
-    };
-    drop(combined);
-
-    for (file, records) in found_files.iter_mut().zip(&attribution.file_records) {
-        file.report.records = *records;
+    let mut rebuild = logs::add_files(evtx::rebuild::Rebuild::new(), &mut found_files, budget);
+    let file_inputs = found_files
+        .iter()
+        .filter(|f| matches!(f.report.read, FileRead::Input { .. }))
+        .count();
+    if let Some(carve) = carve.as_mut() {
+        rebuild = rebuild.carve(carve);
     }
+    let rebuild_options = evtx::rebuild::RebuildOptions::new()
+        .recover_records(options.slack_records == SlackRecords::Recover);
+    let rebuild_report = rebuild.options(rebuild_options).write_to(&dir)?;
+    info!("the logs were rebuilt in {:.1?}", started.elapsed());
 
-    let carve = carve_counts.map(
-        |(chunks, compressed_chunks, lone, made_up, too_large, manifests, unreadable)| {
-            CarveReport {
-                chunks,
-                compressed_chunks,
-                lone_records: lone,
-                lone_records_with_made_up_templates: made_up,
-                lone_records_left_out: too_large
-                    + carve.as_ref().map_or(0, |c| c.lone_records_left_out()),
-                template_manifests: manifests,
-                unreadable_bytes: unreadable,
-            }
-        },
-    );
-
-    // 5. The reports.
-    let (records, logs) = log_reports(&attribution, rebuild_report.as_ref());
-    let rebuild = rebuild_report
-        .as_ref()
-        .map(|r| RebuildSummary {
-            files_written: r.logs.len() as u64,
-            records_written: r.logs.iter().map(|l| l.records).sum(),
-            duplicates: r.duplicates,
-            records_left_out: r.records_left_out(),
-            missing_records: r.logs.iter().map(|l| l.missing_records()).sum(),
-        })
-        .unwrap_or_default();
     let report = Report {
         image_size: image.len(),
         volumes: volume_reports,
         partition_table_notes: found.notes,
         files: found_files.into_iter().map(|f| f.report).collect(),
         files_over_limit,
-        carve,
-        records,
-        logs,
-        rebuild,
-        unreadable_chunks: attribution.unreadable_chunks,
-        unreadable_records: attribution.unreadable_records,
+        carve: carve_counts.map(|c| CarveReport {
+            input: file_inputs,
+            chunks: c.chunks,
+            compressed_chunks: c.compressed_chunks,
+            reassembled_chunks: c.reassembled_chunks,
+            chunks_by_place: c.chunks_by_place,
+            lone_records: c.lone_records,
+            lone_records_with_synthetic_templates: c.lone_records_with_synthetic_templates,
+            lone_records_by_place: c.lone_records_by_place,
+            template_manifests: c.template_manifests,
+        }),
+        rebuild: rebuild_report,
     };
 
-    let rebuild_json = match &rebuild_report {
-        Some(r) => logs::rebuild_report_json(r),
-        None => logs::rebuild_report_json(&Default::default()),
-    };
-    write_json(&out_dir.join(REBUILD_REPORT), &rebuild_json).map_err(output_error)?;
-    let report_json = serde_json::to_value(&report).expect("the report serializes");
-    write_json(&out_dir.join(RECOVER_REPORT), &report_json).map_err(output_error)?;
+    dir.write_report(&report.rebuild)
+        .map_err(output_error(REBUILD_REPORT))?;
+    write_report(out_dir, options.existing_files, &report).map_err(output_error(RECOVER_REPORT))?;
     Ok(report)
 }
 
-fn write_json(path: &Path, value: &serde_json::Value) -> std::io::Result<()> {
-    let mut text = serde_json::to_string_pretty(value).expect("JSON serializes");
-    text.push('\n');
-    std::fs::write(path, text)
+/// Writes `report` as [`RECOVER_REPORT`] into `dir`: under a temporary name first, then under
+/// its own, which replaces a file of that name only with [`ExistingFiles::Replace`].
+fn write_report(dir: &Path, existing: ExistingFiles, report: &Report) -> io::Result<()> {
+    let target = dir.join(RECOVER_REPORT);
+    let temporary = dir.join(format!("{RECOVER_REPORT}.{}.partial", std::process::id()));
+    let written = (|| {
+        let mut file = std::fs::File::create_new(&temporary)?;
+        serde_json::to_writer_pretty(&mut file, report)?;
+        file.write_all(b"\n")?;
+        file.sync_all()?;
+        match existing {
+            ExistingFiles::Refuse => keep_new(&temporary, &target),
+            _ => std::fs::rename(&temporary, &target),
+        }
+    })();
+    // Gone already after a rename.
+    let _ = std::fs::remove_file(&temporary);
+    written
+}
+
+/// Gives `temporary` the name `target` only if no file has it: in one step with a hard link,
+/// or, on a file system without hard links, by copying it into a new file of that name.
+fn keep_new(temporary: &Path, target: &Path) -> io::Result<()> {
+    match std::fs::hard_link(temporary, target) {
+        Err(err) if err.kind() != io::ErrorKind::AlreadyExists => {
+            let mut new = std::fs::File::create_new(target)?;
+            io::copy(&mut std::fs::File::open(temporary)?, &mut new)?;
+            new.sync_all()
+        }
+        linked => linked,
+    }
+}
+
+/// Whether `a` and `b` name the same file that exists.
+fn is_same_file(a: &Path, b: &Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
 }
 
 /// `err` and its sources, joined by `: `.
@@ -473,71 +572,4 @@ fn error_chain(err: &dyn std::error::Error) -> String {
         source = err.source();
     }
     out
-}
-
-/// The counts over all logs, and for each log.
-fn log_reports(
-    attribution: &logs::Attribution,
-    rebuild: Option<&evtx::rebuild::RebuildReport>,
-) -> (SourceCounts, Vec<LogReport>) {
-    let mut totals = SourceCounts::default();
-    let mut by_log: Vec<SourceCounts> = vec![SourceCounts::default(); attribution.logs.len()];
-    for (key, &bits) in &attribution.records {
-        for counts in [&mut totals, &mut by_log[key.log as usize]] {
-            counts.found += 1;
-            let in_file = bits & logs::IN_FILE != 0;
-            let carved = bits & (logs::CARVED_IN_FILE | logs::CARVED_OUTSIDE) != 0;
-            match (in_file, carved) {
-                (true, true) => counts.both += 1,
-                (true, false) => counts.file_system_only += 1,
-                (false, _) => {
-                    counts.carved_only += 1;
-                    if bits & logs::CARVED_IN_FILE == 0 {
-                        counts.carved_only_outside_evtx_files += 1;
-                    }
-                }
-            }
-        }
-    }
-
-    // The files that the rebuild wrote for each log.
-    let mut written: HashMap<logs::LogKey, (Vec<String>, u64)> = HashMap::new();
-    for log in rebuild.map(|r| r.logs.as_slice()).unwrap_or_default() {
-        let key = log
-            .log
-            .as_ref()
-            .map(|l| (l.computer.clone(), l.channel.clone()));
-        let entry = written.entry(key).or_default();
-        entry.0.push(log.file_name.clone());
-        entry.1 += log.records;
-    }
-
-    let mut out: BTreeMap<(bool, logs::LogKey), LogReport> = BTreeMap::new();
-    for (key, sources) in attribution.logs.iter().zip(by_log) {
-        let (files, records_written) = written.remove(key).unwrap_or_default();
-        out.insert(
-            (key.is_none(), key.clone()),
-            LogReport {
-                computer: key.as_ref().map(|k| k.0.clone()),
-                channel: key.as_ref().map(|k| k.1.clone()),
-                files,
-                records_written,
-                sources,
-            },
-        );
-    }
-    // A log that the rebuild named but whose records were not told apart here.
-    for (key, (files, records_written)) in written {
-        out.insert(
-            (key.is_none(), key.clone()),
-            LogReport {
-                computer: key.as_ref().map(|k| k.0.clone()),
-                channel: key.as_ref().map(|k| k.1.clone()),
-                files,
-                records_written,
-                sources: SourceCounts::default(),
-            },
-        );
-    }
-    (totals, out.into_values().collect())
 }

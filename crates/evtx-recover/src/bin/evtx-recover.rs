@@ -6,16 +6,17 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use anyhow::Context as _;
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 use evtx_recover::{
-    REBUILD_REPORT, RECOVER_REPORT, RecoverOptions, Report, VolumeLocation, VolumeStatus,
+    Carving, ExistingFiles, FileRead, FileState, MAX_FILES, REBUILD_REPORT, RECOVER_REPORT,
+    RecoverOptions, Report, Scan, SlackRecords, VolumeLocation, VolumeStatus,
 };
 use simplelog::{ColorChoice, ConfigBuilder, LevelFilter, TermLogger, TerminalMode};
 
 /// Recovers Windows event logs (EVTX) from a disk image: the .evtx files of its NTFS volumes,
 /// allocated and deleted, read through the file system, and the chunks and records carved from
-/// the whole image. Writes one rebuilt .evtx file for each log, without duplicate records, and
-/// a report of where each record was found.
+/// the whole image. Writes the logs as rebuilt .evtx files, each record once, and reports where
+/// the records came from.
 #[derive(Debug, Parser)]
 #[command(version)]
 struct Cli {
@@ -28,33 +29,54 @@ struct Cli {
     #[arg(short, long, value_name = "DIR")]
     output: PathBuf,
 
-    /// Print the report as JSON instead of a summary.
+    /// Print both reports as one JSON object, `{"recover": ..., "rebuild": ...}`, instead of a
+    /// summary.
     #[arg(long)]
     json: bool,
 
-    /// Don't carve the image: read only the .evtx files of its NTFS volumes.
-    #[arg(long)]
-    no_carve: bool,
+    /// What to carve the whole image for.
+    #[arg(long, value_enum, value_name = "WHAT", default_value_t = CarveArg::LoneRecordsAndManifests)]
+    carve: CarveArg,
 
-    /// When carving, don't look for records outside the chunks carved.
+    /// Leave out the old records in the slack of each chunk.
     #[arg(long)]
-    no_lone_records: bool,
-
-    /// Don't take the old records in the slack of each chunk.
-    #[arg(long)]
-    no_recover_records: bool,
+    no_slack_records: bool,
 
     /// The most .evtx files to read from all volumes.
-    #[arg(long, value_name = "N", default_value_t = RecoverOptions::default().max_files)]
+    #[arg(long, value_name = "N", default_value_t = MAX_FILES)]
     max_files: usize,
 
     /// Replace files of the same name in the output directory.
     #[arg(long)]
     overwrite: bool,
 
-    /// Log more: -v for progress, -vv for each file and chunk problem.
+    /// Log more: -v for each step and its time, -vv for each file and chunk problem.
     #[arg(short, action = clap::ArgAction::Count)]
     verbose: u8,
+}
+
+/// What `--carve` takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum CarveArg {
+    /// Don't carve: read only the .evtx files of the NTFS volumes.
+    Off,
+    /// Chunks only.
+    Chunks,
+    /// Chunks, and records outside them.
+    LoneRecords,
+    /// Chunks, records outside them, and template manifests to find those records' templates.
+    LoneRecordsAndManifests,
+}
+
+impl From<CarveArg> for Carving {
+    fn from(arg: CarveArg) -> Self {
+        match arg {
+            CarveArg::Off => Carving::Off,
+            CarveArg::Chunks => Carving::Scan(Scan::ChunksOnly),
+            CarveArg::LoneRecords => Carving::Scan(Scan::LoneRecords),
+            CarveArg::LoneRecordsAndManifests => Carving::Scan(Scan::LoneRecordsAndManifests),
+        }
+    }
 }
 
 fn main() -> ExitCode {
@@ -84,18 +106,24 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: &Cli) -> anyhow::Result<()> {
-    let options = RecoverOptions {
-        carve: !cli.no_carve,
-        lone_records: !cli.no_lone_records,
-        recover_records: !cli.no_recover_records,
-        max_files: cli.max_files,
-        overwrite: cli.overwrite,
-        ..RecoverOptions::default()
-    };
+    let options = RecoverOptions::new()
+        .carving(cli.carve.into())
+        .slack_records(if cli.no_slack_records {
+            SlackRecords::Ignore
+        } else {
+            SlackRecords::Recover
+        })
+        .max_files(cli.max_files)
+        .existing_files(if cli.overwrite {
+            ExistingFiles::Replace
+        } else {
+            ExistingFiles::Refuse
+        });
     let report = evtx_recover::recover_path(&cli.image, &cli.output, &options)
         .with_context(|| format!("failed to recover the logs of {}", cli.image.display()))?;
     if cli.json {
-        println!("{}", serde_json::to_string_pretty(&report)?);
+        let json = serde_json::json!({ "recover": &report, "rebuild": &report.rebuild });
+        println!("{}", serde_json::to_string_pretty(&json)?);
     } else {
         print!("{}", summary(cli, &report));
     }
@@ -124,9 +152,6 @@ fn summary(cli: &Cli, report: &Report) -> String {
         read,
         report.volumes.len()
     );
-    if report.volumes.is_empty() {
-        let _ = writeln!(w, "  no NTFS volume found: the image is carved only");
-    }
     for volume in &report.volumes {
         let place = match &volume.location {
             VolumeLocation::WholeImage => "the whole image".to_string(),
@@ -148,104 +173,126 @@ fn summary(cli: &Cli, report: &Report) -> String {
         let _ = writeln!(w, "  {place} at offset {}: {status}", volume.offset);
     }
     for note in &report.partition_table_notes {
-        let _ = writeln!(w, "  at offset {}: {}", note.offset, note.message);
+        let _ = writeln!(w, "  at offset {}: {}", note.offset, note.problem);
     }
 
-    let allocated = report.files.iter().filter(|f| f.allocated).count();
+    let allocated = report
+        .files
+        .iter()
+        .filter(|f| f.state == FileState::Allocated)
+        .count();
     let deleted = report.files.len() - allocated;
-    let parsed = report.files.iter().filter(|f| f.parsed_as_evtx()).count();
-    let skipped = report.files.iter().filter(|f| f.skipped.is_some()).count();
+    let given = report
+        .files
+        .iter()
+        .filter(|f| matches!(f.read, FileRead::Input { .. }))
+        .count();
+    let file_inputs = report.files.iter().filter_map(|f| report.input_report(f));
+    let (records, unreadable_chunks, unreadable_records) =
+        file_inputs.fold((0, 0, 0), |(r, c, u), input| {
+            (
+                r + input.records,
+                c + input.unreadable_chunks,
+                u + input.unreadable_records,
+            )
+        });
     let _ = writeln!(
         w,
-        "Files: {} .evtx files ({allocated} allocated, {deleted} deleted); {parsed} gave \
-         records, {skipped} not read",
-        report.files.len()
+        "Files: {} .evtx files ({allocated} allocated, {deleted} deleted); {given} read, \
+         {} not read; {records} records read from them, {unreadable_chunks} chunks and \
+         {unreadable_records} records could not be read",
+        report.files.len(),
+        report.files.len() - given,
     );
     if report.files_over_limit > 0 {
         let _ = writeln!(
             w,
-            "  {} more .evtx files were not read: --max-files was reached",
+            "  {} more .evtx files were not looked at: --max-files was reached",
             report.files_over_limit
         );
     }
-    for file in report.files.iter().filter(|f| f.skipped.is_some()) {
-        let _ = writeln!(
-            w,
-            "  not read: {} (record {}): {}",
-            file.path,
-            file.record,
-            file.skipped.as_deref().unwrap_or_default()
-        );
+    for file in &report.files {
+        if let FileRead::NotRead { reason } = &file.read {
+            let _ = writeln!(
+                w,
+                "  not read: {} (MFT record {}): {reason}",
+                file.path, file.record
+            );
+        }
     }
 
     match &report.carve {
         Some(carve) => {
             let _ = writeln!(
                 w,
-                "Carving: {} chunks ({} decoded from NTFS-compressed data), {} records outside \
-                 them ({} with a made-up template, {} left out), {} template manifests",
+                "Carving: {} chunks ({} decoded from NTFS-compressed data, {} put together from \
+                 pieces), {} records outside them ({} with a synthetic template), {} template \
+                 manifests",
                 carve.chunks,
                 carve.compressed_chunks,
+                carve.reassembled_chunks,
                 carve.lone_records,
-                carve.lone_records_with_made_up_templates,
-                carve.lone_records_left_out,
+                carve.lone_records_with_synthetic_templates,
                 carve.template_manifests
             );
-            if carve.unreadable_bytes > 0 {
+            let _ = writeln!(
+                w,
+                "  outside the clusters of allocated .evtx files: {} chunks ({} more partly), \
+                 {} records outside chunks ({} more partly)",
+                carve.chunks_by_place.outside_allocated_evtx_files,
+                carve.chunks_by_place.partly_inside,
+                carve.lone_records_by_place.outside_allocated_evtx_files,
+                carve.lone_records_by_place.partly_inside,
+            );
+            if let Some(input) = report.rebuild.inputs.get(carve.input) {
+                let losses = input.carve.unwrap_or_default();
                 let _ = writeln!(
                     w,
-                    "  {} bytes of the image can't be read and were not searched",
-                    carve.unreadable_bytes
+                    "  {} records read from the carve; {} chunks and {} records could not be \
+                     read, {} records outside chunks were left out, {} bytes of the image could \
+                     not be read",
+                    input.records,
+                    input.unreadable_chunks,
+                    input.unreadable_records,
+                    losses.lone_records.total(),
+                    losses.unreadable_bytes
                 );
             }
         }
         None => {
-            let _ = writeln!(w, "Carving: not done (--no-carve)");
+            let _ = writeln!(w, "Carving: not done (--carve off)");
         }
     }
 
-    let r = &report.records;
+    let rebuild = &report.rebuild;
+    let logs = report.logs();
+    let written: u64 = logs.iter().map(|l| l.records).sum();
+    let from_files: u64 = logs.iter().map(|l| l.from_files).sum();
+    let from_carve: u64 = logs.iter().map(|l| l.from_carve).sum();
+    let missing: u64 = rebuild.files.iter().map(|f| f.missing_records()).sum();
     let _ = writeln!(
         w,
-        "Records: {} found: {} through the file system only, {} carved only ({} of them only \
-         outside allocated .evtx files), {} both",
-        r.found, r.file_system_only, r.carved_only, r.carved_only_outside_evtx_files, r.both
-    );
-    if report.unreadable_chunks + report.unreadable_records > 0 {
-        let _ = writeln!(
-            w,
-            "  {} chunks and {} records could not be read",
-            report.unreadable_chunks, report.unreadable_records
-        );
-    }
-    let b = &report.rebuild;
-    let _ = writeln!(
-        w,
-        "Written: {} files with {} records into {} ({} copies dropped, {} records left out, \
-         {} record IDs missing between those found)",
-        b.files_written,
-        b.records_written,
+        "Written: {written} records ({from_files} from files, {from_carve} from the carve) in {} \
+         files for {} logs into {}; {} copies dropped, {} records left out, {missing} record \
+         IDs missing between those found",
+        rebuild.files.len(),
+        logs.len(),
         cli.output.display(),
-        b.duplicates,
-        b.records_left_out,
-        b.missing_records
+        rebuild.duplicates,
+        rebuild.records_left_out(),
     );
-    for log in &report.logs {
-        let name = match (&log.channel, &log.computer) {
-            (Some(channel), Some(computer)) => format!("{channel} on {computer}"),
-            _ => "records of no known log".to_string(),
+    for log in &logs {
+        let name = match &log.log {
+            Some(log) => format!("{} on {}", log.channel, log.computer),
+            None => "records of no known log".to_string(),
         };
-        let s = &log.sources;
         let _ = writeln!(
             w,
-            "  {name}: {} written in {} files; found {}: {} file system only, {} carved only, \
-             {} both",
-            log.records_written,
+            "  {name}: {} records in {} files, {} from files, {} from the carve",
+            log.records,
             log.files.len(),
-            s.found,
-            s.file_system_only,
-            s.carved_only,
-            s.both
+            log.from_files,
+            log.from_carve
         );
     }
     let _ = writeln!(

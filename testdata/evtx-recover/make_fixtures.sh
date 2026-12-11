@@ -17,11 +17,15 @@
 #   - \Deleted\MSExchange_Management_wec.evtx: the sample of that name, deleted with `rm`, so
 #     that its MFT record is free but keeps its data runs, and its clusters are free;
 #   - the chunk of `Microsoft-Windows-LanguagePackSetup%4Operational.evtx` (without its file
-#     header) written into free clusters near the end of the volume, outside any file.
+#     header) written into free clusters near the end of the volume, outside any file;
+#   - the first chunk of `sysmon.evtx`, also outside any file, in two pieces of 32 KiB, as a
+#     fragmented file leaves a chunk: its first half at 7 MiB - 512 KiB, its second at
+#     7 MiB - 128 KiB. The break is inside one of its records.
 # The one-cluster filler files that are left are full of 0xA5 bytes.
 #
-# `disk.vmdk` is a VMDK (monolithicSparse) of a disk with an MBR whose one partition, at 1 MiB,
-# holds `ntfs.raw`.
+# `disk.vmdk` is a VMDK (monolithicSparse) and `disk.vhdx` a VHDX (dynamic, 1 MiB blocks) of
+# one disk with an MBR whose one partition, at 1 MiB, holds `ntfs.raw`. The tests read the
+# volume out of `disk.vmdk`, so `ntfs.raw` itself is not kept.
 set -euo pipefail
 
 samples="${1:?usage: make_fixtures.sh <evtx samples dir>}"
@@ -67,17 +71,25 @@ rm mnt/Deleted/MSExchange_Management_wec.evtx
 sync
 fusermount -u mnt 2>/dev/null || umount mnt
 
-# The carved-only chunk: 64 KiB at 7 MiB - 256 KiB, which the files above don't reach.
-python3 - "$samples/Microsoft-Windows-LanguagePackSetup%4Operational.evtx" <<'PY'
-import sys
-chunk = open(sys.argv[1], "rb").read()[4096:4096 + 65536]
-assert chunk[:8] == b"ElfChnk\0"
+# The carved-only chunks, in clusters that the files above don't reach.
+python3 - "$samples" <<'PY'
+import os, sys
+def chunk(name):
+    data = open(os.path.join(sys.argv[1], name), "rb").read()[4096:4096 + 65536]
+    assert data[:8] == b"ElfChnk\0"
+    return data
+language = chunk("Microsoft-Windows-LanguagePackSetup%4Operational.evtx")
+sysmon = chunk("sysmon.evtx")
 with open("ntfs.raw", "r+b") as f:
-    offset = 7 * 1024 * 1024 - 256 * 1024
-    f.seek(offset)
-    assert f.read(65536) == bytes(65536), "the chunk's clusters are in use"
-    f.seek(offset)
-    f.write(chunk)
+    for offset, piece in [
+        (7 * 1024 * 1024 - 256 * 1024, language),
+        (7 * 1024 * 1024 - 512 * 1024, sysmon[:32768]),
+        (7 * 1024 * 1024 - 128 * 1024, sysmon[32768:]),
+    ]:
+        f.seek(offset)
+        assert f.read(len(piece)) == bytes(len(piece)), "the clusters are in use"
+        f.seek(offset)
+        f.write(piece)
 PY
 
 python3 - <<'PY'
@@ -91,8 +103,9 @@ disk = bytes(mbr) + bytes(start * 512 - 512) + volume
 open("disk.raw", "wb").write(disk)
 PY
 qemu-img convert -f raw -O vmdk -o subformat=monolithicSparse disk.raw disk.vmdk
+qemu-img convert -f raw -O vhdx -o subformat=dynamic,block_size=1M disk.raw disk.vhdx
 
 rm -f "$here"/*.gz
-gzip -9nc ntfs.raw > "$here/ntfs.raw.gz"
 gzip -9nc disk.vmdk > "$here/disk.vmdk.gz"
+gzip -9nc disk.vhdx > "$here/disk.vhdx.gz"
 ls -l "$here"

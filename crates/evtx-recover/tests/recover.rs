@@ -1,6 +1,7 @@
-//! `recover` on the volume of `testdata/evtx-recover` (see `make_fixtures.sh` there): a
-//! fragmented log, a compressed one, a deleted one, one in one piece, and a chunk of a fifth log
-//! in free clusters outside any file.
+//! `recover` on the disk of `testdata/evtx-recover` (see `make_fixtures.sh` there), whose one
+//! NTFS volume holds a fragmented log, a compressed one, a deleted one and one in one piece, and,
+//! in free clusters outside any file, the chunk of a fifth log and a chunk of a sixth split in
+//! two pieces.
 
 use std::fs::File;
 use std::io::{self, Read};
@@ -8,23 +9,42 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use evtx_recover::{
-    Error, LogReport, REBUILD_REPORT, RECOVER_REPORT, RecoverOptions, Report, VolumeLocation,
-    VolumeStatus, recover, recover_path,
+    Carving, CutShort, Error, ExistingFiles, FileHeader, FileRead, FileReport, FileState,
+    LogSummary, NotRead, REBUILD_REPORT, RECOVER_REPORT, RecoverOptions, Report, Storage,
+    VolumeLocation, VolumeStatus, recover, recover_path,
 };
 use flate2::read::GzDecoder;
 use forensic_image::ReadAt;
+
+/// Where the volume starts on the fixture disks, and its size.
+const VOLUME_OFFSET: u64 = 1 << 20;
+const VOLUME_SIZE: usize = 8 << 20;
+/// Where the chunk of the fifth log is in the volume.
+const LANGUAGE_CHUNK: usize = 7 * 1024 * 1024 - 256 * 1024;
 
 fn fixture_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../testdata/evtx-recover")
 }
 
-fn fixture_bytes(name: &str) -> Vec<u8> {
+/// Unpacks the fixture disk `name` into `dir`.
+fn unpack(name: &str, dir: &Path) -> PathBuf {
     let path = fixture_dir().join(format!("{name}.gz"));
-    let mut out = Vec::new();
+    let mut bytes = Vec::new();
     GzDecoder::new(File::open(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display())))
-        .read_to_end(&mut out)
+        .read_to_end(&mut bytes)
         .unwrap();
+    let out = dir.join(name);
+    std::fs::write(&out, bytes).unwrap();
     out
+}
+
+/// The NTFS volume of the fixture disks, as its own image.
+fn volume() -> Vec<u8> {
+    let dir = tempfile::tempdir().unwrap();
+    let disk = disk_image::Image::open(unpack("disk.vmdk", dir.path())).unwrap();
+    let mut volume = vec![0u8; VOLUME_SIZE];
+    disk.read_exact_at(VOLUME_OFFSET, &mut volume).unwrap();
+    volume
 }
 
 struct Mem(Vec<u8>);
@@ -51,20 +71,32 @@ fn run(image: Vec<u8>, options: &RecoverOptions) -> (Report, tempfile::TempDir) 
     (report, out)
 }
 
-fn log<'a>(report: &'a Report, channel: &str, computer: &str) -> &'a LogReport {
+fn log(report: &Report, channel: &str, computer: &str) -> LogSummary {
     report
-        .logs
-        .iter()
-        .find(|l| l.channel.as_deref() == Some(channel) && l.computer.as_deref() == Some(computer))
-        .unwrap_or_else(|| panic!("no log {channel} on {computer}: {:#?}", report.logs))
+        .logs()
+        .into_iter()
+        .find(|l| {
+            l.log
+                .as_ref()
+                .is_some_and(|l| l.channel == channel && l.computer == computer)
+        })
+        .unwrap_or_else(|| panic!("no log {channel} on {computer}: {:#?}", report.logs()))
 }
 
-fn file<'a>(report: &'a Report, name: &str) -> &'a evtx_recover::FileReport {
+fn file<'a>(report: &'a Report, name: &str) -> &'a FileReport {
     report
         .files
         .iter()
         .find(|f| f.path.ends_with(name))
         .unwrap_or_else(|| panic!("no file {name}: {:#?}", report.files))
+}
+
+/// How many records the parser found in `file`.
+fn records_read(report: &Report, file: &FileReport) -> u64 {
+    report
+        .input_report(file)
+        .unwrap_or_else(|| panic!("{} was not read: {:?}", file.path, file.read))
+        .records
 }
 
 /// The `EventRecordID`s of a rebuilt log.
@@ -83,7 +115,7 @@ fn record_ids(path: &Path) -> Vec<u64> {
 
 #[test]
 fn files_are_read_through_ntfs_whatever_their_layout() {
-    let (report, _out) = run(fixture_bytes("ntfs.raw"), &RecoverOptions::default());
+    let (report, _out) = run(volume(), &RecoverOptions::new());
     assert_eq!(report.volumes.len(), 1);
     assert_eq!(report.volumes[0].location, VolumeLocation::WholeImage);
     assert!(matches!(
@@ -94,37 +126,53 @@ fn files_are_read_through_ntfs_whatever_their_layout() {
 
     // In 17 fragments of one cluster: all 7 records come out.
     let fragmented = file(&report, "Security.evtx");
-    assert!(fragmented.allocated);
+    assert_eq!(fragmented.state, FileState::Allocated);
     assert_eq!(fragmented.fragments, 17);
-    assert!(fragmented.header_magic);
-    assert_eq!((fragmented.chunks, fragmented.records), (1, 7));
-    assert!(fragmented.parsed_as_evtx());
+    assert_eq!(
+        fragmented.read,
+        FileRead::Input {
+            input: 0,
+            file_header: FileHeader::Evtx,
+            bytes: 69632,
+            cut_short: None
+        }
+    );
+    assert_eq!(records_read(&report, fragmented), 7);
 
     let compressed = file(
         &report,
         "Microsoft-Windows-HelloForBusiness%4Operational.evtx",
     );
-    assert!(compressed.compressed);
+    assert_eq!(compressed.storage, Storage::Compressed);
     assert_eq!(compressed.size, 69632);
-    assert_eq!((compressed.chunks, compressed.records), (1, 6));
+    assert_eq!(records_read(&report, compressed), 6);
 
     let deleted = file(&report, "MSExchange_Management_wec.evtx");
-    assert!(!deleted.allocated);
-    assert!(deleted.path.contains("Deleted"), "{}", deleted.path);
-    assert_eq!(deleted.records, 1);
     // Its clusters were freed and nothing took them since.
-    assert_eq!(deleted.clusters_now_in_use, Some(0));
-    assert!(deleted.notes.iter().any(|n| n.starts_with("deleted")));
+    assert_eq!(
+        deleted.state,
+        FileState::Deleted {
+            clusters_now_in_use: Some(0),
+            clusters_not_checked: 0
+        }
+    );
+    assert!(deleted.path.contains("Deleted"), "{}", deleted.path);
+    assert_eq!(records_read(&report, deleted), 1);
 
     let whole = file(&report, "new-user-security.evtx");
-    assert_eq!(whole.fragments, 1);
+    assert_eq!((whole.fragments, whole.storage), (1, Storage::Plain));
     // 4 records and 3 more in its chunk's slack.
-    assert_eq!(whole.records, 7);
+    assert_eq!(records_read(&report, whole), 7);
 }
 
 #[test]
-fn file_system_and_carved_records_are_merged_and_attributed() {
-    let (report, out) = run(fixture_bytes("ntfs.raw"), &RecoverOptions::default());
+fn each_file_and_the_carve_are_inputs_of_one_rebuild() {
+    let (report, out) = run(volume(), &RecoverOptions::new());
+    let carve = report.carve.as_ref().unwrap();
+    // The four files, then the carve.
+    assert_eq!(carve.input, 4);
+    assert_eq!(report.rebuild.inputs.len(), 5);
+    assert!(report.rebuild.inputs[4].carve.is_some());
 
     // Only the carve finds the chunk in free clusters.
     let carved = log(
@@ -132,120 +180,161 @@ fn file_system_and_carved_records_are_merged_and_attributed() {
         "Microsoft-Windows-LanguagePackSetup/Operational",
         "DESKTOP-1N4R894",
     );
-    assert_eq!(carved.sources.found, 16);
-    assert_eq!(carved.sources.carved_only, 16);
-    assert_eq!(carved.sources.carved_only_outside_evtx_files, 16);
-    assert_eq!(carved.sources.file_system_only + carved.sources.both, 0);
-    assert_eq!(carved.records_written, 16);
-    assert_eq!(carved.files.len(), 1);
+    assert_eq!(
+        (carved.records, carved.from_files, carved.from_carve),
+        (16, 0, 16)
+    );
     assert_eq!(
         record_ids(&out.path().join(&carved.files[0])),
         (1..=16).collect::<Vec<_>>()
     );
 
-    // The log in one piece is found both ways, and written once.
-    let both = log(&report, "Security", "IE8Win7");
-    assert_eq!((both.sources.found, both.sources.both), (4, 4));
-    assert_eq!(both.records_written, 4);
+    // Logs that a file holds are written from the file, once, though the carve finds them too.
+    let whole = log(&report, "Security", "IE8Win7");
     assert_eq!(
-        record_ids(&out.path().join(&both.files[0])),
+        (whole.records, whole.from_files, whole.from_carve),
+        (4, 4, 0)
+    );
+    assert_eq!(
+        record_ids(&out.path().join(&whole.files[0])),
         vec![111, 112, 113, 116]
     );
-
-    // The deleted log is in free clusters: the carve finds it too.
     let deleted = log(&report, "MSExchange Management", "WEC.ave.local");
-    assert_eq!((deleted.sources.found, deleted.sources.both), (1, 1));
-
-    // The compressed log's chunk is decoded by the carve as well.
+    assert_eq!((deleted.records, deleted.from_files), (1, 1));
     let compressed = log(
         &report,
         "Microsoft-Windows-HelloForBusiness/Operational",
         "DESKTOP-1N4R894",
     );
-    assert_eq!((compressed.sources.found, compressed.sources.both), (5, 5));
-
-    // The carve holds only the first fragment of the fragmented log's chunk; the records past
-    // it come only from the file system.
+    assert_eq!((compressed.records, compressed.from_files), (5, 5));
     let fragmented = log(&report, "Security", "temporal");
-    assert_eq!(fragmented.sources.found, 7);
-    assert!(fragmented.sources.file_system_only > 0, "{fragmented:#?}");
-    assert_eq!(fragmented.records_written, 7);
+    assert_eq!((fragmented.records, fragmented.from_files), (7, 7));
+    assert!(report.rebuild.duplicates >= 4 + 1 + 5);
 
-    let carve = report.carve.as_ref().unwrap();
-    assert_eq!(carve.compressed_chunks, 1);
-    assert!(carve.chunks >= 4, "{carve:#?}");
-    assert!(report.rebuild.duplicates > 0);
-
-    // Totals are the sum of the logs.
-    let sum = |f: fn(&LogReport) -> u64| report.logs.iter().map(f).sum::<u64>();
-    assert_eq!(report.records.found, sum(|l| l.sources.found));
-    assert_eq!(report.records.both, sum(|l| l.sources.both));
+    // Every record written is counted once, from one input.
+    let logs = report.logs();
+    let written: u64 = report.rebuild.files.iter().map(|f| f.records).sum();
+    assert_eq!(written, logs.iter().map(|l| l.records).sum::<u64>());
     assert_eq!(
-        report.records.found,
-        report.records.both + report.records.file_system_only + report.records.carved_only
+        written,
+        logs.iter()
+            .map(|l| l.from_files + l.from_carve)
+            .sum::<u64>()
     );
-    assert_eq!(report.rebuild.records_written, sum(|l| l.records_written));
 
-    // Both reports are written; the rebuild's leaves out its own count of sources.
+    // The two reports: this tool's, without the rebuild's, and the rebuild's.
     let recover_json: serde_json::Value =
         serde_json::from_slice(&std::fs::read(out.path().join(RECOVER_REPORT)).unwrap()).unwrap();
-    assert_eq!(recover_json["records"]["found"], report.records.found);
+    assert!(recover_json.get("rebuild").is_none());
+    assert_eq!(recover_json["files"][3]["input"], 3);
+    assert_eq!(recover_json["files"][3]["state"], "deleted");
+    assert_eq!(recover_json["carve"]["input"], 4);
     let rebuild_json: serde_json::Value =
         serde_json::from_slice(&std::fs::read(out.path().join(REBUILD_REPORT)).unwrap()).unwrap();
-    let logs = rebuild_json["logs"].as_array().unwrap();
-    assert_eq!(logs.len() as u64, report.rebuild.files_written);
-    assert!(logs.iter().all(|l| l.get("sources").is_none()));
+    assert_eq!(
+        rebuild_json["files"].as_array().unwrap().len(),
+        report.rebuild.files.len()
+    );
+}
+
+#[test]
+fn a_chunk_split_in_two_outside_any_file_is_put_together() {
+    let (report, out) = run(volume(), &RecoverOptions::new());
+    let carve = report.carve.as_ref().unwrap();
+    assert_eq!(carve.reassembled_chunks, 1);
+    assert_eq!(carve.compressed_chunks, 1);
+    // The two chunks in free clusters, and the deleted file's.
+    assert_eq!(carve.chunks_by_place.outside_allocated_evtx_files, 3);
+
+    let sysmon = log(
+        &report,
+        "Microsoft-Windows-Sysmon/Operational",
+        "DESKTOP-2KGM189",
+    );
+    assert_eq!((sysmon.records, sysmon.from_carve), (41, 41));
+    // The chunk's records, whole, in order.
+    assert_eq!(
+        record_ids(&out.path().join(&sysmon.files[0])),
+        (1742..=1782).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn a_file_whose_header_was_overwritten_is_still_read() {
+    let mut volume = volume();
+    // The file header of new-user-security.evtx: the one whose first chunk holds records 1 to 4.
+    let header = (0..volume.len() - 69632)
+        .step_by(4096)
+        .find(|&at| {
+            let chunk = &volume[at + 4096..at + 4096 + 24];
+            volume[at..].starts_with(b"ElfFile\0")
+                && chunk.starts_with(b"ElfChnk\0")
+                && chunk[8..24] == [1, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0]
+        })
+        .expect("the file is in the volume");
+    volume[header..header + 4096].fill(0);
+
+    let (report, _out) = run(volume, &RecoverOptions::new().carving(Carving::Off));
+    let whole = file(&report, "new-user-security.evtx");
+    assert!(matches!(
+        whole.read,
+        FileRead::Input {
+            file_header: FileHeader::NotEvtx,
+            ..
+        }
+    ));
+    assert_eq!(records_read(&report, whole), 7);
+    assert_eq!(log(&report, "Security", "IE8Win7").from_files, 4);
 }
 
 #[test]
 fn without_carving_only_the_files_are_read() {
-    let options = RecoverOptions {
-        carve: false,
-        ..RecoverOptions::default()
-    };
-    let (report, _out) = run(fixture_bytes("ntfs.raw"), &options);
+    let options = RecoverOptions::new().carving(Carving::Off);
+    let (report, _out) = run(volume(), &options);
     assert!(report.carve.is_none());
-    assert_eq!(report.records.carved_only + report.records.both, 0);
-    assert!(
-        report.logs.iter().all(
-            |l| l.channel.as_deref() != Some("Microsoft-Windows-LanguagePackSetup/Operational")
-        )
-    );
-    assert_eq!(log(&report, "Security", "temporal").records_written, 7);
+    assert_eq!(report.rebuild.inputs.len(), 4);
+    assert!(report.logs().iter().all(|l| l.from_carve == 0));
+    assert!(report.logs().iter().all(|l| {
+        l.log.as_ref().is_none_or(|l| {
+            l.channel != "Microsoft-Windows-LanguagePackSetup/Operational"
+                && l.channel != "Microsoft-Windows-Sysmon/Operational"
+        })
+    }));
+    assert_eq!(log(&report, "Security", "temporal").records, 7);
 }
 
 #[test]
-fn the_volume_in_a_vmdk_partition_gives_the_same_logs() {
-    let dir = tempfile::tempdir().unwrap();
-    let vmdk = dir.path().join("disk.vmdk");
-    std::fs::write(&vmdk, fixture_bytes("disk.vmdk")).unwrap();
-    let out = dir.path().join("out");
-    let from_vmdk = recover_path(&vmdk, &out, &RecoverOptions::default()).unwrap();
-    let (from_raw, _out) = run(fixture_bytes("ntfs.raw"), &RecoverOptions::default());
-
-    assert_eq!(from_vmdk.volumes.len(), 1);
-    assert_eq!(from_vmdk.volumes[0].offset, 1 << 20);
-    assert_eq!(
-        from_vmdk.volumes[0].location,
-        VolumeLocation::MbrPartition {
-            index: 0,
-            partition_type: 0x07
-        }
-    );
+fn the_volume_in_a_vmdk_or_a_vhdx_gives_the_same_logs() {
+    let (from_raw, _out) = run(volume(), &RecoverOptions::new());
     let summary = |r: &Report| {
-        r.logs
-            .iter()
-            .map(|l| (l.channel.clone(), l.records_written, l.sources))
+        r.logs()
+            .into_iter()
+            .map(|l| (l.log, l.records, l.from_files, l.from_carve))
             .collect::<Vec<_>>()
     };
-    assert_eq!(summary(&from_vmdk), summary(&from_raw));
-    assert_eq!(from_vmdk.records, from_raw.records);
+    for name in ["disk.vmdk", "disk.vhdx"] {
+        let dir = tempfile::tempdir().unwrap();
+        let disk = unpack(name, dir.path());
+        let report = recover_path(&disk, dir.path().join("out"), &RecoverOptions::new()).unwrap();
+        assert_eq!(report.volumes.len(), 1, "{name}");
+        assert_eq!(report.volumes[0].offset, VOLUME_OFFSET, "{name}");
+        assert_eq!(
+            report.volumes[0].location,
+            VolumeLocation::MbrPartition {
+                index: 0,
+                partition_type: 0x07
+            },
+            "{name}"
+        );
+        assert_eq!(summary(&report), summary(&from_raw), "{name}");
+        assert_eq!(report.files, from_raw.files, "{name}");
+    }
 }
 
 /// The volume behind a GPT, made here.
 #[test]
 fn the_volume_in_a_gpt_partition_is_found() {
-    let volume = fixture_bytes("ntfs.raw");
+    let volume = volume();
     let first_lba = 2048u64;
     let sectors = first_lba + volume.len() as u64 / 512 + 34;
     let mut disk = vec![0u8; sectors as usize * 512];
@@ -274,14 +363,14 @@ fn the_volume_in_a_gpt_partition_is_found() {
     let start = first_lba as usize * 512;
     disk[start..start + volume.len()].copy_from_slice(&volume);
 
-    let (report, _out) = run(disk, &RecoverOptions::default());
+    let (report, _out) = run(disk, &RecoverOptions::new());
     assert_eq!(report.volumes.len(), 1);
     assert_eq!(report.volumes[0].offset, first_lba * 512);
     assert!(matches!(
         report.volumes[0].status,
         VolumeStatus::Read { evtx_files: 4, .. }
     ));
-    assert_eq!(log(&report, "Security", "temporal").sources.found, 7);
+    assert_eq!(log(&report, "Security", "temporal").from_files, 7);
 }
 
 fn crc32(bytes: &[u8]) -> u32 {
@@ -302,98 +391,115 @@ fn crc32(bytes: &[u8]) -> u32 {
 #[test]
 fn an_image_without_ntfs_is_carved_only() {
     // A chunk of a log in bytes that are no file system, as in a memory dump.
-    let volume = fixture_bytes("ntfs.raw");
-    let chunk_at = 7 * 1024 * 1024 - 256 * 1024;
+    let volume = volume();
     let mut image = vec![0x5au8; 1 << 20];
-    image[300_000..300_000 + 65536].copy_from_slice(&volume[chunk_at..chunk_at + 65536]);
+    image[300_000..300_000 + 65536]
+        .copy_from_slice(&volume[LANGUAGE_CHUNK..LANGUAGE_CHUNK + 65536]);
 
-    let (report, _out) = run(image, &RecoverOptions::default());
+    let (report, _out) = run(image, &RecoverOptions::new());
     assert!(report.volumes.is_empty());
     assert!(report.files.is_empty());
-    assert_eq!(report.carve.as_ref().unwrap().chunks, 1);
+    let carve = report.carve.as_ref().unwrap();
+    assert_eq!((carve.input, carve.chunks), (0, 1));
+    assert_eq!(carve.chunks_by_place.outside_allocated_evtx_files, 1);
     let carved = log(
         &report,
         "Microsoft-Windows-LanguagePackSetup/Operational",
         "DESKTOP-1N4R894",
     );
-    assert_eq!(carved.sources.carved_only, 16);
-    assert_eq!(carved.records_written, 16);
+    assert_eq!((carved.records, carved.from_carve), (16, 16));
 }
 
 #[test]
 fn an_image_with_nothing_writes_no_log_and_is_no_error() {
-    let (report, out) = run(vec![0u8; 1 << 20], &RecoverOptions::default());
-    assert!(report.logs.is_empty());
-    assert_eq!(report.rebuild.files_written, 0);
+    let (report, out) = run(vec![0u8; 1 << 20], &RecoverOptions::new());
+    assert!(report.logs().is_empty());
+    assert!(report.rebuild.files.is_empty());
     assert!(out.path().join(RECOVER_REPORT).exists());
+    assert!(out.path().join(REBUILD_REPORT).exists());
 }
 
 #[test]
 fn a_volume_whose_mft_cannot_be_read_is_reported_and_the_image_still_carved() {
-    let mut volume = fixture_bytes("ntfs.raw");
+    let mut volume = volume();
     // `$MFT` starts at the cluster that the boot sector names at 0x30.
     let mft_lcn = u64::from_le_bytes(volume[0x30..0x38].try_into().unwrap()) as usize;
     let mft = mft_lcn * 4096;
     volume[mft..mft + 4096].fill(0);
 
-    let (report, _out) = run(volume, &RecoverOptions::default());
+    let (report, _out) = run(volume, &RecoverOptions::new());
     assert!(
         matches!(report.volumes[0].status, VolumeStatus::Failed { .. }),
         "{:?}",
         report.volumes[0].status
     );
     assert!(report.files.is_empty());
-    // The carve still finds every log but the fragmented one's records past its first fragment.
-    assert_eq!(
-        log(
-            &report,
-            "Microsoft-Windows-LanguagePackSetup/Operational",
-            "DESKTOP-1N4R894"
-        )
-        .sources
-        .carved_only,
-        16
+    let carved = log(
+        &report,
+        "Microsoft-Windows-LanguagePackSetup/Operational",
+        "DESKTOP-1N4R894",
     );
-    assert_eq!(log(&report, "Security", "IE8Win7").sources.carved_only, 4);
+    assert_eq!(carved.from_carve, 16);
+    assert_eq!(log(&report, "Security", "IE8Win7").from_carve, 4);
 }
 
 #[test]
 fn limits_on_files_and_bytes_are_reported() {
-    let options = RecoverOptions {
-        carve: false,
-        max_files: 1,
-        ..RecoverOptions::default()
-    };
-    let (report, _out) = run(fixture_bytes("ntfs.raw"), &options);
+    let options = RecoverOptions::new().carving(Carving::Off).max_files(1);
+    let (report, _out) = run(volume(), &options);
     assert_eq!(report.files.len(), 1);
     assert_eq!(report.files_over_limit, 3);
 
-    let options = RecoverOptions {
-        carve: false,
-        max_file_bytes: Some(4096),
-        ..RecoverOptions::default()
-    };
-    let (report, _out) = run(fixture_bytes("ntfs.raw"), &options);
-    assert_eq!(report.files.len(), 4);
-    assert!(report.files.iter().all(|f| f.records == 0 && f.chunks == 0));
-    assert!(report.files.iter().all(|f| {
-        f.notes
-            .iter()
-            .any(|n| n.contains("limit on the bytes read"))
-    }));
-    assert_eq!(report.records.found, 0);
+    // The first file whole, 8 KiB of the second, nothing of the others.
+    let options = RecoverOptions::new()
+        .carving(Carving::Off)
+        .max_file_bytes(69632 + 8192);
+    let (report, _out) = run(volume(), &options);
+    let reads: Vec<&FileRead> = report.files.iter().map(|f| &f.read).collect();
+    assert!(matches!(
+        reads[0],
+        FileRead::Input {
+            bytes: 69632,
+            cut_short: None,
+            ..
+        }
+    ));
+    assert!(matches!(
+        reads[1],
+        FileRead::Input {
+            bytes: 8192,
+            cut_short: Some(CutShort::ByteLimit),
+            ..
+        }
+    ));
+    for read in &reads[2..] {
+        assert_eq!(
+            **read,
+            FileRead::NotRead {
+                reason: NotRead::ByteLimit
+            }
+        );
+    }
+    assert_eq!(report.rebuild.inputs.len(), 2);
 }
 
 #[test]
 fn files_in_the_output_directory_are_not_replaced_unless_asked() {
     let out = tempfile::tempdir().unwrap();
-    let image = || -> Arc<dyn ReadAt> { Arc::new(Mem(fixture_bytes("ntfs.raw"))) };
-    recover(image(), out.path(), &RecoverOptions::default()).unwrap();
-    let err = recover(image(), out.path(), &RecoverOptions::default()).unwrap_err();
-    assert!(matches!(err, Error::Output { .. }), "{err:?}");
-    let options = RecoverOptions {
-        overwrite: true,
-        ..RecoverOptions::default()
-    };
+    let image = || -> Arc<dyn ReadAt> { Arc::new(Mem(volume())) };
+    recover(image(), out.path(), &RecoverOptions::new()).unwrap();
+    let err = recover(image(), out.path(), &RecoverOptions::new()).unwrap_err();
+    assert!(
+        matches!(&err, Error::Output { path, .. } if path.ends_with(RECOVER_REPORT)),
+        "{err:?}"
+    );
+    // With only the logs there, the rebuild refuses to replace them.
+    std::fs::remove_file(out.path().join(RECOVER_REPORT)).unwrap();
+    std::fs::remove_file(out.path().join(REBUILD_REPORT)).unwrap();
+    let err = recover(image(), out.path(), &RecoverOptions::new()).unwrap_err();
+    assert!(matches!(err, Error::Rebuild(_)), "{err:?}");
+
+    let options = RecoverOptions::new().existing_files(ExistingFiles::Replace);
     recover(image(), out.path(), &options).unwrap();
+    assert!(out.path().join(RECOVER_REPORT).exists());
 }

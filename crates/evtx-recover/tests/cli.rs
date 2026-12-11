@@ -45,22 +45,23 @@ fn prints_a_summary_and_writes_the_logs() {
     assert!(stdout.contains("(3 allocated, 1 deleted)"), "{stdout}");
     assert!(
         stdout.contains(
-            "Microsoft-Windows-LanguagePackSetup/Operational on DESKTOP-1N4R894: 16 written in 1 \
-             files; found 16: 0 file system only, 16 carved only, 0 both"
+            "Microsoft-Windows-LanguagePackSetup/Operational on DESKTOP-1N4R894: 16 records in \
+             1 files, 0 from files, 16 from the carve"
         ),
         "{stdout}"
     );
+    assert!(stdout.contains("1 put together from pieces"), "{stdout}");
     assert!(out_dir.join("Security_temporal.evtx").exists());
 }
 
 #[test]
 fn prints_the_report_as_json() {
     let dir = tempfile::tempdir().unwrap();
-    let image = unpack("ntfs.raw", dir.path());
+    let image = unpack("disk.vhdx", dir.path());
     let out = Command::cargo_bin("evtx-recover")
         .unwrap()
         .arg(&image)
-        .args(["--json", "--no-carve", "-o"])
+        .args(["--json", "--carve", "off", "-o"])
         .arg(dir.path().join("out"))
         .output()
         .unwrap();
@@ -69,12 +70,13 @@ fn prints_the_report_as_json() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let report = &json["recover"];
     assert_eq!(report["files"].as_array().unwrap().len(), 4);
     assert_eq!(report["carve"], serde_json::Value::Null);
-    assert_eq!(report["volumes"][0]["location"]["kind"], "whole_image");
-    assert_eq!(report["volumes"][0]["status"]["status"], "read");
-    assert_eq!(report["records"]["carved_only"], 0);
+    assert_eq!(report["volumes"][0]["location"]["kind"], "mbr_partition");
+    assert_eq!(report["volumes"][0]["status"], "read");
+    assert_eq!(json["rebuild"]["inputs"].as_array().unwrap().len(), 4);
 }
 
 #[test]

@@ -2,6 +2,7 @@
 //! its extended partitions) or a GPT.
 
 use std::collections::HashSet;
+use std::fmt;
 
 use forensic_image::ReadAt;
 use log::debug;
@@ -79,10 +80,128 @@ pub(crate) enum Content {
 /// Something wrong with a partition table, which the report states.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PartitionTableNote {
-    /// Where in the image.
+    /// Where in the image, in bytes.
     pub offset: u64,
     /// What is wrong.
-    pub message: String,
+    #[serde(flatten)]
+    pub problem: PartitionTableProblem,
+}
+
+/// What can be wrong with the partition tables of an image. Each says what was done instead.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "problem", rename_all = "snake_case")]
+pub enum PartitionTableProblem {
+    /// The first sector of the image can't be read: no volume is looked for.
+    FirstSectorUnreadable,
+    /// The image starts with neither an NTFS boot sector nor a partition table: no volume is
+    /// looked for, and the image is carved only.
+    NoVolumeOrPartitionTable,
+    /// The MBR is the protective MBR of a GPT, but no GPT could be read: the MBR's own entries
+    /// are used.
+    ProtectiveMbrWithoutGpt,
+    /// The chain of extended boot records comes back to one already read: it ends there.
+    ExtendedChainLoops,
+    /// An extended boot record can't be read: the chain ends there.
+    ExtendedBootRecordUnreadable,
+    /// An extended boot record lacks the `55 AA` signature: the chain ends there.
+    ExtendedBootRecordUnsigned,
+    /// The chain names more than 128 logical partitions: the rest are not read.
+    TooManyLogicalPartitions,
+    /// The primary GPT header does not hold up: the backup header is read instead.
+    PrimaryGptHeader {
+        /// What is wrong with it.
+        fault: GptFault,
+    },
+    /// The backup GPT header does not hold up either: the MBR's entries are used.
+    BackupGptHeader {
+        /// What is wrong with it.
+        fault: GptFault,
+    },
+    /// The GPT partition array does not hold up: the MBR's entries are used.
+    GptPartitionArray {
+        /// What is wrong with it.
+        fault: GptFault,
+    },
+}
+
+/// What is wrong with a GPT header or partition array.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "fault", rename_all = "snake_case")]
+pub enum GptFault {
+    /// The header states a size outside 92 to 512 bytes.
+    HeaderSize {
+        /// The size stated.
+        bytes: u32,
+    },
+    /// Its CRC32 does not match its bytes.
+    Crc32Mismatch,
+    /// The header states an entry size that is not a multiple of 8 from 128 to 4096 bytes.
+    EntrySize {
+        /// The size stated.
+        bytes: u32,
+    },
+    /// The header states more than the 4,096 entries that are read.
+    TooManyEntries {
+        /// The count stated.
+        entries: u32,
+    },
+    /// The partition array would start past what a 64-bit offset holds.
+    PastEndOfImage,
+    /// The partition array can't be read.
+    Unreadable {
+        /// The error, as text.
+        error: String,
+    },
+}
+
+impl fmt::Display for PartitionTableProblem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::FirstSectorUnreadable => {
+                f.write_str("the first sector of the image can't be read")
+            }
+            Self::NoVolumeOrPartitionTable => {
+                f.write_str("no NTFS boot sector and no partition table at the start of the image")
+            }
+            Self::ProtectiveMbrWithoutGpt => f.write_str(
+                "the MBR is a GPT's protective MBR, but no GPT could be read; its entries are used",
+            ),
+            Self::ExtendedChainLoops => {
+                f.write_str("the chain of extended boot records loops; it ends here")
+            }
+            Self::ExtendedBootRecordUnreadable => {
+                f.write_str("an extended boot record can't be read; the chain ends here")
+            }
+            Self::ExtendedBootRecordUnsigned => {
+                f.write_str("an extended boot record has no 55 AA signature; the chain ends here")
+            }
+            Self::TooManyLogicalPartitions => write!(
+                f,
+                "more than {MAX_LOGICAL_PARTITIONS} logical partitions; the rest are not read"
+            ),
+            Self::PrimaryGptHeader { fault } => write!(f, "the primary GPT header {fault}"),
+            Self::BackupGptHeader { fault } => write!(f, "the backup GPT header {fault}"),
+            Self::GptPartitionArray { fault } => write!(f, "the GPT partition array {fault}"),
+        }
+    }
+}
+
+impl fmt::Display for GptFault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::HeaderSize { bytes } => write!(f, "has a header size of {bytes} bytes"),
+            Self::Crc32Mismatch => f.write_str("has a CRC32 that does not match"),
+            Self::EntrySize { bytes } => write!(f, "names entries of {bytes} bytes"),
+            Self::TooManyEntries { entries } => {
+                write!(
+                    f,
+                    "names {entries} entries, more than the {MAX_GPT_ENTRIES} read"
+                )
+            }
+            Self::PastEndOfImage => f.write_str("is past the end of the image"),
+            Self::Unreadable { error } => write!(f, "can't be read: {error}"),
+        }
+    }
 }
 
 /// The candidates of an image, and what was wrong with its partition tables.
@@ -93,10 +212,9 @@ pub(crate) struct Found {
 }
 
 impl Found {
-    fn note(&mut self, offset: u64, message: impl Into<String>) {
-        let message = message.into();
-        debug!("partition table at {offset}: {message}");
-        self.notes.push(PartitionTableNote { offset, message });
+    fn note(&mut self, offset: u64, problem: PartitionTableProblem) {
+        debug!("partition table at {offset}: {problem}");
+        self.notes.push(PartitionTableNote { offset, problem });
     }
 
     fn add(
@@ -141,7 +259,7 @@ fn content_of(sector: &[u8; 512]) -> Content {
 pub(crate) fn find(image: &dyn ReadAt) -> Found {
     let mut found = Found::default();
     let Some(sector0) = read_sector(image, 0) else {
-        found.note(0, "the first sector of the image can't be read");
+        found.note(0, PartitionTableProblem::FirstSectorUnreadable);
         return found;
     };
 
@@ -152,10 +270,7 @@ pub(crate) fn find(image: &dyn ReadAt) -> Found {
         return found;
     }
     if sector0[510..512] != [0x55, 0xaa] {
-        found.note(
-            0,
-            "no NTFS boot sector and no partition table at the start of the image",
-        );
+        found.note(0, PartitionTableProblem::NoVolumeOrPartitionTable);
         return found;
     }
 
@@ -164,10 +279,7 @@ pub(crate) fn find(image: &dyn ReadAt) -> Found {
         if gpt(image, &mut found) {
             return found;
         }
-        found.note(
-            0,
-            "the MBR is a GPT's protective MBR, but no GPT could be read; its entries are used",
-        );
+        found.note(0, PartitionTableProblem::ProtectiveMbrWithoutGpt);
     }
 
     for (index, entry) in entries.iter().enumerate() {
@@ -232,24 +344,15 @@ fn logical_partitions(image: &dyn ReadAt, base: u64, found: &mut Found) {
     let mut seen = HashSet::new();
     for number in 1..=MAX_LOGICAL_PARTITIONS {
         if !seen.insert(ebr) {
-            found.note(
-                ebr,
-                "the chain of extended boot records loops; it ends here",
-            );
+            found.note(ebr, PartitionTableProblem::ExtendedChainLoops);
             return;
         }
         let Some(sector) = read_sector(image, ebr) else {
-            found.note(
-                ebr,
-                "an extended boot record can't be read; the chain ends here",
-            );
+            found.note(ebr, PartitionTableProblem::ExtendedBootRecordUnreadable);
             return;
         };
         if sector[510..512] != [0x55, 0xaa] {
-            found.note(
-                ebr,
-                "an extended boot record has no 55 AA signature; the chain ends here",
-            );
+            found.note(ebr, PartitionTableProblem::ExtendedBootRecordUnsigned);
             return;
         }
         let [logical, next, ..] = mbr_entries(&sector);
@@ -282,10 +385,7 @@ fn logical_partitions(image: &dyn ReadAt, base: u64, found: &mut Found) {
             None => return,
         }
     }
-    found.note(
-        ebr,
-        format!("more than {MAX_LOGICAL_PARTITIONS} logical partitions; the rest are not read"),
-    );
+    found.note(ebr, PartitionTableProblem::TooManyLogicalPartitions);
 }
 
 /// Reads the GPT, the primary one or else its backup. Returns `false` when there is none that
@@ -297,18 +397,21 @@ fn gpt(image: &dyn ReadAt, found: &mut Found) -> bool {
         };
         let header = match primary {
             Ok(header) => header,
-            Err(problem) => {
-                found.note(sector_size, format!("the primary GPT header {problem}"));
+            Err(fault) => {
+                found.note(
+                    sector_size,
+                    PartitionTableProblem::PrimaryGptHeader { fault },
+                );
                 // The backup header is at the disk's last LBA.
                 let Some(last_lba) = (image.len() / sector_size).checked_sub(1) else {
                     return false;
                 };
                 match GptHeader::read_at(image, sector_size, last_lba) {
                     Some(Ok(backup)) => backup,
-                    Some(Err(problem)) => {
+                    Some(Err(fault)) => {
                         found.note(
                             last_lba * sector_size,
-                            format!("the backup GPT header {problem}"),
+                            PartitionTableProblem::BackupGptHeader { fault },
                         );
                         return false;
                     }
@@ -318,22 +421,35 @@ fn gpt(image: &dyn ReadAt, found: &mut Found) -> bool {
         };
         match header.entries(image, sector_size) {
             Ok(entries) => {
-                for (index, offset, size, name) in entries {
-                    let location = VolumeLocation::GptPartition { index, name };
-                    found.add(image, location, offset, Some(size));
+                for entry in entries {
+                    let location = VolumeLocation::GptPartition {
+                        index: entry.index,
+                        name: entry.name,
+                    };
+                    found.add(image, location, entry.offset, Some(entry.size));
                 }
                 return true;
             }
-            Err(problem) => {
+            Err(fault) => {
                 found.note(
                     header.entries_lba.saturating_mul(sector_size),
-                    format!("the GPT partition array {problem}"),
+                    PartitionTableProblem::GptPartitionArray { fault },
                 );
                 return false;
             }
         }
     }
     false
+}
+
+/// A partition of a GPT's array.
+struct GptEntry {
+    /// Its number in the array, from 0.
+    index: u32,
+    /// Where it starts in the image, and its size, in bytes.
+    offset: u64,
+    size: u64,
+    name: String,
 }
 
 struct GptHeader {
@@ -345,11 +461,11 @@ struct GptHeader {
 
 impl GptHeader {
     /// The header at LBA 1, if the signature is there: `Err` says why it does not hold up.
-    fn read(image: &dyn ReadAt, sector_size: u64) -> Option<Result<Self, String>> {
+    fn read(image: &dyn ReadAt, sector_size: u64) -> Option<Result<Self, GptFault>> {
         Self::read_at(image, sector_size, 1)
     }
 
-    fn read_at(image: &dyn ReadAt, sector_size: u64, lba: u64) -> Option<Result<Self, String>> {
+    fn read_at(image: &dyn ReadAt, sector_size: u64, lba: u64) -> Option<Result<Self, GptFault>> {
         let sector = read_sector(image, lba.checked_mul(sector_size)?)?;
         if &sector[0..8] != b"EFI PART" {
             return None;
@@ -357,17 +473,19 @@ impl GptHeader {
         Some(Self::parse(&sector))
     }
 
-    fn parse(sector: &[u8; 512]) -> Result<Self, String> {
+    fn parse(sector: &[u8; 512]) -> Result<Self, GptFault> {
         let u32_at = |at: usize| u32::from_le_bytes(sector[at..at + 4].try_into().expect("4"));
         let u64_at = |at: usize| u64::from_le_bytes(sector[at..at + 8].try_into().expect("8"));
         let header_size = u32_at(12) as usize;
         if !(92..=512).contains(&header_size) {
-            return Err(format!("has a header size of {header_size} bytes"));
+            return Err(GptFault::HeaderSize {
+                bytes: header_size as u32,
+            });
         }
         let mut copy = sector[..header_size].to_vec();
         copy[16..20].fill(0);
         if crc32fast::hash(&copy) != u32_at(16) {
-            return Err("has a CRC32 that does not match".to_string());
+            return Err(GptFault::Crc32Mismatch);
         }
         let header = GptHeader {
             entries_lba: u64_at(72),
@@ -379,34 +497,33 @@ impl GptHeader {
             || !header.entry_size.is_multiple_of(8)
             || header.entry_size > MAX_GPT_ENTRY_SIZE
         {
-            return Err(format!("names entries of {} bytes", header.entry_size));
+            return Err(GptFault::EntrySize {
+                bytes: header.entry_size,
+            });
         }
         if header.entry_count > MAX_GPT_ENTRIES {
-            return Err(format!(
-                "names {} entries, more than the {MAX_GPT_ENTRIES} read",
-                header.entry_count
-            ));
+            return Err(GptFault::TooManyEntries {
+                entries: header.entry_count,
+            });
         }
         Ok(header)
     }
 
-    /// The partitions in the array: entry number, offset, size and name.
-    fn entries(
-        &self,
-        image: &dyn ReadAt,
-        sector_size: u64,
-    ) -> Result<Vec<(u32, u64, u64, String)>, String> {
+    /// The partitions in the array.
+    fn entries(&self, image: &dyn ReadAt, sector_size: u64) -> Result<Vec<GptEntry>, GptFault> {
         let len = self.entry_count as usize * self.entry_size as usize;
         let mut array = vec![0u8; len];
         let offset = self
             .entries_lba
             .checked_mul(sector_size)
-            .ok_or("is past the end of the image")?;
+            .ok_or(GptFault::PastEndOfImage)?;
         image
             .read_exact_at(offset, &mut array)
-            .map_err(|err| format!("can't be read: {err}"))?;
+            .map_err(|err| GptFault::Unreadable {
+                error: err.to_string(),
+            })?;
         if crc32fast::hash(&array) != self.entries_crc {
-            return Err("has a CRC32 that does not match".to_string());
+            return Err(GptFault::Crc32Mismatch);
         }
         let mut out = Vec::new();
         for (index, entry) in array.chunks_exact(self.entry_size as usize).enumerate() {
@@ -427,12 +544,12 @@ impl GptHeader {
                 .map(|&c| u16::from_le_bytes(c))
                 .take_while(|&c| c != 0)
                 .collect();
-            out.push((
-                index as u32,
+            out.push(GptEntry {
+                index: index as u32,
                 offset,
-                end.saturating_sub(offset),
-                String::from_utf16_lossy(&name),
-            ));
+                size: end.saturating_sub(offset),
+                name: String::from_utf16_lossy(&name),
+            });
         }
         Ok(out)
     }
@@ -522,7 +639,12 @@ mod tests {
                 (26, Content::Other)
             ]
         );
-        assert!(found.notes.iter().any(|n| n.message.contains("loops")));
+        assert!(
+            found
+                .notes
+                .iter()
+                .any(|n| n.problem == PartitionTableProblem::ExtendedChainLoops)
+        );
     }
 
     fn gpt_disk(corrupt_primary: bool) -> Vec<u8> {
@@ -582,7 +704,12 @@ mod tests {
                 }
             );
             assert_eq!(
-                found.notes.iter().any(|n| n.message.contains("CRC32")),
+                found.notes.iter().any(|n| matches!(
+                    n.problem,
+                    PartitionTableProblem::PrimaryGptHeader {
+                        fault: GptFault::Crc32Mismatch
+                    }
+                )),
                 corrupt
             );
         }
