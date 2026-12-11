@@ -120,9 +120,15 @@ fn files_are_read_through_ntfs_whatever_their_layout() {
     assert_eq!(report.volumes[0].location, VolumeLocation::WholeImage);
     assert!(matches!(
         report.volumes[0].status,
-        VolumeStatus::Read { evtx_files: 4, .. }
+        VolumeStatus::Read {
+            evtx_files: 4,
+            mft_records_not_scanned: 0,
+            unreadable_mft_records: 0,
+            ..
+        }
     ));
     assert_eq!(report.files.len(), 4);
+    assert!(report.files.iter().all(|f| f.clusters_missing == 0));
 
     // In 17 fragments of one cluster: all 7 records come out.
     let fragmented = file(&report, "Security.evtx");

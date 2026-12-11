@@ -39,6 +39,10 @@
 
 mod files;
 mod logs;
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "../../ntfs/tests/common/synth.rs"]
+mod synth;
 mod volumes;
 
 use std::collections::BTreeMap;
@@ -244,6 +248,10 @@ pub enum VolumeStatus {
     Read {
         /// MFT records looked at.
         mft_records: u64,
+        /// MFT records that the size of `$MFT` states past what its data runs map, or past the
+        /// end of the image, which were not looked at. Not 0 only for a damaged or cut-short
+        /// volume or image.
+        mft_records_not_scanned: u64,
         /// MFT records that could not be read.
         unreadable_mft_records: u64,
         /// `.evtx` files found on it, including those past the limit on files.
@@ -434,6 +442,7 @@ fn run(
                         found_files.extend(scan.files);
                         VolumeStatus::Read {
                             mft_records: scan.records_scanned,
+                            mft_records_not_scanned: scan.records_not_scanned,
                             unreadable_mft_records: scan.unreadable_records,
                             evtx_files,
                         }
@@ -526,8 +535,9 @@ fn run(
 fn write_report(dir: &Path, existing: ExistingFiles, report: &Report) -> io::Result<()> {
     let target = dir.join(RECOVER_REPORT);
     let temporary = dir.join(format!("{RECOVER_REPORT}.{}.partial", std::process::id()));
+    // A file of that name that is there already is not this run's: leave it.
+    let mut file = std::fs::File::create_new(&temporary)?;
     let written = (|| {
-        let mut file = std::fs::File::create_new(&temporary)?;
         serde_json::to_writer_pretty(&mut file, report)?;
         file.write_all(b"\n")?;
         file.sync_all()?;
@@ -542,13 +552,19 @@ fn write_report(dir: &Path, existing: ExistingFiles, report: &Report) -> io::Res
 }
 
 /// Gives `temporary` the name `target` only if no file has it: in one step with a hard link,
-/// or, on a file system without hard links, by copying it into a new file of that name.
+/// which fails when `target` exists, or, on a file system without hard links, by copying it
+/// into a file of that name made with `create_new`, which fails the same way. A copy that fails
+/// halfway is removed: that file is this run's.
 fn keep_new(temporary: &Path, target: &Path) -> io::Result<()> {
     match std::fs::hard_link(temporary, target) {
         Err(err) if err.kind() != io::ErrorKind::AlreadyExists => {
             let mut new = std::fs::File::create_new(target)?;
-            io::copy(&mut std::fs::File::open(temporary)?, &mut new)?;
-            new.sync_all()
+            let copied = io::copy(&mut std::fs::File::open(temporary)?, &mut new)
+                .and_then(|_| new.sync_all());
+            if copied.is_err() {
+                let _ = std::fs::remove_file(target);
+            }
+            copied
         }
         linked => linked,
     }
@@ -572,4 +588,74 @@ fn error_chain(err: &dyn std::error::Error) -> String {
         source = err.source();
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn empty_report() -> Report {
+        Report {
+            image_size: 0,
+            volumes: Vec::new(),
+            partition_table_notes: Vec::new(),
+            files: Vec::new(),
+            files_over_limit: 0,
+            carve: None,
+            rebuild: RebuildReport::default(),
+        }
+    }
+
+    #[test]
+    fn write_report_leaves_a_temporary_file_that_it_did_not_create() {
+        let dir = tempfile::tempdir().unwrap();
+        let temporary = dir
+            .path()
+            .join(format!("{RECOVER_REPORT}.{}.partial", std::process::id()));
+        std::fs::write(&temporary, b"someone else's").unwrap();
+
+        let result = write_report(dir.path(), ExistingFiles::Refuse, &empty_report());
+
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&temporary).unwrap(), b"someone else's");
+        assert!(!dir.path().join(RECOVER_REPORT).exists());
+    }
+
+    fn temporary_files(dir: &Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".partial"))
+            .collect()
+    }
+
+    #[test]
+    fn write_report_refuses_to_replace_a_report_and_removes_its_temporary_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join(RECOVER_REPORT);
+        std::fs::write(&target, b"earlier").unwrap();
+
+        let result = write_report(dir.path(), ExistingFiles::Refuse, &empty_report());
+
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&target).unwrap(), b"earlier");
+        assert!(temporary_files(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn write_report_writes_a_new_report_or_replaces_one_when_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join(RECOVER_REPORT);
+
+        write_report(dir.path(), ExistingFiles::Refuse, &empty_report()).unwrap();
+        let written: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&target).unwrap()).unwrap();
+        assert_eq!(written["image_size"], 0);
+        assert!(temporary_files(dir.path()).is_empty());
+
+        std::fs::write(&target, b"earlier").unwrap();
+        write_report(dir.path(), ExistingFiles::Replace, &empty_report()).unwrap();
+        assert_ne!(std::fs::read(&target).unwrap(), b"earlier");
+        assert!(temporary_files(dir.path()).is_empty());
+    }
 }
