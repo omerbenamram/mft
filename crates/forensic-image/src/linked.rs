@@ -500,10 +500,14 @@ mod tests {
             on(Windows, "/e/child.vhdx", "C:base.vhdx"),
             vec![PathBuf::from("/e/base.vhdx")]
         );
-        assert_eq!(
-            on(Other, "/e/child.vhdx", "C:base.vhdx"),
-            vec![PathBuf::from("/e/C:base.vhdx")]
-        );
+        // `Path::join` follows the real host's rules, and on Windows a part with a drive letter
+        // replaces the path, so the other hosts' result can only be built off Windows.
+        if !cfg!(windows) {
+            assert_eq!(
+                on(Other, "/e/child.vhdx", "C:base.vhdx"),
+                vec![PathBuf::from("/e/C:base.vhdx")]
+            );
+        }
     }
 
     #[test]
@@ -521,13 +525,16 @@ mod tests {
             on(Windows, "/e/child.vmdk", "x/D:/cases/base.vmdk"),
             vec![PathBuf::from("/e/base.vmdk")]
         );
-        assert_eq!(
-            on(Other, "/e/child.vmdk", "x/D:/cases/base.vmdk"),
-            vec![
-                PathBuf::from("/e/x/D:/cases/base.vmdk"),
-                PathBuf::from("/e/base.vmdk")
-            ]
-        );
+        // As above: `Path::join` on Windows would let `D:` replace the path.
+        if !cfg!(windows) {
+            assert_eq!(
+                on(Other, "/e/child.vmdk", "x/D:/cases/base.vmdk"),
+                vec![
+                    PathBuf::from("/e/x/D:/cases/base.vmdk"),
+                    PathBuf::from("/e/base.vmdk")
+                ]
+            );
+        }
     }
 
     #[test]
