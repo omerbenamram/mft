@@ -1,6 +1,6 @@
 use crate::image::ReadAt;
 use crate::ntfs::data_stream::{
-    CompressedDataRunsStream, DataRunsStream, StreamPiece, for_each_stream_piece,
+    CompressedDataRunsStream, DataRunsStream, StreamPiece, for_each_stream_piece, mapped_clusters,
     read_from_data_runs,
 };
 use crate::ntfs::efs::{EfsFekDecryptor, EfsMetadataV1, EfsRsaKeyBag};
@@ -763,6 +763,87 @@ impl FileSystem {
             .read_exact_at(0, &mut out[..sizes.valid as usize])
             .map_err(Error::Io)?;
         Ok(out)
+    }
+
+    /// Opens the non-resident stream `stream_name` as `records` describe it, and no other
+    /// record.
+    ///
+    /// Each `$DATA` attribute named `stream_name` in `records` is placed at the VCN its own
+    /// header states. The attribute list is not followed. A caller that recovers a deleted file
+    /// passes the base record and only the extension records that still point back at it: a
+    /// record the list names may since have been reused by another file, and its clusters must
+    /// not become part of this one.
+    ///
+    /// VCNs that none of `records` maps read as zeros, and
+    /// [`RecordsStream::missing_clusters`] counts them. The extent at VCN 0 must be present,
+    /// because only it states the stream's sizes.
+    pub fn open_data_stream_from_records(
+        &self,
+        records: &[mft::MftEntry],
+        stream_name: &str,
+    ) -> Result<RecordsStream> {
+        let mut extents = Vec::new();
+        for record in records {
+            for attr in record
+                .iter_attributes_matching(Some(vec![MftAttributeType::DATA]))
+                .filter_map(std::result::Result::ok)
+                .filter(|a| a.header.name == stream_name)
+            {
+                let ResidentialHeader::NonResident(nr) = &attr.header.residential_header else {
+                    return Err(Error::InvalidData {
+                        message: format!(
+                            "$DATA stream `{stream_name}` of entry {} is resident",
+                            record.header.record_number
+                        ),
+                    });
+                };
+                let runs = attr
+                    .data
+                    .as_data_runs()
+                    .ok_or_else(|| Error::InvalidData {
+                        message: "expected data runs".to_string(),
+                    })?
+                    .data_runs
+                    .clone();
+                extents.push(DataExtent::from_non_resident_attr(&attr, nr, runs)?);
+            }
+        }
+        extents.sort_by_key(|e| e.vcn_first);
+
+        let first = extents.first().ok_or_else(|| Error::NotFound {
+            what: format!("missing $DATA stream `{stream_name}`"),
+        })?;
+        if first.vcn_first != 0 {
+            return Err(Error::NotFound {
+                what: format!(
+                    "the extent at VCN 0 of $DATA stream `{stream_name}`, which states its sizes, is in none of the records (the first starts at VCN {})",
+                    first.vcn_first
+                ),
+            });
+        }
+        let runs = join_extent_runs(&extents)?;
+
+        // The holes that joining put between extents are VCNs no record maps. Joining rejected
+        // overlapping extents and run lengths that overflow.
+        let mut missing_clusters = 0u64;
+        let mut next_vcn = 0u64;
+        for extent in &extents {
+            missing_clusters += extent.vcn_first - next_vcn;
+            next_vcn = extent.vcn_first + mapped_clusters(&extent.data_runs);
+        }
+        // So are the VCNs past the last extent that the allocated size still covers.
+        let cluster_size = u64::from(self.volume.header.cluster_size).max(1);
+        let stated_clusters = extents[0].allocated_size.div_ceil(cluster_size);
+        missing_clusters =
+            missing_clusters.saturating_add(stated_clusters.saturating_sub(next_vcn));
+
+        let sizes = stream_sizes(&extents)?;
+        let reader = zero_past_valid_data(self.open_stream(&extents, sizes.file)?, sizes.valid);
+        Ok(RecordsStream {
+            reader,
+            runs,
+            missing_clusters,
+        })
     }
 
     fn open_data_stream_from_entry_read_at(
@@ -1613,10 +1694,25 @@ mod path_resolution_tests {
     }
 }
 
+/// A stream opened by [`FileSystem::open_data_stream_from_records`].
+pub struct RecordsStream {
+    /// The stream's bytes, of its stated file size.
+    pub reader: Arc<dyn ReadAt>,
+    /// The data runs of every extent, joined in VCN order from VCN 0. A hole between two
+    /// extents is a sparse run.
+    pub runs: Vec<DataRun>,
+    /// Clusters of the stream that none of the given records maps: holes between extents, and
+    /// what the allocated size covers past the last one. They read as zeros.
+    pub missing_clusters: u64,
+}
+
 #[derive(Debug, Clone)]
 struct DataExtent {
     vcn_first: u64,
     file_size: u64,
+    /// The allocated size. Like the file size, it only means something in the extent that
+    /// starts at VCN 0.
+    allocated_size: u64,
     /// The valid data length. Like the file size, it only means something in the extent that
     /// starts at VCN 0.
     valid_data_length: u64,
@@ -1788,6 +1884,7 @@ impl DataExtent {
         Ok(Self {
             vcn_first,
             file_size,
+            allocated_size: nr.allocated_length,
             valid_data_length: nr.valid_data_length,
             is_compressed,
             compression_unit_clusters,
