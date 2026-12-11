@@ -20,6 +20,8 @@ members = [
     "crates/forensic-image",
     "crates/aff",
     "crates/ewf",
+    "crates/vmdk",
+    "crates/vhdx",
     "crates/ntfs",
     "crates/ntfs-explorer-gui",
     "crates/dfxml",

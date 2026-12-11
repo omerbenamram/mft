@@ -1,0 +1,436 @@
+//! Damaged, crafted and hand-built VMDKs: each is read exactly or refused with an error, never
+//! with a panic, a hang or an unbounded allocation.
+
+mod common;
+
+use std::io::Write;
+
+use common::{assert_reads_as, fixture_bytes, raw_disk, write};
+use flate2::Compression;
+use flate2::write::ZlibEncoder;
+use forensic_image::ReadAt;
+use vmdk::{Error, VmdkImage};
+
+const SECTOR: usize = 512;
+
+type ErrorCheck = fn(&Error) -> bool;
+
+fn le32(b: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes(b[at..at + 4].try_into().unwrap())
+}
+
+fn open_bytes(name: &str, bytes: &[u8]) -> (tempfile::TempDir, vmdk::Result<VmdkImage>) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write(dir.path(), name, bytes);
+    let image = VmdkImage::open(path);
+    (dir, image)
+}
+
+/// Opens a mutated copy of the qemu `monolithicSparse` fixture.
+fn mutated_sparse(
+    mutate: impl FnOnce(&mut Vec<u8>),
+) -> (tempfile::TempDir, vmdk::Result<VmdkImage>) {
+    let mut bytes = fixture_bytes("disk-monolithic-sparse.vmdk");
+    mutate(&mut bytes);
+    open_bytes("disk.vmdk", &bytes)
+}
+
+fn read_all(image: &VmdkImage) -> vmdk::Result<Vec<u8>> {
+    let mut buf = vec![0u8; image.len() as usize];
+    image.read_at(0, &mut buf)?;
+    Ok(buf)
+}
+
+#[test]
+fn truncated_sparse_file_reads_to_an_error() {
+    for keep in [0usize, 3, 100, 600, 64 * 1024, 200 * 1024] {
+        let (_dir, image) = mutated_sparse(|b| b.truncate(keep));
+        match image {
+            Err(Error::Corrupt(_)) => {}
+            Ok(image) => {
+                let err = read_all(&image).unwrap_err();
+                assert!(matches!(err, Error::Corrupt(_)), "keep {keep}: {err}");
+            }
+            Err(e) => panic!("keep {keep}: {e}"),
+        }
+    }
+}
+
+#[test]
+fn grain_table_entry_past_the_end_is_corrupt() {
+    let (_dir, image) = mutated_sparse(|b| {
+        let gd = le32(b, 56) as usize * SECTOR;
+        let gt = le32(b, gd) as usize * SECTOR;
+        b[gt..gt + 4].copy_from_slice(&0x7fff_ffffu32.to_le_bytes());
+    });
+    let image = image.unwrap();
+    let mut buf = [0u8; 16];
+    let err = image.read_at(0, &mut buf).unwrap_err();
+    assert!(matches!(err, Error::Corrupt(_)), "{err}");
+    // The rest of the disk still reads.
+    image.read_at(4 * 1024 * 1024, &mut buf).unwrap();
+}
+
+#[test]
+fn grain_table_past_the_end_falls_back_to_the_redundant_copy() {
+    let (_dir, image) = mutated_sparse(|b| {
+        let gd = le32(b, 56) as usize * SECTOR;
+        b[gd..gd + 4].copy_from_slice(&0x7fff_fff0u32.to_le_bytes());
+    });
+    assert_reads_as(&image.unwrap(), &raw_disk());
+}
+
+#[test]
+fn grain_directory_past_the_end_falls_back_to_the_redundant_copy() {
+    let (_dir, image) = mutated_sparse(|b| {
+        b[56..64].copy_from_slice(&(1u64 << 40).to_le_bytes());
+    });
+    assert_reads_as(&image.unwrap(), &raw_disk());
+}
+
+#[test]
+fn both_grain_directories_past_the_end_are_corrupt() {
+    let (_dir, image) = mutated_sparse(|b| {
+        b[48..56].copy_from_slice(&(1u64 << 40).to_le_bytes());
+        b[56..64].copy_from_slice(&(1u64 << 40).to_le_bytes());
+    });
+    assert!(matches!(image, Err(Error::Corrupt(_))));
+}
+
+#[test]
+fn huge_capacity_is_refused_before_allocating() {
+    let (_dir, image) = mutated_sparse(|b| {
+        b[12..20].copy_from_slice(&(1u64 << 62).to_le_bytes());
+    });
+    assert!(matches!(image, Err(Error::Corrupt(_))), "{image:?}");
+    let (_dir, image) = mutated_sparse(|b| {
+        b[12..20].copy_from_slice(&u64::MAX.to_le_bytes());
+    });
+    assert!(matches!(image, Err(Error::Corrupt(_))), "{image:?}");
+}
+
+#[test]
+fn bad_grain_sizes_are_refused() {
+    for (grain, unsupported) in [
+        (0u64, false),
+        (3, false),
+        (1 << 20, true),
+        (u64::MAX, false),
+    ] {
+        let (_dir, image) = mutated_sparse(|b| b[20..28].copy_from_slice(&grain.to_le_bytes()));
+        match image {
+            Err(Error::Unsupported(_)) if unsupported => {}
+            Err(Error::Corrupt(_)) if !unsupported => {}
+            other => panic!("grain {grain}: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn bad_grain_table_sizes_are_refused() {
+    let (_dir, image) = mutated_sparse(|b| b[44..48].copy_from_slice(&0u32.to_le_bytes()));
+    assert!(matches!(image, Err(Error::Corrupt(_))));
+    let (_dir, image) = mutated_sparse(|b| b[44..48].copy_from_slice(&u32::MAX.to_le_bytes()));
+    assert!(matches!(image, Err(Error::Unsupported(_))));
+}
+
+#[test]
+fn text_mode_transfer_is_detected() {
+    let (_dir, image) = mutated_sparse(|b| b[75] = b'\n');
+    let err = image.unwrap_err();
+    assert!(err.to_string().contains("text-mode"), "{err}");
+}
+
+#[test]
+fn unknown_version_is_unsupported() {
+    let (_dir, image) = mutated_sparse(|b| b[4..8].copy_from_slice(&9u32.to_le_bytes()));
+    assert!(matches!(image, Err(Error::Unsupported(_))));
+}
+
+#[test]
+fn huge_embedded_descriptor_is_refused() {
+    let (_dir, image) = mutated_sparse(|b| b[36..44].copy_from_slice(&u64::MAX.to_le_bytes()));
+    assert!(matches!(image, Err(Error::Corrupt(_))));
+}
+
+#[test]
+fn absurd_descriptor_extents_are_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let cases: [(&str, ErrorCheck); 5] = [
+        ("RW 18446744073709551615 ZERO\n", |e| {
+            matches!(e, Error::Corrupt(_))
+        }),
+        (
+            "RW 9223372036854775807 ZERO\nRW 9223372036854775807 ZERO\n",
+            |e| matches!(e, Error::Corrupt(_)),
+        ),
+        ("RW 10 FLAT \"missing.vmdk\" 0\n", |e| {
+            matches!(e, Error::Io(_))
+        }),
+        ("RW 10 SESPARSE \"x-sesparse.vmdk\"\n", |e| {
+            matches!(e, Error::Unsupported(_))
+        }),
+        ("RW 10 VMFSSPARSE \"x-delta.vmdk\"\n", |e| {
+            matches!(e, Error::Unsupported(_))
+        }),
+    ];
+    for (text, expected) in cases {
+        let path = write(dir.path(), "d.vmdk", text.as_bytes());
+        let err = VmdkImage::open(&path).unwrap_err();
+        assert!(expected(&err), "{text}: {err}");
+    }
+}
+
+#[test]
+fn huge_zero_extent_opens_without_allocating() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write(dir.path(), "d.vmdk", b"RW 36028797018963967 ZERO\n");
+    let image = VmdkImage::open(&path).unwrap();
+    let mut buf = [1u8; 4096];
+    image.read_at(image.len() - 4096, &mut buf).unwrap();
+    assert_eq!(buf, [0u8; 4096]);
+}
+
+#[test]
+fn flat_extent_shorter_than_its_descriptor_says_is_corrupt_where_read() {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "d-flat.vmdk", &[7u8; 1024]);
+    let path = write(dir.path(), "d.vmdk", b"RW 4 FLAT \"d-flat.vmdk\" 0\n");
+    let image = VmdkImage::open(&path).unwrap();
+    let mut buf = [0u8; 1024];
+    image.read_at(0, &mut buf).unwrap();
+    assert_eq!(buf, [7u8; 1024]);
+    assert!(matches!(
+        image.read_at(1024, &mut buf),
+        Err(Error::Corrupt(_))
+    ));
+}
+
+#[test]
+fn several_extents_with_offsets_and_zeros_read_in_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let data: Vec<u8> = (0..8 * SECTOR).map(|i| (i / SECTOR) as u8 + 1).collect();
+    write(dir.path(), "data.bin", &data);
+    let text = "# Disk DescriptorFile\nCID=00000001\nparentCID=ffffffff\ncreateType=\"custom\"\n\
+                RW 2 FLAT \"data.bin\" 6\nRW 3 ZERO\nRDONLY 4 FLAT \"data.bin\" 1\n";
+    let path = write(dir.path(), "d.vmdk", text.as_bytes());
+    let image = VmdkImage::open(&path).unwrap();
+
+    let mut expected = Vec::new();
+    expected.extend_from_slice(&data[6 * SECTOR..8 * SECTOR]);
+    expected.extend_from_slice(&[0u8; 3 * SECTOR]);
+    expected.extend_from_slice(&data[SECTOR..5 * SECTOR]);
+    let mut got = vec![0u8; expected.len()];
+    image.read_at(0, &mut got).unwrap();
+    assert_eq!(got, expected);
+    let mut piece = vec![0u8; 3 * SECTOR];
+    image.read_at(SECTOR as u64 + 100, &mut piece).unwrap();
+    assert_eq!(piece, expected[SECTOR + 100..4 * SECTOR + 100]);
+}
+
+#[test]
+fn noaccess_extent_is_refused_when_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write(
+        dir.path(),
+        "d.vmdk",
+        b"RW 1 ZERO\nNOACCESS 1 FLAT \"secret.bin\" 0\n",
+    );
+    let image = VmdkImage::open(&path).unwrap();
+    let mut buf = [0u8; 512];
+    image.read_at(0, &mut buf).unwrap();
+    assert!(matches!(
+        image.read_at(512, &mut buf),
+        Err(Error::Unsupported(_))
+    ));
+}
+
+#[test]
+fn cowd_extent_is_unsupported() {
+    let mut bytes = vec![0u8; 2048];
+    bytes[..4].copy_from_slice(b"COWD");
+    let (_dir, image) = open_bytes("x-delta.vmdk", &bytes);
+    assert!(matches!(image, Err(Error::Unsupported(_))));
+}
+
+#[test]
+fn snapshot_that_is_its_own_parent_stops_at_the_chain_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let text = "CID=00000005\nparentCID=00000005\nparentFileNameHint=\"loop.vmdk\"\nRW 1 ZERO\n";
+    let path = write(dir.path(), "loop.vmdk", text.as_bytes());
+    assert!(matches!(VmdkImage::open(&path), Err(Error::Unsupported(_))));
+}
+
+#[test]
+fn large_file_without_signature_is_not_a_descriptor() {
+    let (_dir, image) = open_bytes("big.vmdk", &vec![b'x'; 5 * 1024 * 1024]);
+    assert!(matches!(image, Err(Error::Corrupt(_))));
+}
+
+// ---- A stream-optimized extent with its grain directory at the end, built by hand. ----
+
+const GRAIN_SECTORS: u64 = 128;
+
+fn sparse_header(capacity: u64, gd_offset: u64) -> [u8; SECTOR] {
+    let mut h = [0u8; SECTOR];
+    h[0..4].copy_from_slice(b"KDMV");
+    h[4..8].copy_from_slice(&3u32.to_le_bytes());
+    h[8..12].copy_from_slice(&(0x1u32 | 0x1_0000 | 0x2_0000).to_le_bytes());
+    h[12..20].copy_from_slice(&capacity.to_le_bytes());
+    h[20..28].copy_from_slice(&GRAIN_SECTORS.to_le_bytes());
+    h[28..36].copy_from_slice(&1u64.to_le_bytes());
+    h[36..44].copy_from_slice(&1u64.to_le_bytes());
+    h[44..48].copy_from_slice(&512u32.to_le_bytes());
+    h[56..64].copy_from_slice(&gd_offset.to_le_bytes());
+    h[73..77].copy_from_slice(b"\n \r\n");
+    h[77..79].copy_from_slice(&1u16.to_le_bytes());
+    h
+}
+
+fn marker(value: u64, kind: u32) -> [u8; SECTOR] {
+    let mut m = [0u8; SECTOR];
+    m[0..8].copy_from_slice(&value.to_le_bytes());
+    m[12..16].copy_from_slice(&kind.to_le_bytes());
+    m
+}
+
+fn pad(out: &mut Vec<u8>) {
+    out.resize(out.len().div_ceil(SECTOR) * SECTOR, 0);
+}
+
+/// Builds a stream-optimized VMDK of `data` (whole sectors) the way VMware's streaming writer
+/// lays it out: header with `GD_AT_END`, descriptor, compressed grains, grain table marker and
+/// table, grain directory marker and directory, footer marker and footer, end-of-stream marker.
+fn stream_optimized(data: &[u8], lba_bias: u64) -> Vec<u8> {
+    let capacity = (data.len() / SECTOR) as u64;
+    let grain_bytes = GRAIN_SECTORS as usize * SECTOR;
+    let grains = data.len().div_ceil(grain_bytes);
+    assert!(grains <= 512, "one grain table");
+
+    let mut out = sparse_header(capacity, u64::MAX).to_vec();
+    let mut descriptor = format!(
+        "# Disk DescriptorFile\nversion=1\nCID=11111111\nparentCID=ffffffff\n\
+         createType=\"streamOptimized\"\nRW {capacity} SPARSE \"s.vmdk\"\n"
+    )
+    .into_bytes();
+    descriptor.resize(SECTOR, 0);
+    out.extend_from_slice(&descriptor);
+
+    let mut table = vec![0u32; 512];
+    for (g, chunk) in data.chunks(grain_bytes).enumerate() {
+        if chunk.iter().all(|&b| b == 0) {
+            continue;
+        }
+        table[g] = (out.len() / SECTOR) as u32;
+        let mut z = ZlibEncoder::new(Vec::new(), Compression::default());
+        z.write_all(chunk).unwrap();
+        let compressed = z.finish().unwrap();
+        out.extend_from_slice(&(g as u64 * GRAIN_SECTORS + lba_bias).to_le_bytes());
+        out.extend_from_slice(&(compressed.len() as u32).to_le_bytes());
+        out.extend_from_slice(&compressed);
+        pad(&mut out);
+    }
+    out.extend_from_slice(&marker(4, 1));
+    let gt_sector = (out.len() / SECTOR) as u32;
+    for e in &table {
+        out.extend_from_slice(&e.to_le_bytes());
+    }
+    out.extend_from_slice(&marker(1, 2));
+    let gd_sector = (out.len() / SECTOR) as u64;
+    out.extend_from_slice(&gt_sector.to_le_bytes());
+    pad(&mut out);
+    out.extend_from_slice(&marker(1, 3));
+    out.extend_from_slice(&sparse_header(capacity, gd_sector));
+    out.extend_from_slice(&[0u8; SECTOR]);
+    out
+}
+
+fn stream_data() -> Vec<u8> {
+    // Five grains and a half: a grain of zeros (never stored), and a partial last grain.
+    let mut data = vec![0u8; 5 * 64 * 1024 + 32 * 1024];
+    for (i, b) in data.iter_mut().enumerate() {
+        if !(64 * 1024..128 * 1024).contains(&i) {
+            *b = (i % 251) as u8;
+        }
+    }
+    data
+}
+
+#[test]
+fn stream_optimized_with_footer_reads_back() {
+    let data = stream_data();
+    let (_dir, image) = open_bytes("s.vmdk", &stream_optimized(&data, 0));
+    let image = image.unwrap();
+    assert_eq!(image.len(), data.len() as u64);
+    let mut got = vec![0u8; data.len()];
+    image.read_exact_at(0, &mut got).unwrap();
+    assert!(got == data);
+    let mut piece = vec![0u8; 70_000];
+    image.read_exact_at(60_000, &mut piece).unwrap();
+    assert!(piece == data[60_000..130_000]);
+}
+
+#[test]
+fn compressed_grain_for_another_sector_is_corrupt() {
+    let (_dir, image) = open_bytes("s.vmdk", &stream_optimized(&stream_data(), 8));
+    let mut buf = [0u8; 16];
+    assert!(matches!(
+        image.unwrap().read_at(0, &mut buf),
+        Err(Error::Corrupt(_))
+    ));
+}
+
+#[test]
+fn compressed_grain_that_does_not_inflate_is_corrupt() {
+    let mut bytes = stream_optimized(&stream_data(), 0);
+    // The first grain's zlib stream starts at sector 2, after the 12-byte grain marker.
+    for b in &mut bytes[2 * SECTOR + 14..2 * SECTOR + 40] {
+        *b ^= 0x5a;
+    }
+    let (_dir, image) = open_bytes("s.vmdk", &bytes);
+    let mut buf = [0u8; 16];
+    assert!(matches!(
+        image.unwrap().read_at(0, &mut buf),
+        Err(Error::Corrupt(_))
+    ));
+}
+
+#[test]
+fn compressed_grain_with_huge_size_is_corrupt() {
+    let mut bytes = stream_optimized(&stream_data(), 0);
+    bytes[2 * SECTOR + 8..2 * SECTOR + 12].copy_from_slice(&u32::MAX.to_le_bytes());
+    let (_dir, image) = open_bytes("s.vmdk", &bytes);
+    let mut buf = [0u8; 16];
+    assert!(matches!(
+        image.unwrap().read_at(0, &mut buf),
+        Err(Error::Corrupt(_))
+    ));
+}
+
+#[test]
+fn stream_optimized_without_footer_is_corrupt() {
+    let mut bytes = stream_optimized(&stream_data(), 0);
+    let len = bytes.len();
+    bytes[len - 3 * SECTOR..len - 2 * SECTOR].fill(0);
+    let (_dir, image) = open_bytes("s.vmdk", &bytes);
+    assert!(matches!(image, Err(Error::Corrupt(_))));
+    let (_dir, image) = open_bytes("s.vmdk", &bytes[..2 * SECTOR]);
+    assert!(matches!(image, Err(Error::Corrupt(_))));
+}
+
+#[test]
+fn esxi_vmfs_extent_reads_as_its_flat_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let data: Vec<u8> = (0..4 * SECTOR).map(|i| (i % 253) as u8).collect();
+    write(dir.path(), "vm-flat.vmdk", &data);
+    let text = "# Disk DescriptorFile\nversion=1\nencoding=\"UTF-8\"\nCID=fffffffe\n\
+                parentCID=ffffffff\ncreateType=\"vmfs\"\n\n# Extent description\n\
+                RW 4 VMFS \"vm-flat.vmdk\"\n\n# The Disk Data Base\n#DDB\n\n\
+                ddb.adapterType = \"lsilogic\"\nddb.thinProvisioned = \"1\"\n";
+    let path = write(dir.path(), "vm.vmdk", text.as_bytes());
+    let image = VmdkImage::open(&path).unwrap();
+    assert_eq!(image.descriptor().create_type, "vmfs");
+    let mut got = vec![0u8; data.len()];
+    image.read_at(0, &mut got).unwrap();
+    assert_eq!(got, data);
+}

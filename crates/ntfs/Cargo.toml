@@ -38,6 +38,10 @@ mft = { path = "../..", version = "0.11.0" }
 # EWF/E01 reader/writer (extracted from `ntfs::image::ewf`).
 ewf = { path = "../ewf" }
 
+# Virtual machine disks: VMDK, and VHDX/VHD.
+vmdk = { path = "../vmdk" }
+vhdx = { path = "../vhdx" }
+
 [dev-dependencies]
 # Used by regression tests that validate file content hashes against `testdata/ntfs/ntfs1-gen2.xml`.
 sha1 = "0.11"

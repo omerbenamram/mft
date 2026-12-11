@@ -29,7 +29,13 @@
 // Makes the Rust examples of README.md doc tests of this crate.
 #![cfg_attr(doctest, doc = include_str!("../README.md"))]
 
+mod path;
+mod raw;
+
 use std::io;
+
+pub use path::parent_candidates;
+pub use raw::RawImage;
 
 /// Random-access reading over an image-like source.
 ///
