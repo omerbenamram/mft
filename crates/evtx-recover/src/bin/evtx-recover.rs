@@ -2,8 +2,11 @@
 #![forbid(unsafe_code)]
 
 use std::borrow::Cow;
+use std::collections::HashSet;
+use std::ffi::OsStr;
 use std::fmt::Write as _;
-use std::path::PathBuf;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::Context as _;
@@ -49,7 +52,7 @@ struct Cli {
     #[arg(long, value_name = "N", default_value_t = MAX_FILES)]
     max_files: usize,
 
-    /// Replace files of the same name in the output directory.
+    /// Replace files of the same name. Other logs stay in the output directory.
     #[arg(long)]
     overwrite: bool,
 
@@ -130,6 +133,15 @@ fn run(cli: &Cli) -> anyhow::Result<ExitCode> {
     } else {
         print!("{}", summary(cli, &report));
     }
+    match other_logs(&cli.output, &report) {
+        Ok(0) => {}
+        Ok(count) => eprintln!(
+            "warning: {} contains {count} other .evtx {} left untouched by this run",
+            cli.output.display(),
+            if count == 1 { "file" } else { "files" },
+        ),
+        Err(err) => eprintln!("warning: could not check for other .evtx files: {err}"),
+    }
     if report.incomplete {
         eprintln!(
             "evtx-recover: incomplete recovery. See {RECOVER_REPORT} and {REBUILD_REPORT} for details."
@@ -137,6 +149,30 @@ fn run(cli: &Cli) -> anyhow::Result<ExitCode> {
         return Ok(ExitCode::from(3));
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// Count logs left over from another run without changing the output directory.
+fn other_logs(dir: &Path, report: &Report) -> io::Result<usize> {
+    let written: HashSet<_> = report
+        .rebuild
+        .files
+        .iter()
+        .map(|file| OsStr::new(&file.file_name))
+        .collect();
+    let mut count = 0;
+    for entry in dir.read_dir()? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if Path::new(&name)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("evtx"))
+            && !written.contains(name.as_os_str())
+            && !entry.file_type()?.is_dir()
+        {
+            count += 1;
+        }
+    }
+    Ok(count)
 }
 
 /// `text`, from the image, with the characters that a terminal would act on written out as

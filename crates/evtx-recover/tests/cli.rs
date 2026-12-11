@@ -115,11 +115,11 @@ fn prints_the_report_as_json() {
 fn partial_json_distinguishes_rebuild_loss_from_a_skipped_file() {
     let dir = tempfile::tempdir().unwrap();
     let image = unpack("disk.vmdk", dir.path());
-    for (name, args, rebuild_lost_records) in [
-        ("carve", &[][..], true),
+    let output = dir.path().join("out");
+    for (args, rebuild_lost_records) in [
+        (&[][..], true),
         (
-            "limited",
-            &["--carve", "off", "--max-files", "1"][..],
+            &["--overwrite", "--carve", "off", "--max-files", "1"][..],
             false,
         ),
     ] {
@@ -128,13 +128,26 @@ fn partial_json_distinguishes_rebuild_loss_from_a_skipped_file() {
             .arg(&image)
             .args(args)
             .args(["--json", "-o"])
-            .arg(dir.path().join(name))
+            .arg(&output)
             .output()
             .unwrap();
         assert_eq!(out.status.code(), Some(3));
         let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(json["recover"]["incomplete"], true);
         assert_eq!(json["rebuild"]["incomplete"], rebuild_lost_records);
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        if args.is_empty() {
+            assert!(!stderr.contains("other .evtx"), "{stderr}");
+        } else {
+            assert!(stderr.contains("7 other .evtx"), "{stderr}");
+            assert_eq!(json["rebuild"]["files"].as_array().unwrap().len(), 1);
+            let logs = output
+                .read_dir()
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .filter(|p| p.extension().is_some_and(|ext| ext == "evtx"));
+            assert_eq!(logs.count(), 8);
+        }
     }
 }
 

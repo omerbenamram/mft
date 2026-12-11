@@ -42,6 +42,8 @@ the summary. `--carve off` reads only the files; `--carve chunks`, `lone-records
 `lone-records-and-manifests` (the default) say what the image is carved for.
 `--no-slack-records` leaves out the old records in the slack of each chunk. It refuses to
 replace a file in the output directory unless given `--overwrite`, and never replaces the image.
+If other `.evtx` files are present, it leaves them untouched and warns on standard error. Use
+the files listed in `rebuild-report.json` to identify the logs from this run.
 
 The exit status also applies to `--json`.
 
