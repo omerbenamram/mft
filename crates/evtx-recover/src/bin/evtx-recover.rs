@@ -66,7 +66,7 @@ struct Cli {
 enum CarveArg {
     /// Don't carve: read only the .evtx files of the NTFS volumes.
     Off,
-    /// Chunks only.
+    /// Chunks only. Skipping lone records can prevent reassembly of fragmented chunks.
     Chunks,
     /// Chunks, and records outside them.
     LoneRecords,
@@ -380,6 +380,9 @@ fn summary(cli: &Cli, report: &Report) -> String {
     );
     for log in &logs {
         let name = match &log.log {
+            Some(log) if log.channel.is_empty() => {
+                format!("unknown channel on {}", shown(&log.computer))
+            }
             Some(log) => format!("{} on {}", shown(&log.channel), shown(&log.computer)),
             None => "records of no known log".to_string(),
         };

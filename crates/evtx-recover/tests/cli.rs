@@ -27,6 +27,18 @@ fn unpack(name: &str, dir: &std::path::Path) -> PathBuf {
 }
 
 #[test]
+fn help_explains_why_chunks_only_can_miss_records() {
+    let out = Command::cargo_bin("evtx-recover")
+        .unwrap()
+        .arg("--help")
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let help = String::from_utf8(out.stdout).unwrap();
+    assert!(help.contains("fragmented chunks"), "{help}");
+}
+
+#[test]
 fn prints_a_summary_and_writes_the_logs() {
     let dir = tempfile::tempdir().unwrap();
     let image = unpack("disk.vmdk", dir.path());
@@ -46,6 +58,10 @@ fn prints_a_summary_and_writes_the_logs() {
         "{stdout}"
     );
     assert!(stdout.contains("(3 allocated, 1 deleted)"), "{stdout}");
+    assert!(
+        stdout.contains("unknown channel on DESKTOP-1N4R894"),
+        "{stdout}"
+    );
     assert!(
         stdout.contains(
             "Microsoft-Windows-LanguagePackSetup/Operational on DESKTOP-1N4R894: 16 records in \
@@ -109,6 +125,13 @@ fn prints_the_report_as_json() {
     assert_eq!(report["volumes"][0]["location"]["kind"], "mbr_partition");
     assert_eq!(report["volumes"][0]["status"], "read");
     assert_eq!(json["rebuild"]["inputs"].as_array().unwrap().len(), 4);
+    assert!(
+        json["rebuild"]["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|file| file["log"]["channel"] == "")
+    );
 }
 
 #[test]

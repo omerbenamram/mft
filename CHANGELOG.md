@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `Image::open` in the workspace's `ntfs` crate chooses the format by the file's content, and by the extension only when no signature matches. An EWF or AFF image under another name, or a fixed VHD named `.img`, used to be read as raw bytes (the VHD with its 512-byte footer at the end); it is now read as its format.
 
 ### Fixed
+- `evtx-recover --help` explains that `--carve chunks` can miss fragmented chunks. The summary labels blank channels as `unknown channel` and keeps the original value in JSON.
 - `evtx-recover` warns on standard error when the output directory contains other `.evtx` files, including logs left by a previous run with `--overwrite`. It leaves those files untouched.
 - **Breaking:** `evtx-recover` exits with status 3 after writing partial results, including with `--json`. The new `incomplete` field in `recover-report.json` covers both the image scan and the rebuild.
 - **Breaking:** `evtx-recover` reports `chunks_by_place` and `lone_records_by_place` as `null` (`None` in Rust) when it cannot map every allocated log. It used to count carved data in skipped files as outside allocated logs.

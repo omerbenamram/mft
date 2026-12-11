@@ -40,6 +40,9 @@ It prints a summary and writes into `recovered/`:
 `--json` prints both reports as one JSON object, `{"recover": ..., "rebuild": ...}`, instead of
 the summary. `--carve off` reads only the files; `--carve chunks`, `lone-records` or
 `lone-records-and-manifests` (the default) say what the image is carved for.
+The carver uses lone records to locate parts of fragmented chunks. `--carve chunks` skips
+that search and can miss records from those chunks too. A blank channel appears as
+`unknown channel` in the summary and stays empty in JSON.
 `--no-slack-records` leaves out the old records in the slack of each chunk. It refuses to
 replace a file in the output directory unless given `--overwrite`, and never replaces the image.
 If other `.evtx` files are present, it leaves them untouched and warns on standard error. Use
