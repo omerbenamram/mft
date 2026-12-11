@@ -91,14 +91,18 @@ pub struct PartitionTableNote {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "problem", rename_all = "snake_case")]
 pub enum PartitionTableProblem {
-    /// The first sector of the image can't be read: no volume is looked for.
+    /// The first sector of the image can't be read: only a GPT is looked for.
     FirstSectorUnreadable,
-    /// The image starts with neither an NTFS boot sector nor a partition table: no volume is
-    /// looked for, and the image is carved only.
+    /// The image starts with neither an NTFS boot sector nor an MBR, and holds no GPT: no
+    /// volume is looked for, and the image is carved only.
     NoVolumeOrPartitionTable,
     /// The MBR is the protective MBR of a GPT, but no GPT could be read: the MBR's own entries
     /// are used.
     ProtectiveMbrWithoutGpt,
+    /// A GPT holds up, but the first sector holds no protective MBR for it (it is wiped, holds
+    /// no `55 AA` signature, or is an MBR with partitions of its own): the GPT's partitions are
+    /// used, and so are the MBR's, if it has any.
+    GptWithoutProtectiveMbr,
     /// The chain of extended boot records comes back to one already read: it ends there.
     ExtendedChainLoops,
     /// An extended boot record can't be read: the chain ends there.
@@ -107,17 +111,19 @@ pub enum PartitionTableProblem {
     ExtendedBootRecordUnsigned,
     /// The chain names more than 128 logical partitions: the rest are not read.
     TooManyLogicalPartitions,
-    /// The primary GPT header does not hold up: the backup header is read instead.
+    /// The primary GPT header is missing or does not hold up: the backup header is read
+    /// instead.
     PrimaryGptHeader {
         /// What is wrong with it.
         fault: GptFault,
     },
-    /// The backup GPT header does not hold up either: the MBR's entries are used.
+    /// A backup GPT header does not hold up.
     BackupGptHeader {
         /// What is wrong with it.
         fault: GptFault,
     },
-    /// The GPT partition array does not hold up: the MBR's entries are used.
+    /// A GPT partition array, at the offset given, does not hold up: the array of the other
+    /// header is tried.
     GptPartitionArray {
         /// What is wrong with it.
         fault: GptFault,
@@ -128,6 +134,8 @@ pub enum PartitionTableProblem {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "fault", rename_all = "snake_case")]
 pub enum GptFault {
+    /// It lacks the `EFI PART` signature.
+    NoSignature,
     /// The header states a size outside 92 to 512 bytes.
     HeaderSize {
         /// The size stated.
@@ -158,13 +166,17 @@ impl fmt::Display for PartitionTableProblem {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::FirstSectorUnreadable => {
-                f.write_str("the first sector of the image can't be read")
+                f.write_str("the first sector of the image can't be read; only a GPT is looked for")
             }
             Self::NoVolumeOrPartitionTable => {
-                f.write_str("no NTFS boot sector and no partition table at the start of the image")
+                f.write_str("no NTFS boot sector at the start of the image, and no partition table")
             }
             Self::ProtectiveMbrWithoutGpt => f.write_str(
                 "the MBR is a GPT's protective MBR, but no GPT could be read; its entries are used",
+            ),
+            Self::GptWithoutProtectiveMbr => f.write_str(
+                "a GPT holds up, but the first sector is not its protective MBR; the GPT's \
+                 partitions are used, and the MBR's if it has any",
             ),
             Self::ExtendedChainLoops => {
                 f.write_str("the chain of extended boot records loops; it ends here")
@@ -189,6 +201,7 @@ impl fmt::Display for PartitionTableProblem {
 impl fmt::Display for GptFault {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::NoSignature => f.write_str("has no EFI PART signature"),
             Self::HeaderSize { bytes } => write!(f, "has a header size of {bytes} bytes"),
             Self::Crc32Mismatch => f.write_str("has a CRC32 that does not match"),
             Self::EntrySize { bytes } => write!(f, "names entries of {bytes} bytes"),
@@ -255,11 +268,17 @@ fn content_of(sector: &[u8; 512]) -> Content {
 }
 
 /// The places in `image` that could hold a volume: the image itself when it starts with a boot
-/// sector, else the partitions of its GPT or its MBR.
+/// sector, else the partitions of its GPT and of its MBR.
+///
+/// A GPT is looked for whatever the first sector holds, at LBA 1 and, as its backup, where the
+/// primary header says and at the last LBA. The MBR's entries are used as well when it has
+/// partitions of its own: after a disk was converted from GPT to MBR, a GPT copy may be left
+/// behind, and its partitions are then looked at too, for what they hold.
 pub(crate) fn find(image: &dyn ReadAt) -> Found {
     let mut found = Found::default();
     let Some(sector0) = read_sector(image, 0) else {
         found.note(0, PartitionTableProblem::FirstSectorUnreadable);
+        gpt(image, &mut found);
         return found;
     };
 
@@ -269,18 +288,22 @@ pub(crate) fn find(image: &dyn ReadAt) -> Found {
         found.add(image, VolumeLocation::WholeImage, 0, None);
         return found;
     }
-    if sector0[510..512] != [0x55, 0xaa] {
-        found.note(0, PartitionTableProblem::NoVolumeOrPartitionTable);
-        return found;
-    }
 
-    let entries = mbr_entries(&sector0);
-    if entries.iter().any(|e| e.partition_type == 0xee) {
-        if gpt(image, &mut found) {
-            return found;
+    let entries = (sector0[510..512] == [0x55, 0xaa]).then(|| mbr_entries(&sector0));
+    let protective = entries.iter().flatten().any(|e| e.partition_type == 0xee);
+    if gpt(image, &mut found) {
+        if !protective {
+            found.note(0, PartitionTableProblem::GptWithoutProtectiveMbr);
         }
+    } else if protective {
         found.note(0, PartitionTableProblem::ProtectiveMbrWithoutGpt);
     }
+    let Some(entries) = entries else {
+        if found.candidates.is_empty() {
+            found.note(0, PartitionTableProblem::NoVolumeOrPartitionTable);
+        }
+        return found;
+    };
 
     for (index, entry) in entries.iter().enumerate() {
         if entry.is_empty() || entry.partition_type == 0xee {
@@ -388,58 +411,94 @@ fn logical_partitions(image: &dyn ReadAt, base: u64, found: &mut Found) {
     found.note(ebr, PartitionTableProblem::TooManyLogicalPartitions);
 }
 
-/// Reads the GPT, the primary one or else its backup. Returns `false` when there is none that
-/// holds up.
+/// Reads the GPT, the primary one or else its backup, and adds its partitions. Returns `false`
+/// when no GPT header and partition array hold up together.
+///
+/// For each sector size, the primary header is read at LBA 1. When it lacks its signature or
+/// does not hold up, or its partition array does not, the backup header is read where the
+/// primary says it is (when the primary's own checks pass) and at the last LBA, each with its
+/// own array.
 fn gpt(image: &dyn ReadAt, found: &mut Found) -> bool {
     for sector_size in GPT_SECTOR_SIZES {
-        let Some(primary) = GptHeader::read(image, sector_size) else {
-            continue;
-        };
-        let header = match primary {
-            Ok(header) => header,
-            Err(fault) => {
+        let last_lba = (image.len() / sector_size).checked_sub(1);
+        let mut backup_lbas = Vec::new();
+        let primary_missing = match GptHeader::read_at(image, sector_size, 1) {
+            Some(Ok(header)) => {
+                if add_gpt_partitions(image, sector_size, &header, found) {
+                    return true;
+                }
+                backup_lbas.push(header.alternate_lba);
+                false
+            }
+            Some(Err(fault)) => {
                 found.note(
                     sector_size,
                     PartitionTableProblem::PrimaryGptHeader { fault },
                 );
-                // The backup header is at the disk's last LBA.
-                let Some(last_lba) = (image.len() / sector_size).checked_sub(1) else {
-                    return false;
-                };
-                match GptHeader::read_at(image, sector_size, last_lba) {
-                    Some(Ok(backup)) => backup,
-                    Some(Err(fault)) => {
-                        found.note(
-                            last_lba * sector_size,
-                            PartitionTableProblem::BackupGptHeader { fault },
-                        );
-                        return false;
-                    }
-                    None => return false,
-                }
+                false
             }
+            None => true,
         };
-        match header.entries(image, sector_size) {
-            Ok(entries) => {
-                for entry in entries {
-                    let location = VolumeLocation::GptPartition {
-                        index: entry.index,
-                        name: entry.name,
-                    };
-                    found.add(image, location, entry.offset, Some(entry.size));
-                }
-                return true;
+        backup_lbas.extend(last_lba);
+        backup_lbas.dedup();
+        for lba in backup_lbas {
+            // LBA 0 is the MBR and LBA 1 the primary header.
+            if lba <= 1 {
+                continue;
             }
-            Err(fault) => {
+            let Some(backup) = GptHeader::read_at(image, sector_size, lba) else {
+                continue;
+            };
+            if primary_missing {
                 found.note(
-                    header.entries_lba.saturating_mul(sector_size),
-                    PartitionTableProblem::GptPartitionArray { fault },
+                    sector_size,
+                    PartitionTableProblem::PrimaryGptHeader {
+                        fault: GptFault::NoSignature,
+                    },
                 );
-                return false;
+            }
+            match backup {
+                Ok(header) => {
+                    if add_gpt_partitions(image, sector_size, &header, found) {
+                        return true;
+                    }
+                }
+                Err(fault) => found.note(
+                    lba.saturating_mul(sector_size),
+                    PartitionTableProblem::BackupGptHeader { fault },
+                ),
             }
         }
     }
     false
+}
+
+/// Adds the partitions of the array that `header` names, when the array holds up.
+fn add_gpt_partitions(
+    image: &dyn ReadAt,
+    sector_size: u64,
+    header: &GptHeader,
+    found: &mut Found,
+) -> bool {
+    match header.entries(image, sector_size) {
+        Ok(entries) => {
+            for entry in entries {
+                let location = VolumeLocation::GptPartition {
+                    index: entry.index,
+                    name: entry.name,
+                };
+                found.add(image, location, entry.offset, Some(entry.size));
+            }
+            true
+        }
+        Err(fault) => {
+            found.note(
+                header.entries_lba.saturating_mul(sector_size),
+                PartitionTableProblem::GptPartitionArray { fault },
+            );
+            false
+        }
+    }
 }
 
 /// A partition of a GPT's array.
@@ -453,6 +512,8 @@ struct GptEntry {
 }
 
 struct GptHeader {
+    /// Where the other copy of the header is.
+    alternate_lba: u64,
     entries_lba: u64,
     entry_count: u32,
     entry_size: u32,
@@ -460,11 +521,7 @@ struct GptHeader {
 }
 
 impl GptHeader {
-    /// The header at LBA 1, if the signature is there: `Err` says why it does not hold up.
-    fn read(image: &dyn ReadAt, sector_size: u64) -> Option<Result<Self, GptFault>> {
-        Self::read_at(image, sector_size, 1)
-    }
-
+    /// The header at `lba`, if the signature is there: `Err` says why it does not hold up.
     fn read_at(image: &dyn ReadAt, sector_size: u64, lba: u64) -> Option<Result<Self, GptFault>> {
         let sector = read_sector(image, lba.checked_mul(sector_size)?)?;
         if &sector[0..8] != b"EFI PART" {
@@ -488,6 +545,7 @@ impl GptHeader {
             return Err(GptFault::Crc32Mismatch);
         }
         let header = GptHeader {
+            alternate_lba: u64_at(32),
             entries_lba: u64_at(72),
             entry_count: u32_at(80),
             entry_size: u32_at(84),
@@ -661,10 +719,12 @@ mod tests {
         for (i, c) in "data".encode_utf16().enumerate() {
             array[56 + 2 * i..58 + 2 * i].copy_from_slice(&c.to_le_bytes());
         }
-        let header = |entries_lba: u64| {
+        let header = |my_lba: u64, alternate_lba: u64, entries_lba: u64| {
             let mut h = [0u8; 512];
             h[0..8].copy_from_slice(b"EFI PART");
             h[12..16].copy_from_slice(&92u32.to_le_bytes());
+            h[24..32].copy_from_slice(&my_lba.to_le_bytes());
+            h[32..40].copy_from_slice(&alternate_lba.to_le_bytes());
             h[72..80].copy_from_slice(&entries_lba.to_le_bytes());
             h[80..84].copy_from_slice(&128u32.to_le_bytes());
             h[84..88].copy_from_slice(&128u32.to_le_bytes());
@@ -673,12 +733,12 @@ mod tests {
             h[16..20].copy_from_slice(&crc.to_le_bytes());
             h
         };
-        disk[512..1024].copy_from_slice(&header(2));
+        disk[512..1024].copy_from_slice(&header(1, sectors - 1, 2));
         disk[1024..1024 + array.len()].copy_from_slice(&array);
         let backup_array = (sectors - 33) as usize * 512;
         disk[backup_array..backup_array + array.len()].copy_from_slice(&array);
         let last = (sectors - 1) as usize * 512;
-        disk[last..last + 512].copy_from_slice(&header(sectors - 33));
+        disk[last..last + 512].copy_from_slice(&header(sectors - 1, 1, sectors - 33));
         disk[40 * 512..41 * 512].copy_from_slice(&boot_sector(NTFS_OEM_ID));
         if corrupt_primary {
             disk[512 + 72] ^= 1;
@@ -713,6 +773,136 @@ mod tests {
                 corrupt
             );
         }
+    }
+
+    /// The one partition of [`gpt_disk`], and whether a note with `problem` was made.
+    fn assert_gpt_partition_found(found: &Found) {
+        let got: Vec<_> = found
+            .candidates
+            .iter()
+            .map(|c| (c.location.clone(), c.offset, c.content))
+            .collect();
+        assert_eq!(
+            got,
+            [(
+                VolumeLocation::GptPartition {
+                    index: 0,
+                    name: "data".into()
+                },
+                40 * 512,
+                Content::Ntfs
+            )]
+        );
+    }
+
+    fn has_note(found: &Found, problem: &PartitionTableProblem) -> bool {
+        found.notes.iter().any(|n| &n.problem == problem)
+    }
+
+    #[test]
+    fn primary_gpt_header_without_signature_falls_back_to_the_backup() {
+        let mut disk = gpt_disk(false);
+        disk[512..520].fill(0);
+        let found = find(&Mem(disk));
+        assert_gpt_partition_found(&found);
+        assert!(has_note(
+            &found,
+            &PartitionTableProblem::PrimaryGptHeader {
+                fault: GptFault::NoSignature
+            }
+        ));
+    }
+
+    #[test]
+    fn damaged_primary_gpt_array_falls_back_to_the_backup_header_where_the_primary_says() {
+        let mut disk = gpt_disk(false);
+        disk[1024 + 60] ^= 1;
+        // The disk grew after it was partitioned: its last sector is no GPT header, and the
+        // backup is found where the primary header says it is.
+        disk.extend(vec![0u8; 8 * 512]);
+        let found = find(&Mem(disk));
+        assert_gpt_partition_found(&found);
+        assert!(has_note(
+            &found,
+            &PartitionTableProblem::GptPartitionArray {
+                fault: GptFault::Crc32Mismatch
+            }
+        ));
+    }
+
+    #[test]
+    fn gpt_is_found_when_the_first_sector_is_wiped() {
+        let mut disk = gpt_disk(false);
+        disk[..512].fill(0);
+        let found = find(&Mem(disk));
+        assert_gpt_partition_found(&found);
+        assert!(has_note(
+            &found,
+            &PartitionTableProblem::GptWithoutProtectiveMbr
+        ));
+    }
+
+    /// Fails reads of the first sector.
+    struct FirstSectorUnreadable(Mem);
+
+    impl ReadAt for FirstSectorUnreadable {
+        fn len(&self) -> u64 {
+            self.0.len()
+        }
+
+        fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+            if offset < 512 {
+                return Err(io::Error::other("bad sector"));
+            }
+            self.0.read_exact_at(offset, buf)
+        }
+    }
+
+    #[test]
+    fn gpt_is_found_when_the_first_sector_is_unreadable() {
+        let found = find(&FirstSectorUnreadable(Mem(gpt_disk(false))));
+        assert_gpt_partition_found(&found);
+        assert!(has_note(
+            &found,
+            &PartitionTableProblem::FirstSectorUnreadable
+        ));
+    }
+
+    #[test]
+    fn gpt_with_4096_byte_sectors_is_found_from_its_backup_when_the_first_sectors_are_wiped() {
+        // Build the 512-byte disk's structures again at 4096-byte sectors.
+        let small = gpt_disk(false);
+        let sectors = small.len() / 512;
+        let mut disk = vec![0u8; sectors * 4096];
+        for lba in 0..sectors {
+            disk[lba * 4096..lba * 4096 + 512].copy_from_slice(&small[lba * 512..lba * 512 + 512]);
+        }
+        // The array is 32 sectors of 512 bytes: spread over 4096-byte sectors it would not be
+        // one array, so lay it out again from LBA 2 and LBA sectors - 33.
+        for (lba, at) in [(2usize, 1024usize), (sectors - 33, (sectors - 33) * 512)] {
+            disk[lba * 4096..lba * 4096 + 128 * 128].copy_from_slice(&small[at..at + 128 * 128]);
+        }
+        disk[..2 * 4096].fill(0);
+        let found = find(&Mem(disk));
+        assert_eq!(found.candidates.len(), 1);
+        assert_eq!(found.candidates[0].offset, 40 * 4096);
+    }
+
+    #[test]
+    fn mbr_entries_and_a_gpt_that_holds_up_are_both_used() {
+        let mut disk = gpt_disk(false);
+        // An MBR with a real entry and no protective one, as after a disk converted back to MBR
+        // whose GPT copies were left behind.
+        disk[446..510].fill(0);
+        mbr_entry(&mut disk[..512], 0, 0x07, 60, 8);
+        disk[60 * 512..61 * 512].copy_from_slice(&boot_sector(NTFS_OEM_ID));
+        let found = find(&Mem(disk));
+        let offsets: Vec<_> = found.candidates.iter().map(|c| c.offset / 512).collect();
+        assert_eq!(offsets, [40, 60]);
+        assert!(has_note(
+            &found,
+            &PartitionTableProblem::GptWithoutProtectiveMbr
+        ));
     }
 
     #[test]
