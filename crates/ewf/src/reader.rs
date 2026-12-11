@@ -30,9 +30,8 @@ use std::fs::File;
 use std::io::{self, Read};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
-
-use rayon::prelude::*;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 // --- EWF signatures (file header; first 8 bytes) ---
 const ADCRYPT_SIGNATURE: [u8; 8] = *b"ADCRYPT\0";
@@ -338,11 +337,7 @@ impl EwfReader {
 
     /// Reads exactly `buf.len()` bytes from the logical image at `offset`.
     ///
-    /// A read that has to decode 4 chunks or more decodes them on rayon's global thread pool,
-    /// up to 16 MiB of chunks at a time, and waits for them. Called on a thread of a rayon pool,
-    /// it runs other rayon jobs while it waits, so do not hold a lock across this call on such
-    /// a thread when a rayon job may take that lock: the job would wait for the lock that its own
-    /// thread holds. A call from a thread outside rayon's pools only blocks.
+    /// A long read decodes its chunks on threads that it starts, and waits for, itself.
     pub fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
         match &self.inner {
             InnerReader::Ewf1(r) => r.read_exact_at(offset, buf),
@@ -779,10 +774,11 @@ impl Ewf2Reader {
             self.verify_section_md5(opts.verify_sector_data_section_md5)?;
         }
         if opts.verify_chunks {
-            for idx in 0..self.chunk_count() {
-                // `read_chunk` validates CHECKSUMED chunks and decompresses compressed chunks.
-                let _ = self.read_chunk(idx)?;
-            }
+            // Decoding checks CHECKSUMED chunks and decompresses compressed ones.
+            Chunks::new(self.media_size, self.chunk_size, &self.cache, &|i| {
+                self.decode_chunk_at(i)
+            })
+            .verify()?;
         }
         Ok(())
     }
@@ -815,22 +811,14 @@ impl Ewf2Reader {
     }
 
     fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
-        read_chunks(
-            self.len(),
-            self.chunk_size,
-            offset,
-            buf,
-            &self.cache,
-            &|chunk_index| self.decode_chunk_at(chunk_index),
-        )
-    }
-
-    fn read_chunk(&self, chunk_index: u64) -> Result<Chunk> {
-        read_chunk_cached(&self.cache, chunk_index, |i| self.decode_chunk_at(i))
+        Chunks::new(self.media_size, self.chunk_size, &self.cache, &|i| {
+            self.decode_chunk_at(i)
+        })
+        .read(offset, buf)
     }
 
     /// Decodes chunk `chunk_index` from its segment file, without the cache.
-    fn decode_chunk_at(&self, chunk_index: u64) -> Result<Chunk> {
+    fn decode_chunk_at(&self, chunk_index: u64) -> Result<Decoded> {
         if chunk_index >= self.chunk_count() {
             return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
         }
@@ -847,7 +835,7 @@ impl Ewf2Reader {
 
         let chunk = if is_pattern_fill {
             // Pattern fill: the "offset" field stores an 8-byte fill pattern.
-            Chunk::Pattern(entry.offset_raw)
+            Decoded::Pattern(entry.offset_raw)
         } else {
             let data_offset = u64::from_le_bytes(entry.offset_raw);
             let data_size = usize::try_from(entry.size)
@@ -863,10 +851,7 @@ impl Ewf2Reader {
                 data_offset.saturating_add(data_size as u64),
             )?;
             let expected_len = expected_chunk_len(self.media_size, self.chunk_size, chunk_index);
-            Chunk::Data(
-                self.decode_chunk(&slice, is_compressed, is_checksumed, expected_len)?
-                    .into(),
-            )
+            Decoded::Data(self.decode_chunk(&slice, is_compressed, is_checksumed, expected_len)?)
         };
 
         Ok(chunk)
@@ -1477,23 +1462,21 @@ impl Ewf1Reader {
             // EWF1 does not define section MD5 integrity hashes the way EWF2 does.
         }
         if opts.verify_chunks {
-            for idx in 0..self.chunk_count() {
-                let _ = self.read_chunk(idx)?;
-            }
+            // Decoding checks CHECKSUMED chunks and decompresses compressed ones.
+            Chunks::new(self.media_size, self.chunk_size, &self.cache, &|i| {
+                self.decode_chunk_at(i)
+            })
+            .verify()?;
         }
         Ok(())
     }
 
     /// Reads exactly `buf.len()` bytes from the logical image at `offset`.
     pub fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
-        read_chunks(
-            self.len(),
-            self.chunk_size,
-            offset,
-            buf,
-            &self.cache,
-            &|chunk_index| self.decode_chunk_at(chunk_index),
-        )
+        Chunks::new(self.media_size, self.chunk_size, &self.cache, &|i| {
+            self.decode_chunk_at(i)
+        })
+        .read(offset, buf)
     }
 
     fn open_ewf1(path: &Path, hinted_segment_number: u16) -> Result<Self> {
@@ -1624,12 +1607,8 @@ impl Ewf1Reader {
         })
     }
 
-    fn read_chunk(&self, chunk_index: u64) -> Result<Chunk> {
-        read_chunk_cached(&self.cache, chunk_index, |i| self.decode_chunk_at(i))
-    }
-
     /// Decodes chunk `chunk_index` from its segment file, without the cache.
-    fn decode_chunk_at(&self, chunk_index: u64) -> Result<Chunk> {
+    fn decode_chunk_at(&self, chunk_index: u64) -> Result<Decoded> {
         if chunk_index >= self.chunk_count() {
             return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
         }
@@ -1639,9 +1618,12 @@ impl Ewf1Reader {
 
         let slice = read_file_range(&segment.file, segment.file_len, start, end)?;
         let expected_len = expected_chunk_len(self.media_size, self.chunk_size, chunk_index);
-        Ok(Chunk::Data(
-            decode_chunk_v1(&slice, is_compressed, self.chunk_size, expected_len)?.into(),
-        ))
+        Ok(Decoded::Data(decode_chunk_v1(
+            &slice,
+            is_compressed,
+            self.chunk_size,
+            expected_len,
+        )?))
     }
 
     fn group_for_chunk(&self, chunk_index: u64) -> Result<(&Ewf1Segment, &Ewf1ChunkGroup, usize)> {
@@ -1986,190 +1968,312 @@ impl Chunk {
     /// Copies `buf.len()` bytes of the chunk into `buf`, starting `within` bytes into it.
     fn copy_to(&self, within: usize, buf: &mut [u8]) {
         match self {
-            Chunk::Data(data) => {
-                let available = data.get(within..).unwrap_or(&[]);
-                let take = available.len().min(buf.len());
-                buf[..take].copy_from_slice(&available[..take]);
-                buf[take..].fill(0);
-            }
-            Chunk::Pattern(pattern) => {
-                for (i, b) in buf.iter_mut().enumerate() {
-                    *b = pattern[(within + i) % 8];
-                }
-            }
+            Chunk::Data(data) => copy_data(data, within, buf),
+            Chunk::Pattern(pattern) => copy_pattern(pattern, within, buf),
         }
     }
+}
+
+/// A chunk as a reader decodes it, before it goes into the cache, if it does.
+#[derive(Debug)]
+enum Decoded {
+    /// The leading bytes of the chunk.
+    Data(Vec<u8>),
+    /// A chunk that repeats an 8-byte pattern (EWF2 pattern fill).
+    Pattern([u8; 8]),
+}
+
+impl Decoded {
+    /// Copies `buf.len()` bytes of the chunk into `buf`, starting `within` bytes into it.
+    fn copy_to(&self, within: usize, buf: &mut [u8]) {
+        match self {
+            Decoded::Data(data) => copy_data(data, within, buf),
+            Decoded::Pattern(pattern) => copy_pattern(pattern, within, buf),
+        }
+    }
+}
+
+impl From<Decoded> for Chunk {
+    fn from(decoded: Decoded) -> Self {
+        match decoded {
+            Decoded::Data(data) => Chunk::Data(data.into()),
+            Decoded::Pattern(pattern) => Chunk::Pattern(pattern),
+        }
+    }
+}
+
+/// Copies the bytes of a chunk that starts with `data` and reads as zeros after it.
+fn copy_data(data: &[u8], within: usize, buf: &mut [u8]) {
+    let available = data.get(within..).unwrap_or(&[]);
+    let take = available.len().min(buf.len());
+    buf[..take].copy_from_slice(&available[..take]);
+    buf[take..].fill(0);
+}
+
+/// Copies the bytes of a chunk that repeats `pattern`.
+fn copy_pattern(pattern: &[u8; 8], within: usize, buf: &mut [u8]) {
+    let mut rotated = *pattern;
+    rotated.rotate_left(within % 8);
+    let (eights, rest) = buf.as_chunks_mut::<8>();
+    eights.fill(rotated);
+    let n = rest.len();
+    rest.copy_from_slice(&rotated[..n]);
 }
 
 /// The chunks that a reader has decoded, keyed by chunk index, the most recently used last.
 type ChunkCache = Mutex<LruCache<u64, Chunk>>;
 
-/// A read decodes the chunks it misses in the cache on rayon's thread pool when it misses at
-/// least this many in one window.
-const PARALLEL_MIN_CHUNKS: usize = 4;
-/// Most bytes of chunks that one read holds at once, past what the chunk cache holds: a longer
-/// read goes a window of chunks at a time.
+/// Upper bound on the decoded bytes that a read holds beyond the chunk cache: a longer read
+/// proceeds one window of chunks at a time.
 const WINDOW_BYTES: usize = 16 * 1024 * 1024;
-/// Most chunks in a window, so that an image of tiny chunks keeps a window small too.
-const WINDOW_CHUNKS: u64 = 4096;
+/// Upper bound on the chunks in a window, so that an image of tiny chunks keeps windows small.
+const WINDOW_CHUNKS: usize = 4096;
+/// A window decodes on several threads when the chunks that it must decode hold at least this
+/// many bytes.
+const PARALLEL_MIN_BYTES: usize = 128 * 1024;
 
-/// Chunk `chunk_index` from `cache`, or decoded by `decode` and put in `cache`.
-fn read_chunk_cached(
-    cache: &ChunkCache,
-    chunk_index: u64,
-    decode: impl FnOnce(u64) -> Result<Chunk>,
-) -> Result<Chunk> {
-    if let Some(hit) = cache.lock().expect("poisoned").get(&chunk_index) {
-        return Ok(hit.clone());
-    }
-    let chunk = decode(chunk_index)?;
-    cache
-        .lock()
-        .expect("poisoned")
-        .put(chunk_index, chunk.clone());
-    Ok(chunk)
+/// How many chunks of `chunk_size` bytes a window holds.
+fn window_chunks(chunk_size: usize) -> usize {
+    (WINDOW_BYTES / chunk_size).clamp(1, WINDOW_CHUNKS)
 }
 
-/// Reads `buf.len()` bytes at `offset` of media of `media_len` bytes in chunks of `chunk_size`,
-/// each taken from `cache` or decoded by `decode`.
-///
-/// The read goes a window of chunks at a time: at most [`WINDOW_BYTES`] and [`WINDOW_CHUNKS`].
-/// It looks the window up in the cache, and when it misses [`PARALLEL_MIN_CHUNKS`] chunks or
-/// more, it decodes them on rayon's thread pool, then copies the window in order. The result is
-/// the same as decoding the chunks one after the other: the same bytes, or the error of the first
-/// chunk, by offset, that fails. The chunks of the window up to that one are cached, in offset
-/// order, so the last of them is the most recently used; when the window holds more chunks than
-/// the cache, only its last ones are.
-///
-/// A caller that waits here on a rayon worker thread runs other rayon jobs while it waits, so it
-/// must not hold a lock that such a job may take.
-fn read_chunks(
-    media_len: u64,
-    chunk_size: usize,
-    offset: u64,
-    buf: &mut [u8],
-    cache: &ChunkCache,
-    decode: &(dyn Fn(u64) -> Result<Chunk> + Sync),
-) -> Result<()> {
-    let window_chunks = ((WINDOW_BYTES / chunk_size.max(1)) as u64).clamp(1, WINDOW_CHUNKS);
-    read_chunks_in_windows(
-        media_len,
-        chunk_size,
-        offset,
-        buf,
-        cache,
-        decode,
-        window_chunks,
-    )
+/// How many threads a window may decode on: the parallelism that the system reports.
+fn available_threads() -> usize {
+    static THREADS: OnceLock<usize> = OnceLock::new();
+    *THREADS.get_or_init(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
 }
 
-/// [`read_chunks`], with windows of at most `window_chunks` chunks.
-fn read_chunks_in_windows(
+/// The chunks of a reader's media, read through its cache.
+struct Chunks<'a> {
     media_len: u64,
     chunk_size: usize,
-    offset: u64,
-    buf: &mut [u8],
-    cache: &ChunkCache,
-    decode: &(dyn Fn(u64) -> Result<Chunk> + Sync),
-    window_chunks: u64,
-) -> Result<()> {
-    let end_offset = offset
-        .checked_add(buf.len() as u64)
-        .filter(|&end| end <= media_len)
-        .ok_or_else(|| Error::from(io::Error::from(io::ErrorKind::UnexpectedEof)))?;
-    if buf.is_empty() {
-        return Ok(());
-    }
-    let size = chunk_size as u64;
-    let first = offset / size;
-    let last = (end_offset - 1) / size;
+    cache: &'a ChunkCache,
+    /// Decodes a chunk from the image files, without the cache.
+    decode: &'a (dyn Fn(u64) -> Result<Decoded> + Sync),
+    window_chunks: usize,
+    parallel_min_bytes: usize,
+    /// The threads that a window may decode on; `None` for [`available_threads`].
+    threads: Option<usize>,
+}
 
-    let mut out_pos = 0usize;
-    let mut cur = offset;
-    let mut start = first;
-    while start <= last {
-        let end = last.min(start.saturating_add(window_chunks.max(1) - 1));
-        let chunks = read_window(start, end, cache, decode)?;
-        for chunk in &chunks {
-            let within = (cur % size) as usize;
-            let take = (buf.len() - out_pos).min(chunk_size - within);
-            chunk.copy_to(within, &mut buf[out_pos..out_pos + take]);
-            out_pos += take;
-            cur += take as u64;
+/// One chunk of a window: where its bytes go, and the chunk if the cache has it.
+struct Piece<'b> {
+    index: u64,
+    within: usize,
+    out: &'b mut [u8],
+    cached: Option<Chunk>,
+}
+
+/// What decoding some of the pieces of a window gave: the chunks to cache, and the error of the
+/// lowest-offset chunk that failed.
+#[derive(Default)]
+struct Decoding {
+    keep: Vec<(u64, Chunk)>,
+    error: Option<(u64, Error)>,
+}
+
+impl<'a> Chunks<'a> {
+    fn new(
+        media_len: u64,
+        chunk_size: usize,
+        cache: &'a ChunkCache,
+        decode: &'a (dyn Fn(u64) -> Result<Decoded> + Sync),
+    ) -> Self {
+        Self {
+            media_len,
+            chunk_size,
+            cache,
+            decode,
+            window_chunks: window_chunks(chunk_size),
+            parallel_min_bytes: PARALLEL_MIN_BYTES,
+            threads: None,
         }
-        start = end + 1;
-    }
-    Ok(())
-}
-
-/// Chunks `start..=end`, from `cache` or decoded by `decode`, in order; see [`read_chunks`].
-fn read_window(
-    start: u64,
-    end: u64,
-    cache: &ChunkCache,
-    decode: &(dyn Fn(u64) -> Result<Chunk> + Sync),
-) -> Result<Vec<Chunk>> {
-    // Looking the chunks up in order also makes the last of them the most recently used.
-    let mut found: Vec<Option<Chunk>> = {
-        let mut cache = cache.lock().expect("poisoned");
-        (start..=end).map(|i| cache.get(&i).cloned()).collect()
-    };
-    let misses: Vec<u64> = (start..=end)
-        .zip(&found)
-        .filter(|(_, chunk)| chunk.is_none())
-        .map(|(i, _)| i)
-        .collect();
-    if misses.is_empty() {
-        return Ok(found.into_iter().flatten().collect());
     }
 
-    // Only a read that misses enough chunks asks for the pool, which starts the global pool.
-    let decoded: Vec<Result<Chunk>> =
-        if misses.len() >= PARALLEL_MIN_CHUNKS && rayon::current_num_threads() > 1 {
-            misses.par_iter().map(|&i| decode(i)).collect()
-        } else {
-            // One after the other, up to the first that fails, as a read always did.
-            let mut decoded = Vec::with_capacity(misses.len());
-            for &i in &misses {
-                let chunk = decode(i);
-                let failed = chunk.is_err();
-                decoded.push(chunk);
-                if failed {
-                    break;
+    /// Reads `buf.len()` bytes at `offset`.
+    ///
+    /// The read proceeds one window of chunks at a time. It looks the window up in the cache,
+    /// decodes the chunks that the cache does not have, on several threads when they are large
+    /// enough, and copies each chunk into `buf` on the thread that decoded it. It gives the same
+    /// bytes as decoding the chunks one after the other, or the error of the lowest-offset chunk
+    /// that fails. It then caches the chunks of the window before that one, in offset order and
+    /// only among the last chunks of the window that the cache can hold, so that the last is the
+    /// most recently used.
+    fn read(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
+        let end = offset
+            .checked_add(buf.len() as u64)
+            .filter(|&end| end <= self.media_len)
+            .ok_or_else(|| Error::from(io::Error::from(io::ErrorKind::UnexpectedEof)))?;
+        let size = self.chunk_size as u64;
+        let mut rest = buf;
+        let mut cur = offset;
+        while cur < end {
+            let mut window = Vec::with_capacity(self.window_chunks.min(rest.len()));
+            while !rest.is_empty() && window.len() < self.window_chunks {
+                let within = (cur % size) as usize;
+                let take = rest.len().min(self.chunk_size - within);
+                let (out, tail) = std::mem::take(&mut rest).split_at_mut(take);
+                window.push(Piece {
+                    index: cur / size,
+                    within,
+                    out,
+                    cached: None,
+                });
+                rest = tail;
+                cur += take as u64;
+            }
+            self.read_window(window)?;
+        }
+        Ok(())
+    }
+
+    /// Decodes every chunk, without the cache: `Ok` when all of them decode, or the error of
+    /// the lowest-offset chunk that fails.
+    fn verify(&self) -> Result<()> {
+        let count = self.media_len.div_ceil(self.chunk_size as u64);
+        let mut start = 0u64;
+        while start < count {
+            let end = count.min(start + self.window_chunks as u64);
+            let window: Vec<Piece> = (start..end)
+                .map(|index| Piece {
+                    index,
+                    within: 0,
+                    out: &mut [],
+                    cached: None,
+                })
+                .collect();
+            let decoding = self.decode_window(window, u64::MAX);
+            if let Some((_, e)) = decoding.error {
+                return Err(e);
+            }
+            start = end;
+        }
+        Ok(())
+    }
+
+    fn read_window(&self, mut window: Vec<Piece<'_>>) -> Result<()> {
+        let capacity = {
+            let mut cache = self.cache.lock().expect("poisoned");
+            for piece in &mut window {
+                piece.cached = cache.get(&piece.index).cloned();
+            }
+            cache.cap().get() as u64
+        };
+        if window.iter().all(|piece| piece.cached.is_some()) {
+            // Looking the chunks up in order already made the last the most recently used.
+            for piece in window {
+                if let Some(chunk) = &piece.cached {
+                    chunk.copy_to(piece.within, piece.out);
                 }
             }
-            decoded
-        };
+            return Ok(());
+        }
+        let last = window.last().map_or(0, |piece| piece.index);
+        let keep_from = (last + 1).saturating_sub(capacity);
+        let mut decoding = self.decode_window(window, keep_from);
 
-    // The chunks before the first that failed, by offset, are good.
-    let mut error = None;
-    let mut good_end = end + 1;
-    for (i, chunk) in misses.iter().zip(decoded) {
-        match chunk {
-            Ok(chunk) => found[(i - start) as usize] = Some(chunk),
-            Err(e) => {
-                error = Some(e);
-                good_end = *i;
+        let good_end = decoding
+            .error
+            .as_ref()
+            .map_or(u64::MAX, |(index, _)| *index);
+        decoding.keep.sort_unstable_by_key(|(index, _)| *index);
+        let mut cache = self.cache.lock().expect("poisoned");
+        for (index, chunk) in decoding.keep {
+            if index >= good_end {
                 break;
             }
+            cache.put(index, chunk);
         }
+        drop(cache);
+        decoding.error.map_or(Ok(()), |(_, e)| Err(e))
     }
 
-    // Put the good chunks in the cache in offset order, and only as many of the last of them
-    // as it holds: the earlier ones would only push each other out.
-    {
-        let mut cache = cache.lock().expect("poisoned");
-        let from = good_end.saturating_sub(cache.cap().get() as u64).max(start);
-        for i in from..good_end {
-            if let Some(chunk) = &found[(i - start) as usize] {
-                cache.put(i, chunk.clone());
+    /// Decodes the pieces of `window` that are not cached and copies every piece, on several
+    /// threads when the chunks to decode are large enough. Keeps the chunks from `keep_from` on.
+    fn decode_window(&self, window: Vec<Piece<'_>>, keep_from: u64) -> Decoding {
+        let misses = window.iter().filter(|piece| piece.cached.is_none()).count();
+        let threads = if misses.saturating_mul(self.chunk_size) >= self.parallel_min_bytes {
+            self.threads
+                .unwrap_or_else(available_threads)
+                .min(misses)
+                .max(1)
+        } else {
+            1
+        };
+        if threads == 1 {
+            return self.decode_pieces(window, keep_from);
+        }
+
+        // The threads take the pieces in offset order from one queue. A thread stops at its
+        // first error, and every thread stops taking pieces then: those left are all after it.
+        let queue = Mutex::new(window.into_iter());
+        let failed = AtomicBool::new(false);
+        let work = || {
+            let next = || {
+                if failed.load(Ordering::Relaxed) {
+                    return None;
+                }
+                queue.lock().expect("poisoned").next()
+            };
+            let decoding = self.decode_pieces(std::iter::from_fn(next), keep_from);
+            if decoding.error.is_some() {
+                failed.store(true, Ordering::Relaxed);
+            }
+            decoding
+        };
+        std::thread::scope(|scope| {
+            let others: Vec<_> = (1..threads).map(|_| scope.spawn(work)).collect();
+            let mut decoding = work();
+            for other in others {
+                let other = other
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+                decoding.keep.extend(other.keep);
+                if let Some((index, e)) = other.error
+                    && decoding
+                        .error
+                        .as_ref()
+                        .is_none_or(|(first, _)| index < *first)
+                {
+                    decoding.error = Some((index, e));
+                }
+            }
+            decoding
+        })
+    }
+
+    /// Decodes and copies `pieces`, in order, up to the first that fails.
+    fn decode_pieces<'b>(
+        &self,
+        pieces: impl IntoIterator<Item = Piece<'b>>,
+        keep_from: u64,
+    ) -> Decoding {
+        let mut decoding = Decoding::default();
+        for piece in pieces {
+            let keep = piece.index >= keep_from;
+            match piece.cached {
+                Some(chunk) => {
+                    chunk.copy_to(piece.within, piece.out);
+                    if keep {
+                        decoding.keep.push((piece.index, chunk));
+                    }
+                }
+                None => match (self.decode)(piece.index) {
+                    Ok(decoded) => {
+                        decoded.copy_to(piece.within, piece.out);
+                        if keep {
+                            decoding.keep.push((piece.index, decoded.into()));
+                        }
+                    }
+                    Err(e) => {
+                        decoding.error = Some((piece.index, e));
+                        break;
+                    }
+                },
             }
         }
+        decoding
     }
-    if let Some(e) = error {
-        return Err(e);
-    }
-    Ok(found.into_iter().flatten().collect())
 }
 
 /// How many decoded chunks a reader keeps: up to 256, less when the chunks are so large that
@@ -3270,6 +3374,7 @@ mod tests {
         make_ewf2_section_descriptor as make_ewf2_section_descriptor_bytes,
     };
     use std::io::Write as _;
+    use std::sync::atomic::AtomicU64;
 
     fn make_section_descriptor(
         type_string: &str,
@@ -3786,8 +3891,7 @@ mod tests {
 
     /// An Ex01 whose media is `u64::MAX` bytes, in two pattern-fill chunks: `bp` and `sb` are
     /// both `u32::MAX` and `ts` is 2^32 + 1, so `bp * ts` is exactly `u64::MAX`. A read that
-    /// would end past `u64::MAX` fails with `UnexpectedEof`; it used to pass the bounds check,
-    /// whose sum saturated, and then overflow (a panic in a debug build).
+    /// would end past `u64::MAX` fails with `UnexpectedEof`, and one that ends at it reads.
     #[test]
     fn test_ewf2_read_past_u64_max_is_an_eof() -> Result<()> {
         let dir = tempfile::tempdir()?;
@@ -4470,31 +4574,46 @@ mod tests {
         Ok(())
     }
 
-    /// Chunk `i` of [`test_chunk`]: 8 bytes that name it, repeated.
-    fn test_chunk(i: u64) -> Chunk {
-        Chunk::Pattern(i.to_le_bytes())
+    /// Chunk `i` of the tests below: its index, as 8 bytes repeated.
+    fn test_chunk(i: u64) -> Result<Decoded> {
+        Ok(Decoded::Pattern(i.to_le_bytes()))
     }
 
-    /// Runs `f` on a pool of 4 threads, so that a read goes parallel whatever the machine.
-    fn on_four_threads<R: Send>(f: impl FnOnce() -> R + Send) -> R {
-        rayon::ThreadPoolBuilder::new()
-            .num_threads(4)
-            .build()
-            .expect("a pool of 4 threads")
-            .install(f)
+    /// A decoder of [`test_chunk`]s that counts the chunks that it decodes.
+    fn counting(decoded: &AtomicU64) -> impl Fn(u64) -> Result<Decoded> + Sync + '_ {
+        move |i| {
+            decoded.fetch_add(1, Ordering::Relaxed);
+            test_chunk(i)
+        }
     }
 
     fn new_cache(capacity: usize) -> ChunkCache {
         Mutex::new(LruCache::new(NonZeroUsize::new(capacity).expect("not 0")))
     }
 
-    /// What reading `len` bytes at `offset` of chunks of `size` gives, one chunk at a time,
-    /// as the reader did before it decoded chunks in parallel.
+    /// Chunks of `size` bytes that decode on 4 threads whenever a window misses 2 chunks or
+    /// more, a window of `window` chunks at a time.
+    fn test_chunks<'a>(
+        media_len: u64,
+        size: usize,
+        cache: &'a ChunkCache,
+        decode: &'a (dyn Fn(u64) -> Result<Decoded> + Sync),
+        window: usize,
+    ) -> Chunks<'a> {
+        Chunks {
+            window_chunks: window,
+            parallel_min_bytes: 0,
+            threads: Some(4),
+            ..Chunks::new(media_len, size, cache, decode)
+        }
+    }
+
+    /// What reading `len` bytes at `offset` of chunks of `size` gives, one chunk at a time.
     fn read_one_by_one(
         size: usize,
         offset: u64,
         len: usize,
-        read_chunk: &dyn Fn(u64) -> Result<Chunk>,
+        decode: &dyn Fn(u64) -> Result<Decoded>,
     ) -> Result<Vec<u8>> {
         let mut out = vec![0u8; len];
         let mut done = 0;
@@ -4502,7 +4621,7 @@ mod tests {
             let at = offset + done as u64;
             let within = (at % size as u64) as usize;
             let take = (len - done).min(size - within);
-            read_chunk(at / size as u64)?.copy_to(within, &mut out[done..done + take]);
+            decode(at / size as u64)?.copy_to(within, &mut out[done..done + take]);
             done += take;
         }
         Ok(out)
@@ -4511,39 +4630,32 @@ mod tests {
     #[test]
     fn test_parallel_read_gives_the_bytes_of_a_read_one_chunk_at_a_time() -> Result<()> {
         let size = 64usize;
-        let chunks = 100u64;
-        let media_len = size as u64 * chunks;
+        let media_len = size as u64 * 100;
         let threads = Mutex::new(std::collections::HashSet::new());
         let decode = |i: u64| {
             threads
                 .lock()
                 .expect("poisoned")
                 .insert(std::thread::current().id());
-            std::thread::sleep(std::time::Duration::from_millis(1));
-            Ok(test_chunk(i))
+            test_chunk(i)
         };
-        on_four_threads(|| -> Result<()> {
-            // Windows of 3 chunks, and of all of them; reads that start and end inside
-            // chunks; each with the cache empty, and again with what the first read cached.
-            for window in [3, WINDOW_CHUNKS] {
-                for (offset, len) in [
-                    (0, media_len as usize),
-                    (5, 1000),
-                    (63, 2),
-                    (640, 6400 - 640),
-                ] {
-                    let cache = new_cache(16);
-                    for _ in 0..2 {
-                        let mut buf = vec![0xAAu8; len];
-                        read_chunks_in_windows(
-                            media_len, size, offset, &mut buf, &cache, &decode, window,
-                        )?;
-                        assert_eq!(buf, read_one_by_one(size, offset, len, &decode)?);
-                    }
+        // Windows of 3 chunks, and of all of them; reads that start and end inside chunks;
+        // each with the cache empty, and again with what the first read cached.
+        for window in [3, WINDOW_CHUNKS] {
+            for (offset, len) in [
+                (0, media_len as usize),
+                (5, 1000),
+                (63, 2),
+                (640, 6400 - 640),
+            ] {
+                let cache = new_cache(16);
+                for _ in 0..2 {
+                    let mut buf = vec![0xAAu8; len];
+                    test_chunks(media_len, size, &cache, &decode, window).read(offset, &mut buf)?;
+                    assert_eq!(buf, read_one_by_one(size, offset, len, &test_chunk)?);
                 }
             }
-            Ok(())
-        })?;
+        }
         assert!(threads.lock().expect("poisoned").len() > 1);
         Ok(())
     }
@@ -4556,35 +4668,63 @@ mod tests {
             if i == 40 || i == 70 {
                 Err(Error::Corrupt(format!("chunk {i} is corrupt")))
             } else {
-                Ok(test_chunk(i))
+                test_chunk(i)
             }
         };
-        on_four_threads(|| {
-            for window in [3, WINDOW_CHUNKS] {
-                for (offset, len, first_bad) in
-                    [(0, 6400, 40), (41 * 64, 2000, 70), (39 * 64 + 10, 100, 40)]
-                {
-                    let cache = new_cache(256);
-                    let mut buf = vec![0u8; len];
-                    let err = read_chunks_in_windows(
-                        media_len, size, offset, &mut buf, &cache, &decode, window,
-                    )
-                    .unwrap_err();
-                    let one_by_one = read_one_by_one(size, offset, len, &decode).unwrap_err();
-                    assert_eq!(err.to_string(), one_by_one.to_string());
-                    assert!(
-                        err.to_string().contains(&format!("chunk {first_bad} ")),
-                        "{err}"
-                    );
-                    // The chunks before the bad one are cached, as a read one chunk at a time
-                    // left them; the bad one and those after it are not.
-                    let cache = cache.lock().expect("poisoned");
-                    let first = offset / size as u64;
-                    assert!((first..first_bad).all(|i| cache.contains(&i)));
-                    assert!(!cache.iter().any(|(&i, _)| i >= first_bad));
-                }
+        for window in [3, WINDOW_CHUNKS] {
+            for (offset, len, first_bad) in
+                [(0, 6400, 40), (41 * 64, 2000, 70), (39 * 64 + 10, 100, 40)]
+            {
+                let cache = new_cache(256);
+                let chunks = test_chunks(media_len, size, &cache, &decode, window);
+                let err = chunks.read(offset, &mut vec![0u8; len]).unwrap_err();
+                let one_by_one = read_one_by_one(size, offset, len, &decode).unwrap_err();
+                assert_eq!(err.to_string(), one_by_one.to_string());
+                assert!(
+                    err.to_string().contains(&format!("chunk {first_bad} ")),
+                    "{err}"
+                );
+                // The chunks before the bad one are cached; the bad one and those after it
+                // are not.
+                let cache = cache.lock().expect("poisoned");
+                let first = offset / size as u64;
+                assert!((first..first_bad).all(|i| cache.contains(&i)));
+                assert!(!cache.iter().any(|(&i, _)| i >= first_bad));
             }
-        });
+        }
+    }
+
+    #[test]
+    fn test_verify_fails_with_the_first_corrupt_chunk() {
+        let size = 64usize;
+        let media_len = size as u64 * 100 - 5;
+        let decoded = AtomicU64::new(0);
+        let count = counting(&decoded);
+        let cache = new_cache(8);
+        for window in [3, 7, WINDOW_CHUNKS] {
+            decoded.store(0, Ordering::Relaxed);
+            test_chunks(media_len, size, &cache, &count, window)
+                .verify()
+                .expect("every chunk decodes");
+            assert_eq!(decoded.load(Ordering::Relaxed), 100);
+        }
+        assert_eq!(cache.lock().expect("poisoned").len(), 0);
+
+        let decode = |i: u64| {
+            if i == 40 || i == 70 {
+                Err(Error::Corrupt(format!("chunk {i} is corrupt")))
+            } else {
+                test_chunk(i)
+            }
+        };
+        for window in [3, WINDOW_CHUNKS] {
+            let err = test_chunks(media_len, size, &cache, &decode, window)
+                .verify()
+                .unwrap_err();
+            let first = read_one_by_one(size, 0, media_len as usize, &decode).unwrap_err();
+            assert_eq!(err.to_string(), first.to_string());
+            assert!(err.to_string().contains("chunk 40 "), "{err}");
+        }
     }
 
     #[test]
@@ -4592,13 +4732,13 @@ mod tests {
         let size = 64usize;
         let media_len = size as u64 * 10 - 7;
         let cache = new_cache(256);
-        let decode = |i: u64| Ok(test_chunk(i));
+        let chunks = test_chunks(media_len, size, &cache, &test_chunk, WINDOW_CHUNKS);
         let read = |offset: u64, len: usize| {
             let mut buf = vec![0u8; len];
-            read_chunks(media_len, size, offset, &mut buf, &cache, &decode).map(|()| buf)
+            chunks.read(offset, &mut buf).map(|()| buf)
         };
         assert_eq!(read(media_len, 0)?, Vec::<u8>::new());
-        assert_eq!(read(u64::MAX, 0).map(|b| b.len()).ok(), None);
+        assert!(read(u64::MAX, 0).is_err());
         for (offset, len) in [(media_len, 1), (media_len - 10, 11), (u64::MAX - 2, 8)] {
             let err = read(offset, len).unwrap_err();
             assert!(
@@ -4607,54 +4747,75 @@ mod tests {
             );
         }
         // The whole media, up to its last byte.
-        let all = on_four_threads(|| read(0, media_len as usize))?;
-        assert_eq!(all, read_one_by_one(size, 0, media_len as usize, &decode)?);
-        Ok(())
-    }
-
-    /// Media of `u64::MAX` bytes: a read that would end past it is an EOF, not an overflow,
-    /// and a read that ends exactly at it reads.
-    #[test]
-    fn test_read_past_u64_max_is_an_eof() -> Result<()> {
-        let size = 1usize << 40;
-        let cache = new_cache(4);
-        let decode = |i: u64| Ok(test_chunk(i));
-        let mut buf = [0u8; 8];
-        let err = read_chunks(u64::MAX, size, u64::MAX - 2, &mut buf, &cache, &decode).unwrap_err();
-        assert!(
-            matches!(&err, Error::Io(e) if e.kind() == io::ErrorKind::UnexpectedEof),
-            "{err:?}"
+        let all = read(0, media_len as usize)?;
+        assert_eq!(
+            all,
+            read_one_by_one(size, 0, media_len as usize, &test_chunk)?
         );
-        read_chunks(u64::MAX, size, u64::MAX - 8, &mut buf, &cache, &decode)?;
-        let last_chunk = (u64::MAX - 1) / size as u64;
-        assert_eq!(buf, read_one_by_one(size, u64::MAX - 8, 8, &decode)?[..]);
-        assert!(cache.lock().expect("poisoned").contains(&last_chunk));
         Ok(())
     }
 
-    /// With chunks of 1 byte, a 16 MiB read goes [`WINDOW_CHUNKS`] chunks at a time, not 16
-    /// million: a window never holds more than that many decoded chunks.
+    #[test]
+    fn test_window_size() {
+        assert_eq!(window_chunks(1), WINDOW_CHUNKS);
+        assert_eq!(window_chunks(32 * 1024), 512);
+        assert_eq!(window_chunks(64 * 1024 * 1024), 1);
+        assert_eq!(window_chunks(usize::MAX), 1);
+    }
+
+    /// With chunks of 1 byte, a read proceeds [`WINDOW_CHUNKS`] chunks at a time: no chunk is
+    /// decoded before every chunk of the windows before its own is.
     #[test]
     fn test_a_read_of_tiny_chunks_goes_a_bounded_window_at_a_time() -> Result<()> {
-        let window_of =
-            |chunk_size: usize| ((WINDOW_BYTES / chunk_size.max(1)) as u64).clamp(1, WINDOW_CHUNKS);
-        assert_eq!(window_of(1), WINDOW_CHUNKS);
-        assert_eq!(window_of(32 * 1024), 512);
-        assert_eq!(window_of(usize::MAX), 1);
-
-        // Count the chunks decoded and not yet copied: at most one window's worth.
-        let size = 1usize;
-        let len = 3 * WINDOW_CHUNKS as usize + 5;
-        let decoded = std::sync::atomic::AtomicU64::new(0);
+        let len = 3 * WINDOW_CHUNKS + 5;
+        let decoded = AtomicU64::new(0);
+        let latest_window = Mutex::new(0usize);
         let decode = |i: u64| {
-            decoded.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            Ok(Chunk::Pattern([i as u8; 8]))
+            decoded.fetch_add(1, Ordering::Relaxed);
+            let window = i as usize / WINDOW_CHUNKS;
+            let mut latest = latest_window.lock().expect("poisoned");
+            assert!(window >= *latest, "chunk {i} after window {latest}");
+            *latest = window;
+            Ok(Decoded::Pattern([i as u8; 8]))
         };
-        let cache = new_cache(chunk_cache_capacity(size).get());
+        let cache = new_cache(chunk_cache_capacity(1).get());
         let mut buf = vec![0u8; len];
-        on_four_threads(|| read_chunks(len as u64, size, 0, &mut buf, &cache, &decode))?;
+        let chunks = Chunks {
+            threads: Some(4),
+            ..Chunks::new(len as u64, 1, &cache, &decode)
+        };
+        assert_eq!(chunks.window_chunks, WINDOW_CHUNKS);
+        chunks.read(0, &mut buf)?;
         assert!(buf.iter().enumerate().all(|(i, &b)| b == i as u8));
         assert_eq!(decoded.into_inner(), len as u64);
+        Ok(())
+    }
+
+    /// A window goes parallel by the bytes it must decode: 4 chunks of 512 bytes decode on the
+    /// calling thread, 3 chunks of 1 MiB on several.
+    #[test]
+    fn test_a_window_goes_parallel_by_the_bytes_to_decode() -> Result<()> {
+        for (size, chunks_read, parallel) in [(512usize, 4usize, false), (1 << 20, 3, true)] {
+            let threads = Mutex::new(std::collections::HashSet::new());
+            let decode = |i: u64| {
+                threads
+                    .lock()
+                    .expect("poisoned")
+                    .insert(std::thread::current().id());
+                test_chunk(i)
+            };
+            let cache = new_cache(256);
+            let chunks = Chunks {
+                threads: Some(4),
+                ..Chunks::new(size as u64 * 8, size, &cache, &decode)
+            };
+            chunks.read(0, &mut vec![0u8; size * chunks_read])?;
+            let threads = threads.into_inner().expect("poisoned");
+            assert_eq!(threads.len() > 1, parallel, "chunks of {size}");
+            if !parallel {
+                assert!(threads.contains(&std::thread::current().id()));
+            }
+        }
         Ok(())
     }
 
@@ -4664,59 +4825,45 @@ mod tests {
     fn test_sequential_unaligned_reads_decode_each_chunk_once() -> Result<()> {
         let size = 64usize;
         let media_len = size as u64 * 100;
-        let decoded = std::sync::atomic::AtomicU64::new(0);
-        let decode = |i: u64| {
-            decoded.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            Ok(test_chunk(i))
-        };
-        on_four_threads(|| -> Result<()> {
-            for (window, read_len) in [(16, 1000usize), (16, 30 * size + 7), (3, 200)] {
-                decoded.store(0, std::sync::atomic::Ordering::Relaxed);
-                let cache = new_cache(8);
-                let mut offset = 10u64;
-                while offset < media_len {
-                    let len = read_len.min((media_len - offset) as usize);
-                    let mut buf = vec![0u8; len];
-                    read_chunks_in_windows(
-                        media_len, size, offset, &mut buf, &cache, &decode, window,
-                    )?;
-                    assert_eq!(
-                        buf,
-                        read_one_by_one(size, offset, len, &|i| Ok(test_chunk(i)))?
-                    );
-                    offset += len as u64;
-                }
-                assert_eq!(
-                    decoded.load(std::sync::atomic::Ordering::Relaxed),
-                    100,
-                    "window {window}, reads of {read_len}"
-                );
+        let decoded = AtomicU64::new(0);
+        let decode = counting(&decoded);
+        for (window, read_len) in [(16, 1000usize), (16, 30 * size + 7), (3, 200)] {
+            decoded.store(0, Ordering::Relaxed);
+            let cache = new_cache(8);
+            let chunks = test_chunks(media_len, size, &cache, &decode, window);
+            let mut offset = 10u64;
+            while offset < media_len {
+                let len = read_len.min((media_len - offset) as usize);
+                let mut buf = vec![0u8; len];
+                chunks.read(offset, &mut buf)?;
+                assert_eq!(buf, read_one_by_one(size, offset, len, &test_chunk)?);
+                offset += len as u64;
             }
-            Ok(())
-        })
+            assert_eq!(
+                decoded.load(Ordering::Relaxed),
+                100,
+                "window {window}, reads of {read_len}"
+            );
+        }
+        Ok(())
     }
 
     /// A read of chunks that are all cached decodes none of them.
     #[test]
     fn test_a_read_of_cached_chunks_decodes_none() -> Result<()> {
         let size = 64usize;
-        let media_len = size as u64 * 100;
-        let decoded = std::sync::atomic::AtomicU64::new(0);
-        let decode = |i: u64| {
-            decoded.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            Ok(test_chunk(i))
-        };
+        let decoded = AtomicU64::new(0);
+        let decode = counting(&decoded);
         let cache = new_cache(256);
-        on_four_threads(|| -> Result<()> {
-            let mut buf = vec![0u8; 20 * size + 3];
-            read_chunks(media_len, size, 30, &mut buf, &cache, &decode)?;
-            assert_eq!(decoded.swap(0, std::sync::atomic::Ordering::Relaxed), 21);
-            for _ in 0..3 {
-                read_chunks(media_len, size, 30, &mut buf, &cache, &decode)?;
-            }
-            assert_eq!(decoded.load(std::sync::atomic::Ordering::Relaxed), 0);
-            Ok(())
-        })
+        let chunks = test_chunks(size as u64 * 100, size, &cache, &decode, WINDOW_CHUNKS);
+        let mut buf = vec![0u8; 20 * size + 3];
+        chunks.read(30, &mut buf)?;
+        assert_eq!(decoded.swap(0, Ordering::Relaxed), 21);
+        for _ in 0..3 {
+            chunks.read(30, &mut buf)?;
+        }
+        assert_eq!(decoded.load(Ordering::Relaxed), 0);
+        Ok(())
     }
 
     /// Where chunk `chunk_index` of `reader` is stored: its segment file and byte range.
@@ -4744,26 +4891,21 @@ mod tests {
             crate::writer::EwfWriterOptions::new(crate::writer::Ewf1Format::E01, data.len() as u64);
         opts.sectors_per_chunk = 8;
         let mut w = crate::writer::EwfWriter::create(&e01, opts)?;
-        let mut written = 0;
-        while written < data.len() {
-            written += w.write(&data[written..])?;
-        }
+        w.write_all(data)?;
         w.finish()?;
 
         let ex01 = dir.join("image.Ex01");
         let mut opts = crate::writer::Ewf2WriterOptions::new(data.len() as u64);
         opts.sectors_per_chunk = 8;
         let mut w = crate::writer::Ewf2Writer::create(&ex01, opts)?;
-        let mut written = 0;
-        while written < data.len() {
-            written += w.write(&data[written..])?;
-        }
+        w.write_all(data)?;
         w.finish()?;
         Ok(vec![e01, ex01])
     }
 
-    /// The real readers, compressed chunks read on 4 threads in one call: the same bytes as
-    /// reads of one chunk at a time, and with a chunk damaged inside the file, the same error.
+    /// The real readers, compressed chunks read in one call: the same bytes as reads of one
+    /// chunk at a time, and with a chunk damaged inside the file, the same error, from a read
+    /// and from `verify`.
     #[test]
     fn test_one_read_of_a_compressed_image_matches_reads_of_one_chunk() -> Result<()> {
         let chunk_size = 4096usize;
@@ -4783,11 +4925,12 @@ mod tests {
             };
             let whole = |reader: &EwfReader| -> Result<Vec<u8>> {
                 let mut out = vec![0u8; data.len()];
-                on_four_threads(|| reader.read_exact_at(0, &mut out))?;
+                reader.read_exact_at(0, &mut out)?;
                 Ok(out)
             };
             assert_eq!(whole(&EwfReader::open(&path)?)?, data, "{path:?}");
             assert_eq!(one_by_one(&EwfReader::open(&path)?)?, data, "{path:?}");
+            EwfReader::open(&path)?.verify(VerifyOptions::default())?;
 
             // Damage the stored bytes of chunk 37 in the middle.
             let bad = 37u64;
@@ -4812,15 +4955,32 @@ mod tests {
             assert_eq!(err.to_string(), single.to_string(), "{path:?}");
             let err = one_by_one(&reader).unwrap_err();
             assert_eq!(err.to_string(), single.to_string(), "{path:?}");
+            let err = EwfReader::open(&path)?
+                .verify(VerifyOptions::default())
+                .unwrap_err();
+            assert_eq!(err.to_string(), single.to_string(), "{path:?}");
             // The chunks around it still read.
             let mut around = vec![0u8; 2 * chunk_size];
-            on_four_threads(|| reader.read_exact_at((bad - 2) * chunk_size as u64, &mut around))?;
+            reader.read_exact_at((bad - 2) * chunk_size as u64, &mut around)?;
             assert_eq!(
                 around,
                 data[(bad as usize - 2) * chunk_size..bad as usize * chunk_size]
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn test_pattern_copy_matches_the_pattern_at_every_offset() {
+        let pattern = [10u8, 11, 12, 13, 14, 15, 16, 17];
+        for within in [0usize, 1, 7, 8, 13, (1 << 40) + 3] {
+            for len in [0usize, 1, 7, 8, 9, 31] {
+                let mut buf = vec![0xAAu8; len];
+                copy_pattern(&pattern, within, &mut buf);
+                let expected: Vec<u8> = (0..len).map(|i| pattern[(within + i) % 8]).collect();
+                assert_eq!(buf, expected, "within {within}, len {len}");
+            }
+        }
     }
 
     #[test]

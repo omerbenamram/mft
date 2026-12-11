@@ -35,9 +35,6 @@ impl ReadAt for EwfImage {
         self.inner.len()
     }
 
-    /// Reads as [`ewf::EwfReader::read_exact_at`] does: a long read decodes its chunks on
-    /// rayon's global thread pool. On a rayon thread, do not hold a lock across it that a rayon
-    /// job may take.
     fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
         self.inner
             .read_exact_at(offset, buf)
