@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - The workspace's `ewf` crate fails a read that would end past byte `u64::MAX` of the media with `UnexpectedEof`, instead of returning bytes from the wrong place. A crafted Ex01 can claim media of exactly `u64::MAX` bytes.
+- The workspace's `ewf` crate refuses a chunk whose table entry claims more stored bytes than a chunk of the image's chunk size can need (the chunk size, plus 1/64 of it, plus 1024 bytes), before it allocates a buffer for them. A crafted image could claim gigabytes for each chunk. No image written by libewf or EnCase that the tests read comes within a kilobyte of that bound.
 
 ## [0.11.0] - 2026-12-05
 
