@@ -821,10 +821,11 @@ impl FileSystem {
                 ),
             });
         }
-        let runs = join_extent_runs(&extents)?;
+        // Opening either kind of stream joins the runs, rejecting overlaps
+        // and overflowing lengths before we count gaps between extents.
+        let sizes = stream_sizes(&extents)?;
+        let reader = zero_past_valid_data(self.open_stream(&extents, sizes.file)?, sizes.valid);
 
-        // The holes that joining put between extents are VCNs no record maps. Joining rejected
-        // overlapping extents and run lengths that overflow.
         let mut missing_clusters = 0u64;
         let mut next_vcn = 0u64;
         for extent in &extents {
@@ -837,11 +838,9 @@ impl FileSystem {
         missing_clusters =
             missing_clusters.saturating_add(stated_clusters.saturating_sub(next_vcn));
 
-        let sizes = stream_sizes(&extents)?;
-        let reader = zero_past_valid_data(self.open_stream(&extents, sizes.file)?, sizes.valid);
         Ok(RecordsStream {
             reader,
-            runs,
+            end_vcn: next_vcn,
             missing_clusters,
         })
     }
@@ -1698,9 +1697,8 @@ mod path_resolution_tests {
 pub struct RecordsStream {
     /// The stream's bytes, of its stated file size.
     pub reader: Arc<dyn ReadAt>,
-    /// The data runs of every extent, joined in VCN order from VCN 0. A hole between two
-    /// extents is a sparse run.
-    pub runs: Vec<DataRun>,
+    /// The first VCN past the last extent, including any gaps before that extent.
+    pub end_vcn: u64,
     /// Clusters of the stream that none of the given records maps: holes between extents, and
     /// what the allocated size covers past the last one. They read as zeros.
     pub missing_clusters: u64,

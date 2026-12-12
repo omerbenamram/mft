@@ -282,6 +282,7 @@ fn volume_scan_incomplete(volumes: &[VolumeReport], notes: &[PartitionTableNote]
             note.problem,
             PartitionTableProblem::FirstSectorUnreadable
                 | PartitionTableProblem::GptUnreadable
+                | PartitionTableProblem::InvalidBootIndicator
                 | PartitionTableProblem::ProtectiveMbrWithoutGpt
                 | PartitionTableProblem::ExtendedChainLoops
                 | PartitionTableProblem::ExtendedBootRecordUnreadable

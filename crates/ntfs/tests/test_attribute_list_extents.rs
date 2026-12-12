@@ -356,7 +356,7 @@ fn stream_from_the_base_and_every_extension_record_is_the_whole_file() {
 
     assert_eq!(read_all(stream.reader.as_ref()), content);
     assert_eq!(stream.missing_clusters, 0);
-    assert_eq!(stream.runs.len(), 2);
+    assert_eq!(stream.end_vcn, 8);
 }
 
 #[test]
@@ -372,6 +372,7 @@ fn stream_from_records_reads_zeros_where_a_left_out_extension_mapped() {
     assert_eq!(read[..4 * CLUSTER_SIZE], content[..4 * CLUSTER_SIZE]);
     assert!(read[4 * CLUSTER_SIZE..].iter().all(|&b| b == 0));
     assert_eq!(stream.missing_clusters, 4);
+    assert_eq!(stream.end_vcn, 4);
 }
 
 #[test]

@@ -98,8 +98,10 @@ pub enum PartitionTableProblem {
     /// The image starts with neither an NTFS boot sector nor an MBR, and holds no GPT: no
     /// volume is looked for, and the image is carved only.
     NoVolumeOrPartitionTable,
-    /// A GPT signature survived but neither copy was usable and there was no MBR.
+    /// A GPT signature survived but neither copy nor the MBR could locate partitions.
     GptUnreadable,
+    /// An otherwise populated partition entry has an invalid boot indicator.
+    InvalidBootIndicator,
     /// The MBR is the protective MBR of a GPT, but no GPT could be read: the MBR's own entries
     /// are used.
     ProtectiveMbrWithoutGpt,
@@ -178,9 +180,12 @@ impl fmt::Display for PartitionTableProblem {
             Self::NoVolumeOrPartitionTable => {
                 f.write_str("no NTFS boot sector at the start of the image, and no partition table")
             }
-            Self::GptUnreadable => f.write_str(
-                "neither GPT copy could be read and there is no MBR to locate partitions",
-            ),
+            Self::GptUnreadable => {
+                f.write_str("neither GPT copy could be read and the MBR cannot locate partitions")
+            }
+            Self::InvalidBootIndicator => {
+                f.write_str("skipped a partition entry with an invalid boot indicator")
+            }
             Self::ProtectiveMbrWithoutGpt => f.write_str(
                 "the MBR is a GPT's protective MBR, but no GPT could be read; its entries are used",
             ),
@@ -312,7 +317,14 @@ pub(crate) fn find(image: &dyn ReadAt) -> Found {
         return found;
     }
 
-    let entries = (sector0[510..512] == [0x55, 0xaa]).then(|| mbr_entries(&sector0));
+    // Boot sectors for other file systems may also end in 55 AA.
+    let entries = (sector0[510..512] == [0x55, 0xaa])
+        .then(|| mbr_entries(&sector0))
+        .filter(|entries| {
+            entries
+                .iter()
+                .any(|e| !e.is_empty() || e.partition_type == 0xee)
+        });
     let protective = entries.iter().flatten().any(|e| e.partition_type == 0xee);
     let valid_gpt = gpt(image, &mut found);
     if valid_gpt {
@@ -336,6 +348,12 @@ pub(crate) fn find(image: &dyn ReadAt) -> Found {
     };
 
     for (index, entry) in entries.iter().enumerate() {
+        if entry.invalid_boot {
+            found.note(
+                446 + index as u64 * 16,
+                PartitionTableProblem::InvalidBootIndicator,
+            );
+        }
         if entry.is_empty() || entry.partition_type == 0xee {
             continue;
         }
@@ -362,6 +380,7 @@ pub(crate) fn find(image: &dyn ReadAt) -> Found {
 
 #[derive(Debug, Clone, Copy)]
 struct MbrEntry {
+    invalid_boot: bool,
     partition_type: u8,
     start_lba: u64,
     sectors: u64,
@@ -376,12 +395,13 @@ impl MbrEntry {
 fn mbr_entries(sector: &[u8; 512]) -> [MbrEntry; 4] {
     std::array::from_fn(|i| {
         let e = &sector[446 + i * 16..446 + (i + 1) * 16];
-        // Other boot sectors end in 55 AA too. Ignore a slot with an invalid
-        // boot indicator without discarding its intact neighbours.
+        let sectors = u32::from_le_bytes([e[12], e[13], e[14], e[15]]);
+        let valid = matches!(e[0], 0 | 0x80);
         MbrEntry {
-            partition_type: if matches!(e[0], 0 | 0x80) { e[4] } else { 0 },
+            invalid_boot: !valid && e[4] != 0 && sectors != 0,
+            partition_type: if valid { e[4] } else { 0 },
             start_lba: u64::from(u32::from_le_bytes([e[8], e[9], e[10], e[11]])),
-            sectors: u64::from(u32::from_le_bytes([e[12], e[13], e[14], e[15]])),
+            sectors: u64::from(sectors),
         }
     })
 }
@@ -411,6 +431,14 @@ fn logical_partitions(image: &dyn ReadAt, base: u64, found: &mut Found) {
             return;
         }
         let [logical, next, ..] = mbr_entries(&sector);
+        for (i, entry) in [logical, next].iter().enumerate() {
+            if entry.invalid_boot {
+                found.note(
+                    ebr + 446 + i as u64 * 16,
+                    PartitionTableProblem::InvalidBootIndicator,
+                );
+            }
+        }
         if !logical.is_empty()
             && let Some(offset) = logical
                 .start_lba
@@ -687,6 +715,7 @@ mod tests {
         disk[510..512].copy_from_slice(&[0x55, 0xaa]);
         let found = find(&MemImage(disk.clone()));
         assert!(found.candidates.is_empty());
+        assert!(!crate::volume_scan_incomplete(&[], &found.notes));
 
         // A damaged entry also need not hide an intact neighbouring one.
         disk[446] = 0x80;
@@ -695,6 +724,22 @@ mod tests {
         let found = find(&MemImage(disk));
         assert_eq!(found.candidates.len(), 1);
         assert_eq!(found.candidates[0].offset, 4 * 512);
+        assert!(crate::volume_scan_incomplete(&[], &found.notes));
+    }
+
+    #[test]
+    fn a_damaged_ebr_link_does_not_silently_end_the_scan() {
+        let mut disk = vec![0; 64 * 512];
+        mbr_entry(&mut disk, 0, 0x05, 16, 40);
+        disk[510..512].copy_from_slice(&[0x55, 0xaa]);
+        let ebr = &mut disk[16 * 512..17 * 512];
+        mbr_entry(ebr, 0, 0x07, 2, 4);
+        mbr_entry(ebr, 1, 0x05, 8, 8);
+        ebr[446 + 16] = 1;
+        ebr[510..512].copy_from_slice(&[0x55, 0xaa]);
+        let found = find(&MemImage(disk));
+        assert_eq!(found.candidates.len(), 1);
+        assert!(crate::volume_scan_incomplete(&[], &found.notes));
     }
 
     #[test]
@@ -891,8 +936,13 @@ mod tests {
         assert!(!scan(disk.clone()), "the backup is still readable");
         disk.truncate(disk.len() - 512);
         assert!(
-            scan(disk),
+            scan(disk.clone()),
             "the signature survived but neither GPT can be read"
+        );
+        disk[510..512].copy_from_slice(&[0x55, 0xaa]);
+        assert!(
+            scan(disk),
+            "the MBR signature alone cannot locate partitions"
         );
         assert!(
             !scan(vec![0; 128 * 512]),

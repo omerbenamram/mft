@@ -19,14 +19,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Recovery bounds file reads to the volume, partition and image. It gives allocated files
   priority over deleted ones, checks deleted runs against the allocation bitmap and counts
   fragments in file order even when a stream cannot open. An incomplete map leaves carved
-  location counts unknown. A damaged GPT with no backup or MBR, or an MFT record marked
-  `BAAD`, makes recovery incomplete. Invalid MBR boot indicators no longer create bogus
-  partitions. The report puts `reason` and `fault` directly on the affected entries.
+  location counts unknown. A damaged GPT with no backup or usable MBR, an invalid
+  boot indicator on a populated entry in a recognized partition table, or an MFT
+  record marked `BAAD` makes recovery incomplete. The report puts `reason` and `fault`
+  directly on the affected entries.
   Output replacement requires `--overwrite` and protects the image and its hard links.
 - `forensic-image` adds `ReadAtCursor` for `Read + Seek` access and implements `ReadAt`
   for `Arc<T>`. The `ntfs` crate adds `FileSystem::open_data_stream_from_records` to open a
   deleted stream from known extents. Unmapped clusters read as zeros and are counted in
-  `RecordsStream::missing_clusters`.
+  `RecordsStream::missing_clusters`. `end_vcn` marks the end of the last known extent.
 
 ### Changed
 - The `ewf` crate decodes E01, S01 and Ex01 chunks in parallel for long reads and

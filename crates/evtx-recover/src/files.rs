@@ -253,11 +253,9 @@ pub(crate) fn scan(
                 return Err(err);
             }
             let stream = fs.open_data_stream_from_records(&[base], "")?;
-            let clusters = stream
-                .runs
-                .iter()
-                .fold(0u64, |n, run| n.saturating_add(run.lcn_length));
-            let bytes = clusters.saturating_mul(u64::from(volume.header.cluster_size));
+            let bytes = stream
+                .end_vcn
+                .saturating_mul(u64::from(volume.header.cluster_size));
             capacity = capacity.min(bytes / entry_size);
             warn!(
                 "volume {volume_index}: cannot open the full $MFT ({err}). Scanning only the runs in record 0"
@@ -535,7 +533,7 @@ impl DataLayout {
     /// The layout that `records`, a base record and its extension records, give.
     fn of(records: &[MftEntry]) -> Self {
         let mut layout = DataLayout::default();
-        let mut extensions = Vec::new();
+        let mut extents = Vec::new();
         for record in records {
             for attr in record
                 .iter_attributes_matching(Some(vec![MftAttributeType::DATA]))
@@ -558,12 +556,7 @@ impl DataLayout {
                             layout.sparse = flags.contains(AttributeDataFlags::SPARSE);
                         }
                         if let Some(runs) = attr.data.as_data_runs() {
-                            let ranges = lcn_ranges(&runs.data_runs);
-                            if nr.vnc_first == 0 {
-                                layout.runs.extend(ranges);
-                            } else {
-                                extensions.push((nr.vnc_first, ranges));
-                            }
+                            extents.push((nr.vnc_first, lcn_ranges(&runs.data_runs)));
                         }
                     }
                 }
@@ -571,8 +564,8 @@ impl DataLayout {
         }
         // Match the stream's file order even if the stream cannot be opened.
         // Holes carry no physical clusters and never appear in these ranges.
-        extensions.sort_by_key(|(vcn, _)| *vcn);
-        for (_, ranges) in extensions {
+        extents.sort_by_key(|(vcn, _)| *vcn);
+        for (_, ranges) in extents {
             layout.runs.extend(ranges);
         }
         layout

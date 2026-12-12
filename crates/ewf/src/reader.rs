@@ -3947,9 +3947,6 @@ mod tests {
         Ok(())
     }
 
-    /// A chunk whose table entry claims far more stored bytes than a chunk can need is refused
-    /// before those bytes are read: in an E01, where the one chunk of a table ends where its
-    /// sectors section ends, 64 KiB past its data; and in an Ex01, whose entry says 64 KiB.
     #[cfg(target_pointer_width = "64")]
     #[test]
     fn stored_size_limit_cannot_wrap_for_large_sector_geometry() {
@@ -3958,6 +3955,9 @@ mod tests {
         check_stored_chunk_len(0, 512, size).unwrap();
     }
 
+    /// A chunk whose table entry claims far more stored bytes than a chunk can need is refused
+    /// before those bytes are read: in an E01, where the one chunk of a table ends where its
+    /// sectors section ends, 64 KiB past its data; and in an Ex01, whose entry says 64 KiB.
     #[test]
     fn test_a_chunk_stored_in_more_than_a_chunk_can_need_is_refused() -> Result<()> {
         let dir = tempfile::tempdir()?;
