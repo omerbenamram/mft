@@ -37,8 +37,8 @@ pub struct FileReport {
     pub size: u64,
     /// How NTFS stores its data.
     pub storage: Storage,
-    /// How many runs of clusters its data is in: more than 1 for a fragmented file. Runs that
-    /// follow each other on the volume count as one.
+    /// How many fragments hold the file's stored clusters in file order. Two successive runs
+    /// count as one only when the second starts immediately after the first on the volume.
     pub fragments: u64,
     /// How many clusters its data runs map to the volume.
     pub clusters: u64,
@@ -579,17 +579,9 @@ impl DataLayout {
     }
 
     fn fragments(&self) -> u64 {
-        let mut sorted: Vec<_> = self.runs.iter().collect();
-        sorted.sort_by_key(|r| r.start);
-        let mut fragments = 0u64;
-        let mut end = None;
-        for run in sorted {
-            if end != Some(run.start) {
-                fragments += 1;
-            }
-            end = Some(run.end);
-        }
-        fragments
+        self.runs
+            .chunk_by(|left, right| left.end == right.start)
+            .count() as u64
     }
 
     fn clusters(&self) -> u64 {
@@ -1096,6 +1088,15 @@ mod tests {
         };
         assert_eq!(layout.fragments(), 3);
         assert_eq!(layout.clusters(), 7);
+    }
+
+    #[test]
+    fn adjacent_runs_in_reverse_file_order_are_two_fragments() {
+        let layout = DataLayout {
+            runs: vec![20..22, 10..20],
+            ..Default::default()
+        };
+        assert_eq!(layout.fragments(), 2);
     }
 
     struct Mem(Vec<u8>);
