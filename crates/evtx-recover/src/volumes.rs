@@ -6,6 +6,7 @@ use std::fmt;
 
 use forensic_image::ReadAt;
 use log::debug;
+use ntfs::ntfs::VolumeHeader;
 use serde::Serialize;
 
 /// The sector size that MBR partition entries count in. A disk with 4 KiB sectors is looked
@@ -69,7 +70,8 @@ pub(crate) struct Candidate {
 /// What the boot sector of a candidate says it is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Content {
-    Ntfs,
+    /// The size from the boot sector when it parses. Volume::open diagnoses invalid headers.
+    Ntfs(Option<u64>),
     BitLocker,
     /// Not NTFS: another file system, or nothing.
     Other,
@@ -261,7 +263,11 @@ fn read_sector(image: &dyn ReadAt, offset: u64) -> Option<[u8; 512]> {
 
 fn content_of(sector: &[u8; 512]) -> Content {
     match &sector[3..11] {
-        oem if oem == NTFS_OEM_ID => Content::Ntfs,
+        oem if oem == NTFS_OEM_ID => Content::Ntfs(
+            VolumeHeader::from_boot_sector(sector, 0)
+                .ok()
+                .map(|header| header.volume_size_bytes()),
+        ),
         oem if oem == BITLOCKER_OEM_ID => Content::BitLocker,
         _ => Content::Other,
     }
@@ -288,8 +294,13 @@ pub(crate) fn find(image: &dyn ReadAt) -> Found {
 
     // A boot sector at offset 0 is a volume, not an MBR, though it ends in 55 AA too.
     let content = content_of(&sector0);
-    if matches!(content, Content::Ntfs | Content::BitLocker) {
-        found.add(image, VolumeLocation::WholeImage, 0, None);
+    if matches!(content, Content::Ntfs(_) | Content::BitLocker) {
+        found.candidates.push(Candidate {
+            location: VolumeLocation::WholeImage,
+            offset: 0,
+            size: None,
+            content,
+        });
         return found;
     }
 
@@ -662,7 +673,7 @@ mod tests {
         let found = find(&Mem(disk));
         assert_eq!(found.candidates.len(), 1);
         assert_eq!(found.candidates[0].location, VolumeLocation::WholeImage);
-        assert_eq!(found.candidates[0].content, Content::Ntfs);
+        assert_eq!(found.candidates[0].content, Content::Ntfs(None));
     }
 
     #[test]
@@ -696,7 +707,7 @@ mod tests {
         assert_eq!(
             got,
             vec![
-                (4, Content::Ntfs),
+                (4, Content::Ntfs(None)),
                 (18, Content::BitLocker),
                 (26, Content::Other)
             ]
@@ -758,7 +769,7 @@ mod tests {
             let c = &found.candidates[0];
             assert_eq!(
                 (c.offset, c.size, c.content),
-                (40 * 512, Some(8 * 512), Content::Ntfs)
+                (40 * 512, Some(8 * 512), Content::Ntfs(None))
             );
             assert_eq!(
                 c.location,
@@ -794,7 +805,7 @@ mod tests {
                     name: "data".into()
                 },
                 40 * 512,
-                Content::Ntfs
+                Content::Ntfs(None)
             )]
         );
     }

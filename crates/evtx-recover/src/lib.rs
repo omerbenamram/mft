@@ -387,9 +387,21 @@ fn run(image: Arc<dyn ReadAt>, dir: &OutputDir, options: &RecoverOptions) -> Res
     for candidate in found.candidates {
         let index = volume_reports.len();
         let status = match candidate.content {
-            volumes::Content::Ntfs => {
+            volumes::Content::Ntfs(volume_size) => {
+                // Keep the original image offsets for locating carved records. NTFS may
+                // read only as far as the partition, volume and actual image all allow.
+                let size = candidate
+                    .size
+                    .into_iter()
+                    .chain(volume_size)
+                    .min()
+                    .unwrap_or(image.len());
+                let bounded = files::FilePrefix {
+                    stream: Arc::clone(&image),
+                    len: image.len().min(candidate.offset.saturating_add(size)),
+                };
                 let max_files = options.max_files.saturating_sub(found_files.len());
-                match Volume::open(Arc::clone(&image), candidate.offset)
+                match Volume::open(Arc::new(bounded), candidate.offset)
                     .and_then(|volume| files::scan(index, &volume, max_files))
                 {
                     Ok(scan) => {

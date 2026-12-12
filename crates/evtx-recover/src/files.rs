@@ -42,8 +42,8 @@ pub struct FileReport {
     pub fragments: u64,
     /// How many clusters its data runs map to the volume.
     pub clusters: u64,
-    /// How many of those clusters lie past the end of the volume, which the boot sector gives:
-    /// they read as nothing. Not 0 only for a damaged or crafted MFT record.
+    /// How many of those clusters lie beyond the volume, its partition or the image.
+    /// Recovery cannot read these clusters through NTFS.
     pub clusters_past_volume_end: u64,
     /// How many clusters of its data no MFT record that still belongs to it maps: the
     /// extension record that mapped them was reused by another file, or can't be read. They
@@ -191,7 +191,7 @@ impl std::fmt::Display for NotRead {
     }
 }
 
-/// The readable prefix of a stream, limited by the mapped records or the file budget.
+/// The readable prefix of a stream, limited by the volume boundary, mapped records or file budget.
 pub(crate) struct FilePrefix {
     pub stream: Arc<dyn ReadAt>,
     pub len: u64,
@@ -455,7 +455,7 @@ fn read_file(
     };
 
     let cluster_size = u64::from(volume.header.cluster_size);
-    let volume_clusters = volume.header.volume_size_bytes() / cluster_size.max(1);
+    let volume_clusters = readable_clusters(volume);
     let clusters_past_volume_end = layout.runs.iter().fold(0u64, |n, run| {
         n.saturating_add(run.end - run.start.max(volume_clusters).min(run.end))
     });
@@ -463,10 +463,12 @@ fn read_file(
         .runs
         .iter()
         .filter_map(|run| {
-            let start = run.start.checked_mul(cluster_size)?;
-            let end = run.end.checked_mul(cluster_size)?;
+            let end = run.end.min(volume_clusters);
+            if run.start >= end {
+                return None;
+            }
             let base = volume.volume_offset();
-            Some(base.checked_add(start)?..base.checked_add(end)?)
+            Some(base + run.start * cluster_size..base + end * cluster_size)
         })
         .collect();
 
@@ -492,6 +494,12 @@ fn read_file(
         stream,
         extents,
     }
+}
+
+/// Complete clusters within both the NTFS volume and the available image.
+fn readable_clusters(volume: &Volume) -> u64 {
+    volume.header.volume_size_bytes().min(volume.image_len())
+        / u64::from(volume.header.cluster_size).max(1)
 }
 
 /// The stored clusters of `runs`, as LCN ranges.
@@ -583,14 +591,9 @@ struct LazyBitmap {
 
 impl LazyBitmap {
     fn new(volume: &Volume, stream: Option<Arc<dyn ReadAt>>) -> Self {
-        // Clusters past the end of the volume or of the image hold nothing to read, so their
-        // bits are not needed.
-        let cluster_size = u64::from(volume.header.cluster_size).max(1);
-        let clusters = (volume.header.volume_size_bytes() / cluster_size)
-            .min(volume.image_len() / cluster_size);
         LazyBitmap {
             stream,
-            clusters,
+            clusters: readable_clusters(volume),
             read: None,
         }
     }
@@ -875,6 +878,35 @@ mod tests {
         assert_eq!(scan.unreadable_records, 0);
         assert_eq!(scan.files.len(), 1);
         assert_eq!(scan.files[0].report.record, 10);
+    }
+
+    #[test]
+    fn extents_stop_at_the_volume_end() {
+        let mut volume = SynthVolume::new(256, 32);
+        volume.set_record(
+            10,
+            named("Crossing.evtx", true).attr(
+                NonResident::data(
+                    1,
+                    4 * CLUSTER_SIZE as u64,
+                    &[
+                        Run::Data { lcn: 255, len: 2 },
+                        Run::Data { lcn: 300, len: 2 },
+                    ],
+                )
+                .build(),
+            ),
+        );
+        let mut image = vec![0; CLUSTER_SIZE];
+        image.extend(volume.into_image());
+        image.resize(350 * CLUSTER_SIZE, 0);
+        let cluster = CLUSTER_SIZE as u64;
+        let volume = Volume::open(Arc::new(MemImage(image)), cluster).unwrap();
+        let scan = scan(0, &volume, usize::MAX).unwrap();
+        let file = &scan.files[0];
+        assert_eq!(file.report.clusters_past_volume_end, 3);
+        assert!(file.report.has_unmapped_clusters());
+        assert_eq!(file.extents, [256 * cluster..257 * cluster]);
     }
 
     #[test]

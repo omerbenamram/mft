@@ -496,6 +496,42 @@ fn an_image_with_nothing_writes_no_log_and_is_no_error() {
 }
 
 #[test]
+fn ntfs_stops_at_the_partition_or_volume_boundary_and_carving_continues() {
+    let volume = volume();
+    // Leave the real MFT and logs intact just beyond the claimed end.
+    for short_partition in [true, false] {
+        let mut disk = vec![0u8; 512];
+        disk[510..512].copy_from_slice(&[0x55, 0xaa]);
+        disk[446 + 4] = 7;
+        disk[446 + 8..446 + 12].copy_from_slice(&1u32.to_le_bytes());
+        let sectors = if short_partition {
+            8
+        } else {
+            (volume.len() / 512) as u32
+        };
+        disk[446 + 12..446 + 16].copy_from_slice(&sectors.to_le_bytes());
+        disk.extend_from_slice(&volume);
+        if !short_partition {
+            disk[512 + 0x28..512 + 0x30].copy_from_slice(&8u64.to_le_bytes());
+        }
+        let (report, _out) = run(disk, &RecoverOptions::new());
+        assert!(matches!(
+            report.recover.volumes[0].status,
+            VolumeStatus::Failed { .. }
+        ));
+        assert!(report.recover.incomplete);
+        assert!(report.recover.files.is_empty());
+        let carve = report.recover.carve.as_ref().unwrap();
+        assert!(carve.chunks_by_place.is_none());
+        assert!(carve.lone_records_by_place.is_none());
+        assert_eq!(
+            counts(&report, log(&report, "Security", "IE8Win7")),
+            (4, 0, 4)
+        );
+    }
+}
+
+#[test]
 fn a_volume_whose_mft_cannot_be_read_is_reported_and_the_image_still_carved() {
     let mut volume = volume();
     // `$MFT` starts at the cluster that the boot sector names at 0x30.
