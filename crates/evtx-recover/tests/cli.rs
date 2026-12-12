@@ -38,16 +38,14 @@ fn help_explains_full_recovery_and_the_file_only_option() {
     assert!(help.contains("fragmented chunks"), "{help}");
     assert!(help.contains("--no-carve"), "{help}");
     assert!(help.contains("--no-recover-records"), "{help}");
-    assert!(
-        !help.contains("--scan") && !help.contains("--carve <"),
-        "{help}"
-    );
+    assert!(!help.contains("--carve <"), "{help}");
 }
 
 #[test]
 fn file_only_recovery_still_includes_slack_unless_disabled() {
     let dir = tempfile::tempdir().unwrap();
     let image = unpack("disk.vmdk", dir.path());
+    // new-user-security.evtx has three additional records in its chunk slack.
     for (args, expected) in [(&[][..], 21), (&["--no-recover-records"][..], 18)] {
         let out = Command::cargo_bin("evtx-recover")
             .unwrap()

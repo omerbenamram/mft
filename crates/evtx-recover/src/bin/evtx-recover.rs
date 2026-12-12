@@ -23,7 +23,7 @@ use simplelog::{ColorChoice, ConfigBuilder, LevelFilter, TermLogger, TerminalMod
 /// the records came from.
 ///
 /// By default the image scan reassembles fragmented chunks, looks for templates for lone
-/// records and recovers old records from chunk slack.
+/// records. Both file and image recovery include old records from chunk slack.
 ///
 /// Exits with status 3 after writing partial results if inputs were skipped or data was lost.
 #[derive(Debug, Parser)]
