@@ -12,7 +12,7 @@ use forensic_image::{ReadAt, ReadAtCursor};
 use serde::Serialize;
 
 use crate::CarveReport;
-use crate::files::{CutShort, FileHeader, FileRead, FoundFile, NotRead};
+use crate::files::{CutShort, FileHeader, FilePrefix, FileRead, FoundFile, NotRead};
 
 const FILE_MAGIC: &[u8; 8] = b"ElfFile\0";
 const HEADER: u64 = EVTX_FILE_HEADER_SIZE as u64;
@@ -28,26 +28,6 @@ pub(crate) type Carve = CarvedEvtx<ReadAtCursor<Arc<dyn ReadAt>>>;
 /// Search the image for chunks, lone records and their templates.
 pub(crate) fn carve(image: Arc<dyn ReadAt>) -> io::Result<Carve> {
     CarvedEvtx::new(ReadAtCursor::new(image))
-}
-
-/// The part of an NTFS stream within the file and byte limits. The rebuild reads its
-/// original header, including any damage, and can recover chunks even when it is gone.
-struct FilePrefix {
-    stream: Arc<dyn ReadAt>,
-    len: u64,
-}
-
-impl ReadAt for FilePrefix {
-    fn len(&self) -> u64 {
-        self.len
-    }
-
-    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
-        if offset > self.len || buf.len() as u64 > self.len - offset {
-            return Err(io::ErrorKind::UnexpectedEof.into());
-        }
-        self.stream.read_exact_at(offset, buf)
-    }
 }
 
 /// Adds each file of `files` that can be read to `rebuild`, in order, up to `budget` bytes of

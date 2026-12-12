@@ -1,6 +1,7 @@
 //! Finding the `.evtx` files of an NTFS volume through its MFT: allocated ones, and deleted ones
 //! whose MFT record still holds their data runs.
 
+use std::io;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -190,6 +191,25 @@ impl std::fmt::Display for NotRead {
     }
 }
 
+/// The readable prefix of a stream, limited by the mapped records or the file budget.
+pub(crate) struct FilePrefix {
+    pub stream: Arc<dyn ReadAt>,
+    pub len: u64,
+}
+
+impl ReadAt for FilePrefix {
+    fn len(&self) -> u64 {
+        self.len
+    }
+
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        if offset > self.len || buf.len() as u64 > self.len - offset {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        self.stream.read_exact_at(offset, buf)
+    }
+}
+
 /// A `.evtx` file found, with what is needed to read it.
 pub(crate) struct FoundFile {
     pub report: FileReport,
@@ -219,16 +239,28 @@ pub(crate) fn scan(
     max_files: usize,
 ) -> Result<Scan, ntfs::ntfs::Error> {
     let fs = FileSystem::new(volume.clone());
-    let mft_stream = fs.open_file_default_stream_read_at(MFT_RECORD)?;
+    let mft_stream = match fs.open_file_default_stream_read_at(MFT_RECORD) {
+        Ok(stream) => stream,
+        Err(err) => {
+            // Volume::open keeps the first extent when the attribute list is broken.
+            // Open record 0 alone to avoid following that list a second time.
+            let base = volume.read_mft_entry(MFT_RECORD)?;
+            if base.is_dir() {
+                return Err(err);
+            }
+            fs.open_data_stream_from_records(&[base], "")?.reader
+        }
+    };
     // The size that the `$MFT` record states is an on-disk field: read no more records than its
     // runs map and the image holds.
     let entry_size = u64::from(volume.header.mft_entry_size);
     let stated_records = mft_stream.len() / entry_size;
     let records = stated_records.min(volume.mft_record_capacity());
-    let mut parser = MftParser::from_read_seek(
-        MftReader::new(Arc::clone(&mft_stream)),
-        Some(records * entry_size),
-    )?;
+    let prefix = FilePrefix {
+        stream: mft_stream,
+        len: records * entry_size,
+    };
+    let mut parser = MftParser::from_read_seek(MftReader::new(prefix), None)?;
     // The parser takes its record size from record 0, and the file system from the boot
     // sector; if they differed, record N of the parser would be another record of the file
     // system. The parser's is a power of two, so when the boot sector's is too, the record
@@ -314,7 +346,7 @@ const MFT_READ_SIZE: usize = 256 * 1024;
 /// it), it reads only what the parser asked for, so that one unreadable spot costs only the
 /// records in it.
 struct MftReader {
-    inner: Arc<dyn ReadAt>,
+    inner: FilePrefix,
     position: u64,
     buffer: Vec<u8>,
     /// Where in `$MFT` the buffer starts.
@@ -322,7 +354,7 @@ struct MftReader {
 }
 
 impl MftReader {
-    fn new(inner: Arc<dyn ReadAt>) -> Self {
+    fn new(inner: FilePrefix) -> Self {
         MftReader {
             inner,
             position: 0,
@@ -788,14 +820,19 @@ mod tests {
         assert_eq!(scan.records_not_scanned, 32);
     }
 
-    #[test]
-    fn files_in_mft_records_past_the_first_mft_extent_are_found() {
+    fn split_mft(second_extent_record: u64) -> SynthVolume {
         // `$MFT` in two extents, the second named by its attribute list, as on a volume whose
         // MFT grew in pieces.
         let mut volume = SynthVolume::new(400, 64);
         let mut list = Vec::new();
         list.extend(attribute_list_entry(ATTR_DATA, "", 0, 0, 1));
-        list.extend(attribute_list_entry(ATTR_DATA, "", 32, 1, 1));
+        list.extend(attribute_list_entry(
+            ATTR_DATA,
+            "",
+            32,
+            second_extent_record,
+            1,
+        ));
         volume.set_record(
             0,
             Record::file()
@@ -837,11 +874,32 @@ mod tests {
             40,
             named("Far.evtx", true).attr(resident_attr(ATTR_DATA, "", 1, b"x")),
         );
-        let scan = scan_image(Arc::new(MemImage(volume.into_image()))).unwrap();
+        volume
+    }
+
+    #[test]
+    fn files_in_mft_records_past_the_first_mft_extent_are_found() {
+        let scan = scan_image(Arc::new(MemImage(split_mft(1).into_image()))).unwrap();
         assert_eq!(scan.records_scanned, 64);
         assert_eq!(scan.records_not_scanned, 0);
         assert_eq!(scan.files.len(), 1);
         assert_eq!(scan.files[0].report.record, 40);
+    }
+
+    #[test]
+    fn a_broken_mft_attribute_list_keeps_files_in_the_first_extent() {
+        // The second extent is in record 1, but the attribute list points to empty record 2.
+        let mut volume = split_mft(2);
+        volume.set_record(
+            10,
+            named("Near.evtx", true).attr(resident_attr(ATTR_DATA, "", 1, b"x")),
+        );
+        let scan = scan_image(Arc::new(MemImage(volume.into_image()))).unwrap();
+        assert_eq!(scan.records_scanned, 16);
+        assert_eq!(scan.records_not_scanned, 48);
+        assert_eq!(scan.unreadable_records, 0);
+        assert_eq!(scan.files.len(), 1);
+        assert_eq!(scan.files[0].report.record, 10);
     }
 
     #[test]
