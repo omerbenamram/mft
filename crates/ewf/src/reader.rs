@@ -30,8 +30,8 @@ use std::fs::File;
 use std::io::{self, Read};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
 
 // --- EWF signatures (file header; first 8 bytes) ---
 const ADCRYPT_SIGNATURE: [u8; 8] = *b"ADCRYPT\0";
@@ -2063,10 +2063,22 @@ fn window_chunks(chunk_size: usize) -> usize {
     (WINDOW_BYTES / chunk_size).clamp(1, WINDOW_CHUNKS)
 }
 
-/// How many threads a window may decode on: the parallelism that the system reports.
-fn available_threads() -> usize {
-    static THREADS: OnceLock<usize> = OnceLock::new();
-    *THREADS.get_or_init(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
+/// Every reader draws helpers from the same budget. The caller always decodes too.
+/// The counter shares no chunk data, so relaxed ordering is enough.
+static SPARE: LazyLock<AtomicUsize> = LazyLock::new(|| {
+    AtomicUsize::new(std::thread::available_parallelism().map_or(0, |n| n.get() - 1))
+});
+
+/// A window holds these slots until all of its helpers have joined, even on an error.
+struct Helpers<'a> {
+    spare: &'a AtomicUsize,
+    count: usize,
+}
+
+impl Drop for Helpers<'_> {
+    fn drop(&mut self) {
+        self.spare.fetch_add(self.count, Ordering::Relaxed);
+    }
 }
 
 /// The chunks of a reader's media, read through its cache.
@@ -2078,8 +2090,8 @@ struct Chunks<'a> {
     decode: &'a (dyn Fn(u64) -> Result<Decoded> + Sync),
     window_chunks: usize,
     parallel_min_bytes: usize,
-    /// The threads that a window may decode on; `None` for [`available_threads`].
-    threads: Option<usize>,
+    /// Tests use an isolated budget so they can exercise saturation on any host.
+    spare: Option<AtomicUsize>,
 }
 
 /// One chunk of a window: where its bytes go, and the chunk if the cache has it.
@@ -2112,7 +2124,7 @@ impl<'a> Chunks<'a> {
             decode,
             window_chunks: window_chunks(chunk_size),
             parallel_min_bytes: PARALLEL_MIN_BYTES,
-            threads: None,
+            spare: None,
         }
     }
 
@@ -2250,30 +2262,40 @@ impl<'a> Chunks<'a> {
         decoding.error.map_or(Ok(()), |(_, e)| Err(e))
     }
 
-    /// How many threads a window decodes `misses` chunks on: no more than the system's
-    /// parallelism, [`MAX_DECODE_THREADS`] or one per miss, and each with at least
-    /// `parallel_min_bytes` of chunks to decode.
-    fn decode_threads(&self, misses: usize) -> usize {
+    /// Take only the helper slots available now. Leave at least one chunk and
+    /// `parallel_min_bytes` of work per thread, including the calling thread.
+    fn reserve_helpers(&self, misses: usize) -> Option<Helpers<'_>> {
         let by_work = misses.saturating_mul(self.chunk_size) / self.parallel_min_bytes.max(1);
-        if by_work < 2 {
-            return 1;
+        let threads = by_work.min(misses).min(MAX_DECODE_THREADS);
+        if threads < 2 {
+            return None;
         }
-        self.threads
-            .unwrap_or_else(available_threads)
-            .min(MAX_DECODE_THREADS)
-            .min(misses)
-            .min(by_work)
-            .max(1)
+        let requested = threads - 1;
+        let spare = self.spare.as_ref().unwrap_or(&SPARE);
+        let available = spare.load(Ordering::Relaxed);
+        let count = available.min(requested);
+        if count == 0 {
+            return None;
+        }
+        // If another caller took the slots first, do the work here instead of waiting.
+        spare
+            .compare_exchange(
+                available,
+                available - count,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            )
+            .ok()?;
+        Some(Helpers { spare, count })
     }
 
     /// Decodes the pieces of `window` that are not cached and copies every piece, on several
     /// threads when the chunks to decode are large enough. Keeps the chunks from `keep_from` on.
     fn decode_window(&self, window: Vec<Piece<'_>>, keep_from: u64) -> Decoding {
         let misses = window.iter().filter(|piece| piece.cached.is_none()).count();
-        let threads = self.decode_threads(misses);
-        if threads == 1 {
+        let Some(helpers) = self.reserve_helpers(misses) else {
             return self.decode_pieces(window, keep_from);
-        }
+        };
 
         // The threads take the pieces in offset order from one queue. A thread stops at its
         // first error, and every thread stops taking pieces then: those left are all after it.
@@ -2295,7 +2317,7 @@ impl<'a> Chunks<'a> {
         std::thread::scope(|scope| {
             // A thread that the system refuses is one fewer to share the work: the calling
             // thread takes pieces until the queue is empty in any case.
-            let others: Vec<_> = (1..threads)
+            let others: Vec<_> = (0..helpers.count)
                 .map_while(|_| std::thread::Builder::new().spawn_scoped(scope, work).ok())
                 .collect();
             let mut decoding = work();
@@ -4772,7 +4794,7 @@ mod tests {
         Chunks {
             window_chunks: window,
             parallel_min_bytes: 0,
-            threads: Some(4),
+            spare: Some(AtomicUsize::new(3)),
             ..Chunks::new(media_len, size, cache, decode)
         }
     }
@@ -4947,7 +4969,7 @@ mod tests {
         let cache = new_cache(chunk_cache_capacity(1).get());
         let mut buf = vec![0u8; len];
         let chunks = Chunks {
-            threads: Some(4),
+            spare: Some(AtomicUsize::new(3)),
             ..Chunks::new(len as u64, 1, &cache, &decode)
         };
         assert_eq!(chunks.window_chunks, WINDOW_CHUNKS);
@@ -4972,7 +4994,7 @@ mod tests {
         };
         let cache = new_cache(256);
         let chunks = Chunks {
-            threads: Some(4),
+            spare: Some(AtomicUsize::new(3)),
             ..Chunks::new(size as u64 * 8, size, &cache, &decode)
         };
         chunks.read(0, &mut vec![0u8; 4 * size])?;
@@ -4988,11 +5010,60 @@ mod tests {
         };
         let cache = new_cache(256);
         let chunks = Chunks {
-            threads: Some(4),
+            spare: Some(AtomicUsize::new(3)),
             ..Chunks::new(size as u64 * 8, size, &cache, &decode)
         };
         chunks.read(0, &mut vec![0u8; 3 * size])?;
         assert!(threads.threads() > 1);
+        Ok(())
+    }
+
+    /// The first caller holds every helper slot until its window finishes. A second
+    /// caller must still be able to finish a large read, without spawning another helper.
+    #[test]
+    fn test_a_saturated_window_leaves_other_callers_free_to_decode() -> Result<()> {
+        use std::sync::mpsc::channel;
+        use std::time::Duration;
+
+        let size = 1 << 20;
+        let caller = std::thread::current().id();
+        let extra = AtomicBool::new(false);
+        let (started, ready) = channel();
+        let (release, wait) = channel();
+        let wait = Mutex::new(wait);
+        let timeout = Duration::from_secs(10);
+        let decode = |i| {
+            if i == 0 {
+                started.send(()).unwrap();
+                wait.lock().unwrap().recv_timeout(timeout).unwrap();
+            } else if i >= 4 && std::thread::current().id() != caller {
+                extra.store(true, Ordering::Relaxed);
+            }
+            test_chunk(i)
+        };
+        let cache = new_cache(1);
+        let chunks = test_chunks((7 * size) as u64, size, &cache, &decode, 4);
+        let mut first = vec![0; 4 * size];
+        let mut second = vec![0; 3 * size];
+        std::thread::scope(|scope| -> Result<()> {
+            let other = scope.spawn(|| chunks.read(0, &mut first));
+            ready.recv_timeout(timeout).unwrap();
+            assert!(chunks.reserve_helpers(3).is_none());
+            let result = chunks.read((4 * size) as u64, &mut second);
+            release.send(()).unwrap();
+            other.join().unwrap()?;
+            result
+        })?;
+        assert_eq!(chunks.reserve_helpers(4).unwrap().count, 3);
+        assert!(
+            !extra.load(Ordering::Relaxed),
+            "second read spawned extra decoders"
+        );
+        assert_eq!(first, read_one_by_one(size, 0, first.len(), &test_chunk)?);
+        assert_eq!(
+            second,
+            read_one_by_one(size, (4 * size) as u64, second.len(), &test_chunk)?
+        );
         Ok(())
     }
 
@@ -5001,10 +5072,11 @@ mod tests {
         let cache = new_cache(1);
         let threads = |chunk_size: usize, cores: usize, misses: usize| {
             Chunks {
-                threads: Some(cores),
+                spare: Some(AtomicUsize::new(cores - 1)),
                 ..Chunks::new(u64::MAX, chunk_size, &cache, &test_chunk)
             }
-            .decode_threads(misses)
+            .reserve_helpers(misses)
+            .map_or(1, |helpers| 1 + helpers.count)
         };
         // Less than two threads' worth of bytes: the calling thread alone.
         assert_eq!(threads(512, 64, 4), 1);
