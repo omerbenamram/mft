@@ -18,7 +18,7 @@ forensic-image = { path = "../forensic-image" }
 disk-image = { path = "../disk-image" }
 ntfs = { path = "../ntfs" }
 mft = { path = "../..", default-features = false }
-evtx = { git = "https://github.com/omerbenamram/evtx", rev = "0a3f6974e064e501a28ec6f3797440dd6b6df2c1", default-features = false, features = ["multithreading"] }
+evtx = { git = "https://github.com/omerbenamram/evtx", rev = "6f0be20bbacf043cbbdc3aed7758d431211cd184", default-features = false, features = ["multithreading"] }
 crc32fast = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
