@@ -1,11 +1,11 @@
 //! Finding the `.evtx` files of an NTFS volume through its MFT: allocated ones, and deleted ones
 //! whose MFT record still holds their data runs.
 
-use std::io;
+use std::io::{self, Read, Seek, SeekFrom};
 use std::ops::Range;
 use std::sync::Arc;
 
-use forensic_image::ReadAt;
+use forensic_image::{ReadAt, ReadAtCursor};
 use log::{debug, warn};
 use mft::attribute::data_run::{DataRun, RunType};
 use mft::attribute::header::ResidentialHeader;
@@ -346,69 +346,51 @@ const MFT_READ_SIZE: usize = 256 * 1024;
 /// it), it reads only what the parser asked for, so that one unreadable spot costs only the
 /// records in it.
 struct MftReader {
-    inner: FilePrefix,
-    position: u64,
+    cursor: ReadAtCursor<FilePrefix>,
+    window: Range<u64>,
+    // Empty after a failed read. Read individual records until we leave that window.
     buffer: Vec<u8>,
-    /// Where in `$MFT` the buffer starts.
-    buffer_start: u64,
 }
 
 impl MftReader {
     fn new(inner: FilePrefix) -> Self {
         MftReader {
-            inner,
-            position: 0,
+            cursor: ReadAtCursor::new(inner),
+            window: 0..0,
             buffer: Vec::new(),
-            buffer_start: 0,
         }
     }
 }
 
-impl std::io::Read for MftReader {
-    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
-        let len = self.inner.len();
-        if out.is_empty() || self.position >= len {
+impl Read for MftReader {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let position = self.cursor.stream_position()?;
+        let stream = self.cursor.get_ref();
+        if out.is_empty() || position >= stream.len() {
             return Ok(0);
         }
-        let buffered = self.buffer_start..self.buffer_start + self.buffer.len() as u64;
-        if !buffered.contains(&self.position) {
-            let size = (len - self.position).min(MFT_READ_SIZE as u64) as usize;
-            self.buffer.resize(size, 0);
-            if self
-                .inner
-                .read_exact_at(self.position, &mut self.buffer)
-                .is_err()
-            {
+        if !self.window.contains(&position) {
+            let size = (stream.len() - position).min(MFT_READ_SIZE as u64);
+            self.window = position..position + size;
+            self.buffer.resize(size as usize, 0);
+            if stream.read_exact_at(position, &mut self.buffer).is_err() {
                 self.buffer.clear();
-                let n = (len - self.position).min(out.len() as u64) as usize;
-                self.inner.read_exact_at(self.position, &mut out[..n])?;
-                self.position += n as u64;
-                return Ok(n);
             }
-            self.buffer_start = self.position;
         }
-        let at = (self.position - self.buffer_start) as usize;
+        if self.buffer.is_empty() {
+            return self.cursor.read(out);
+        }
+        let at = (position - self.window.start) as usize;
         let n = (self.buffer.len() - at).min(out.len());
         out[..n].copy_from_slice(&self.buffer[at..at + n]);
-        self.position += n as u64;
+        self.cursor.seek_relative(n as i64)?;
         Ok(n)
     }
 }
 
-impl std::io::Seek for MftReader {
-    fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
-        let position = match to {
-            std::io::SeekFrom::Start(n) => Some(n),
-            std::io::SeekFrom::End(n) => self.inner.len().checked_add_signed(n),
-            std::io::SeekFrom::Current(n) => self.position.checked_add_signed(n),
-        };
-        self.position = position.ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "seek before the start of $MFT",
-            )
-        })?;
-        Ok(self.position)
+impl Seek for MftReader {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        self.cursor.seek(to)
     }
 }
 
@@ -761,6 +743,7 @@ mod tests {
         MemImage, NonResident, Record, Run, SynthVolume, attribute_list_entry, file_name_value,
         pad_to_cluster, resident_attr, text,
     };
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
 
     /// A record named `name` in the root directory, in use or deleted.
@@ -965,6 +948,7 @@ mod tests {
     struct BadSpot {
         inner: MemImage,
         bad: Range<u64>,
+        failed_large_reads: AtomicUsize,
     }
 
     impl ReadAt for BadSpot {
@@ -974,6 +958,9 @@ mod tests {
 
         fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
             if offset < self.bad.end && self.bad.start < offset + buf.len() as u64 {
+                if buf.len() > MFT_RECORD_SIZE {
+                    self.failed_large_reads.fetch_add(1, Ordering::Relaxed);
+                }
                 return Err(std::io::Error::other("bad sector"));
             }
             self.inner.read_exact_at(offset, buf)
@@ -991,11 +978,13 @@ mod tests {
         }
         // The second sector of record 25.
         let bad = MFT_LCN * CLUSTER_SIZE as u64 + 25 * MFT_RECORD_SIZE as u64 + 512;
-        let image = BadSpot {
+        let image = Arc::new(BadSpot {
             inner: MemImage(volume.into_image()),
             bad: bad..bad + 512,
-        };
-        let scan = scan_image(Arc::new(image)).unwrap();
+            failed_large_reads: AtomicUsize::default(),
+        });
+        let scan = scan_image(image.clone()).unwrap();
+        assert_eq!(image.failed_large_reads.load(Ordering::Relaxed), 1);
         assert_eq!(scan.unreadable_records, 1);
         let records: Vec<u64> = scan.files.iter().map(|f| f.report.record).collect();
         assert_eq!(records, [20, 21, 22, 23, 24, 26, 27, 28, 29, 30]);
@@ -1166,6 +1155,7 @@ mod tests {
         let image = BadSpot {
             inner: MemImage(bytes),
             bad: BITMAP_BLOCK as u64..BITMAP_BLOCK as u64 + 1,
+            failed_large_reads: AtomicUsize::default(),
         };
         let bitmap = ClusterBitmap::read(&image, u64::MAX);
         assert_eq!(
