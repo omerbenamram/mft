@@ -125,6 +125,7 @@ pub enum FileRead {
     /// It was not.
     NotRead {
         /// Why.
+        #[serde(flatten)]
         reason: NotRead,
     },
 }
@@ -308,10 +309,11 @@ pub(crate) fn scan(
                 continue;
             }
         };
-        if &entry.header.signature != b"FILE"
-            || entry.header.base_reference.entry != 0
-            || entry.is_dir()
-        {
+        if &entry.header.signature == mft::entry::BAAD_HEADER {
+            scan.unreadable_records += 1;
+            continue;
+        }
+        if !entry.header.is_valid() || entry.header.base_reference.entry != 0 || entry.is_dir() {
             continue;
         }
         let Some(name) = entry.find_best_name_attribute() else {
@@ -1047,6 +1049,32 @@ mod tests {
             }
             self.inner.read_exact_at(offset, buf)
         }
+    }
+
+    #[test]
+    fn a_bad_mft_record_does_not_count_as_an_unused_slot() {
+        let mut disk = SynthVolume::new(256, 32);
+        disk.set_record(20, named("lost.evtx", true));
+        let mut image = disk.into_image();
+        let offset = MFT_LCN as usize * CLUSTER_SIZE + 20 * MFT_RECORD_SIZE;
+        image[offset..offset + 4].copy_from_slice(b"BAAD");
+        let scan = scan_image(Arc::new(MemImage(image))).unwrap();
+        assert_eq!(scan.records_scanned, 32);
+        assert_eq!(scan.unreadable_records, 1);
+        assert!(scan.files.is_empty());
+    }
+
+    #[test]
+    fn skipped_file_json_states_its_reason_once() {
+        let skipped = FileRead::NotRead {
+            reason: NotRead::CannotOpen {
+                error: "read error".into(),
+            },
+        };
+        assert_eq!(
+            serde_json::to_value(skipped).unwrap(),
+            serde_json::json!({"read":"not_read", "reason":"cannot_open", "error":"read error"})
+        );
     }
 
     #[test]

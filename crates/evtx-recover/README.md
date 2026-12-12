@@ -24,7 +24,8 @@ The report has two sections. Pass `--json` to print that same object in place of
 - `recover` describes the volumes and partition tables, each allocated or deleted file that
   NTFS named, its MFT record, path, storage and fragments, and what the whole-image scan found.
   A file's `input` is its index in `rebuild.inputs`. A file skipped before the rebuild has a
-  reason instead. The carve is the last input.
+  `reason` instead, such as `too_small`. A partition table note names its `problem` and
+  gives a GPT `fault` when known. The carve is the last input when enabled.
 - `rebuild` lists each input with its label and losses. Each file under `rebuild.logs[].files`
   includes its records, missing IDs, chosen inputs (`from_inputs`) and how many records the
   file scan and the carve both found (`found_in.both`).

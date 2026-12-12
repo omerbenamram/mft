@@ -119,17 +119,20 @@ pub enum PartitionTableProblem {
     /// instead.
     PrimaryGptHeader {
         /// What is wrong with it.
+        #[serde(flatten)]
         fault: GptFault,
     },
     /// A backup GPT header does not hold up.
     BackupGptHeader {
         /// What is wrong with it.
+        #[serde(flatten)]
         fault: GptFault,
     },
     /// A GPT partition array, at the offset given, does not hold up: the array of the other
     /// header is tried.
     GptPartitionArray {
         /// What is wrong with it.
+        #[serde(flatten)]
         fault: GptFault,
     },
 }
@@ -373,8 +376,10 @@ impl MbrEntry {
 fn mbr_entries(sector: &[u8; 512]) -> [MbrEntry; 4] {
     std::array::from_fn(|i| {
         let e = &sector[446 + i * 16..446 + (i + 1) * 16];
+        // Other boot sectors end in 55 AA too. Ignore a slot with an invalid
+        // boot indicator without discarding its intact neighbours.
         MbrEntry {
-            partition_type: e[4],
+            partition_type: if matches!(e[0], 0 | 0x80) { e[4] } else { 0 },
             start_lba: u64::from(u32::from_le_bytes([e[8], e[9], e[10], e[11]])),
             sectors: u64::from(u32::from_le_bytes([e[12], e[13], e[14], e[15]])),
         }
@@ -566,9 +571,11 @@ impl GptHeader {
                 bytes: header_size as u32,
             });
         }
-        let mut copy = sector[..header_size].to_vec();
-        copy[16..20].fill(0);
-        if crc32fast::hash(&copy) != u32_at(16) {
+        let mut crc = crc32fast::Hasher::new();
+        crc.update(&sector[..16]);
+        crc.update(&[0; 4]);
+        crc.update(&sector[20..header_size]);
+        if crc.finalize() != u32_at(16) {
             return Err(GptFault::Crc32Mismatch);
         }
         let header = GptHeader {
@@ -670,6 +677,38 @@ mod tests {
         assert_eq!(found.candidates.len(), 1);
         assert_eq!(found.candidates[0].location, VolumeLocation::WholeImage);
         assert_eq!(found.candidates[0].content, Content::Ntfs(None));
+    }
+
+    #[test]
+    fn a_boot_message_is_not_a_partition_table() {
+        let mut disk = vec![0; 32 * 512];
+        disk[82..90].copy_from_slice(b"FAT32   ");
+        disk[446..510].fill(b'X');
+        disk[510..512].copy_from_slice(&[0x55, 0xaa]);
+        let found = find(&MemImage(disk.clone()));
+        assert!(found.candidates.is_empty());
+
+        // A damaged entry also need not hide an intact neighbouring one.
+        disk[446] = 0x80;
+        mbr_entry(&mut disk[..512], 0, 0x07, 4, 4);
+        disk[4 * 512..5 * 512].copy_from_slice(&boot_sector(NTFS_OEM_ID));
+        let found = find(&MemImage(disk));
+        assert_eq!(found.candidates.len(), 1);
+        assert_eq!(found.candidates[0].offset, 4 * 512);
+    }
+
+    #[test]
+    fn gpt_note_json_states_the_fault_once() {
+        let note = PartitionTableNote {
+            offset: 512,
+            problem: PartitionTableProblem::PrimaryGptHeader {
+                fault: GptFault::Crc32Mismatch,
+            },
+        };
+        assert_eq!(
+            serde_json::to_value(note).unwrap(),
+            serde_json::json!({"offset":512,"problem":"primary_gpt_header","fault":"crc32_mismatch"})
+        );
     }
 
     #[test]

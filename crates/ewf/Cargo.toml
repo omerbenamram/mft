@@ -13,7 +13,6 @@ rust-version = "1.90"
 
 [dependencies]
 thiserror = "2"
-byteorder = "1"
 log = { version = "0.4", features = ["release_max_level_debug"] }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 lru = "0.19.0"

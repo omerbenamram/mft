@@ -190,7 +190,7 @@ fn it_dumps_a_usn_journal() {
     assert!(output.status.success(), "{output:?}");
     assert!(output.stderr.is_empty(), "{output:?}");
 
-    let records: Vec<serde_json::Value> = String::from_utf8(output.stdout)
+    let mut records: Vec<serde_json::Value> = String::from_utf8(output.stdout)
         .unwrap()
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
@@ -203,29 +203,9 @@ fn it_dumps_a_usn_journal() {
             record["offset"].as_i64().unwrap()
         );
     }
-    insta::assert_snapshot!(serde_json::to_string_pretty(&sorted_keys(&records[0])).unwrap());
-}
-
-/// `value` with the keys of each object in sorted order, whether or not `serde_json` keeps the
-/// order of insertion: a workspace build turns on its `preserve_order` feature for every crate,
-/// as `evtx` (a dependency of `evtx-recover`) asks for it.
-fn sorted_keys(value: &serde_json::Value) -> serde_json::Value {
-    match value {
-        serde_json::Value::Object(map) => {
-            let mut entries: Vec<_> = map.iter().collect();
-            entries.sort_by(|a, b| a.0.cmp(b.0));
-            serde_json::Value::Object(
-                entries
-                    .into_iter()
-                    .map(|(k, v)| (k.clone(), sorted_keys(v)))
-                    .collect(),
-            )
-        }
-        serde_json::Value::Array(items) => {
-            serde_json::Value::Array(items.iter().map(sorted_keys).collect())
-        }
-        other => other.clone(),
-    }
+    // evtx-recover enables serde_json's preserve_order in workspace builds.
+    records[0].sort_all_objects();
+    insta::assert_snapshot!(serde_json::to_string_pretty(&records[0]).unwrap());
 }
 
 #[test]
