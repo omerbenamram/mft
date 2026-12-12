@@ -25,11 +25,8 @@
 //! use evtx_recover::{RecoverOptions, recover_path};
 //!
 //! let report = recover_path("evidence/disk.E01", "recovered", &RecoverOptions::new())?;
-//! for log in report.logs() {
-//!     println!(
-//!         "{:?}: {} records, {} from files read through NTFS, {} from the carve",
-//!         log.log, log.records, log.from_files, log.from_carve
-//!     );
+//! for log in &report.rebuild.logs {
+//!     println!("{:?} has {} records found both ways", log.name, log.found_in().both);
 //! }
 //! # Ok::<(), evtx_recover::Error>(())
 //! ```
@@ -45,27 +42,23 @@ mod logs;
 mod synth;
 mod volumes;
 
-use std::collections::BTreeMap;
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
+use evtx::rebuild::{CarveInput, OutputDir, Rebuild, RebuildErrorKind};
 use forensic_image::ReadAt;
 use log::{info, warn};
 use ntfs::ntfs::Volume;
 use serde::Serialize;
 
-pub use evtx::rebuild::{
-    ExistingFiles, InputReport, LogName, REPORT_FILE_NAME as REBUILD_REPORT, RebuildFailure,
-    RebuildReport, RebuiltFile,
-};
+pub use evtx::rebuild::{InputKind, InputReport, OnExisting, RebuildReport, RebuiltLog};
 pub use files::{CutShort, FileHeader, FileRead, FileReport, FileState, NotRead, Storage};
 pub use logs::PlaceCounts;
 pub use volumes::{GptFault, PartitionTableNote, PartitionTableProblem, VolumeLocation};
 
-/// The name of this tool's own report, which [`recover`] writes into the output directory next
-/// to the rebuild's ([`REBUILD_REPORT`]).
+/// The JSON file containing the complete [`Report`], including the rebuild.
 pub const RECOVER_REPORT: &str = "recover-report.json";
 
 /// The most `.evtx` files that are read: the rebuild takes 65,536 inputs, and the carve is one.
@@ -78,7 +71,7 @@ pub struct RecoverOptions {
     recover_records: bool,
     max_files: usize,
     max_file_bytes: Option<u64>,
-    existing_files: ExistingFiles,
+    on_existing: OnExisting,
 }
 
 impl Default for RecoverOptions {
@@ -88,7 +81,7 @@ impl Default for RecoverOptions {
             recover_records: true,
             max_files: MAX_FILES,
             max_file_bytes: None,
-            existing_files: ExistingFiles::Refuse,
+            on_existing: OnExisting::Fail,
         }
     }
 }
@@ -115,7 +108,7 @@ impl RecoverOptions {
     }
 
     /// The most `.evtx` files read from all volumes, at most [`MAX_FILES`] (a larger number
-    /// counts as that). The rest are counted in [`Report::files_over_limit`].
+    /// counts as that). The rest are counted in [`RecoveryReport::files_over_limit`].
     pub fn max_files(mut self, max_files: usize) -> Self {
         self.max_files = max_files.min(MAX_FILES);
         self
@@ -131,10 +124,10 @@ impl RecoverOptions {
     }
 
     /// What to do with a file in the output directory that has the name of one written:
-    /// [`ExistingFiles::Refuse`] (the default) fails before anything is read if a report is
+    /// [`OnExisting::Fail`] (the default) fails before anything is read if a report is
     /// there, and when the rebuild comes to a log file that is there.
-    pub fn existing_files(mut self, existing: ExistingFiles) -> Self {
-        self.existing_files = existing;
+    pub fn on_existing(mut self, existing: OnExisting) -> Self {
+        self.on_existing = existing;
         self
     }
 }
@@ -158,6 +151,8 @@ pub enum Error {
     Output {
         /// The report's path.
         path: PathBuf,
+        /// The completed scan if only the final report write failed.
+        report: Option<Box<Report>>,
         /// Why.
         #[source]
         source: io::Error,
@@ -165,20 +160,43 @@ pub enum Error {
     /// Nothing of the image could be read to carve it.
     #[error("failed to carve the image")]
     Carve(#[source] io::Error),
-    /// The rebuild stopped. The log files that it had completed are whole, and listed.
-    #[error(transparent)]
-    Rebuild(#[from] RebuildFailure),
+    /// The rebuild stopped. Only completed files appear in the report.
+    #[error("the rebuild stopped after writing {} file{}", report.rebuild.files().count(), if report.rebuild.files().count() == 1 { "" } else { "s" })]
+    Rebuild {
+        /// The underlying failure.
+        #[source]
+        source: RebuildErrorKind,
+        /// What the image scan and rebuild completed.
+        report: Box<Report>,
+    },
 }
 
-/// What a run found and wrote.
-///
-/// [`recover`] writes it into the output directory as [`RECOVER_REPORT`], all but
-/// [`rebuild`](Self::rebuild), which it writes as [`REBUILD_REPORT`]. The rebuild report counts
-/// the inputs of the rebuild by number: [`FileRead::Input`] and [`CarveReport::input`] say
-/// which input is which.
+impl Error {
+    /// The partial report, if the recovery reached the rebuild.
+    pub fn report(&self) -> Option<&Report> {
+        match self {
+            Self::Rebuild { report, .. } => Some(report),
+            Self::Output { report, .. } => report.as_deref(),
+            _ => None,
+        }
+    }
+}
+
+/// What a run found and wrote, serialized as [`RECOVER_REPORT`] and by `--json`.
 #[derive(Debug, Clone, Serialize)]
 #[non_exhaustive]
 pub struct Report {
+    /// The image scan and status of the whole recovery.
+    pub recover: RecoveryReport,
+    /// The logs written, their origins and losses in the inputs passed to the rebuild.
+    pub rebuild: RebuildReport,
+}
+
+/// What the image scan found. [`FileRead::Input`] and [`CarveReport::input`] identify
+/// the corresponding entries in [`RebuildReport::inputs`].
+#[derive(Debug, Clone, Serialize)]
+#[non_exhaustive]
+pub struct RecoveryReport {
     /// A volume, file or record was skipped or could not be read in full, or the rebuild
     /// reported losses. Gaps in record IDs alone do not imply an incomplete recovery.
     pub incomplete: bool,
@@ -195,9 +213,9 @@ pub struct Report {
     pub files_over_limit: u64,
     /// What carving found. `None` when the image was not carved.
     pub carve: Option<CarveReport>,
-    /// What the rebuild wrote and lost, for each input.
-    #[serde(skip)]
-    pub rebuild: RebuildReport,
+    /// Why this report could not be saved, when returning it on an error.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// A place in the image where a volume was looked for.
@@ -302,25 +320,6 @@ pub struct CarveReport {
     pub template_manifests: u64,
 }
 
-/// One log (a channel of one computer), and where the records written for it came from.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[non_exhaustive]
-pub struct LogSummary {
-    /// The log, or `None` for records that name none.
-    pub log: Option<LogName>,
-    /// The files written for it, by name: one for each generation and part.
-    pub files: Vec<String>,
-    /// Records written into those files.
-    pub records: u64,
-    /// Of them, those written from an `.evtx` file read through NTFS. The rebuild writes a
-    /// record from a file whenever a file holds it in a chunk, so these include records that
-    /// carving found too.
-    pub from_files: u64,
-    /// Of them, those written from the carve: found in no file, or found in a file only in a
-    /// chunk's slack while the carve found it in a chunk.
-    pub from_carve: u64,
-}
-
 impl Report {
     /// The rebuild's report on `file`'s input, or `None` when the file was not read.
     pub fn input_report(&self, file: &FileReport) -> Option<&InputReport> {
@@ -329,38 +328,23 @@ impl Report {
             FileRead::NotRead { .. } => None,
         }
     }
+}
 
-    /// Each log that files were written for, with the unknown log last, and where its records
-    /// came from.
-    pub fn logs(&self) -> Vec<LogSummary> {
-        let carve = self.carve.as_ref().map(|carve| carve.input);
-        let mut logs: BTreeMap<(bool, Option<(String, String)>), LogSummary> = BTreeMap::new();
-        for file in &self.rebuild.files {
-            let key = file
-                .log
-                .as_ref()
-                .map(|log| (log.computer.clone(), log.channel.clone()));
-            let summary = logs
-                .entry((key.is_none(), key))
-                .or_insert_with(|| LogSummary {
-                    log: file.log.clone(),
-                    files: Vec::new(),
-                    records: 0,
-                    from_files: 0,
-                    from_carve: 0,
-                });
-            summary.files.push(file.file_name.clone());
-            summary.records += file.records;
-            for input in &file.inputs {
-                if Some(input.input) == carve {
-                    summary.from_carve += input.records;
-                } else {
-                    summary.from_files += input.records;
-                }
-            }
-        }
-        logs.into_values().collect()
-    }
+fn output_dir(
+    path: &Path,
+    image: Option<&Path>,
+    options: &RecoverOptions,
+) -> Result<OutputDir, Error> {
+    let dir = OutputDir::new(path)
+        .on_existing(options.on_existing)
+        .protect(image);
+    dir.check_destination(RECOVER_REPORT)
+        .map_err(|source| Error::Output {
+            path: dir.path().join(RECOVER_REPORT),
+            source,
+            report: None,
+        })?;
+    Ok(dir)
 }
 
 /// Opens the image at `image` and runs [`recover`] on it. The image's own file is never
@@ -371,15 +355,16 @@ pub fn recover_path(
     options: &RecoverOptions,
 ) -> Result<Report, Error> {
     let path = image.as_ref();
+    let dir = output_dir(out_dir.as_ref(), Some(path), options)?;
     let opened = disk_image::Image::open(path).map_err(|source| Error::OpenImage {
         path: path.to_path_buf(),
         source,
     })?;
-    run(Arc::new(opened), out_dir.as_ref(), Some(path), options)
+    run(Arc::new(opened), &dir, options)
 }
 
 /// Recovers the event logs of `image` into `out_dir`, which is created if it is not there:
-/// one EVTX file for each generation of each log, [`REBUILD_REPORT`] and [`RECOVER_REPORT`].
+/// the EVTX files of each log and [`RECOVER_REPORT`].
 /// Returns the report.
 ///
 /// An image without an NTFS volume is no error: it is carved only. A volume or a file that
@@ -389,42 +374,10 @@ pub fn recover(
     out_dir: &Path,
     options: &RecoverOptions,
 ) -> Result<Report, Error> {
-    run(image, out_dir, None, options)
+    run(image, &output_dir(out_dir, None, options)?, options)
 }
 
-fn run(
-    image: Arc<dyn ReadAt>,
-    out_dir: &Path,
-    image_path: Option<&Path>,
-    options: &RecoverOptions,
-) -> Result<Report, Error> {
-    let output_error = |name: &str| {
-        let path = out_dir.join(name);
-        move |source| Error::Output { path, source }
-    };
-    if options.existing_files == ExistingFiles::Refuse {
-        for name in [RECOVER_REPORT, REBUILD_REPORT] {
-            let path = out_dir.join(name);
-            if std::fs::symlink_metadata(&path).is_ok() {
-                return Err(output_error(name)(io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    "a file is there already",
-                )));
-            }
-        }
-    }
-    let mut dir = evtx::rebuild::OutputDir::new(out_dir).existing_files(options.existing_files);
-    if let Some(path) = image_path {
-        // The rebuild never replaces the image; nor may this tool's report.
-        if is_same_file(path, &out_dir.join(RECOVER_REPORT)) {
-            return Err(output_error(RECOVER_REPORT)(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                "it is the image",
-            )));
-        }
-        dir = dir.protect(path);
-    }
-
+fn run(image: Arc<dyn ReadAt>, dir: &OutputDir, options: &RecoverOptions) -> Result<Report, Error> {
     // 1. Volumes, and the `.evtx` files of each.
     let started = Instant::now();
     let found = volumes::find(image.as_ref());
@@ -485,15 +438,6 @@ fn run(
         .map_err(Error::Carve)?;
     let scan_incomplete =
         files_over_limit > 0 || volume_scan_incomplete(&volume_reports, &found.notes);
-    let carve_counts = carve.as_ref().map(|carve| {
-        let mapped = !scan_incomplete
-            && found_files.iter().all(|f| {
-                f.report.state != FileState::Allocated
-                    || (!f.report.has_unmapped_clusters()
-                        && matches!(f.stream, Ok(_) | Err(NotRead::ResidentData)))
-            });
-        logs::carve_counts(carve, mapped.then_some(found_files.as_slice()))
-    });
     if carve.is_some() {
         info!("the image was carved in {:.1?}", started.elapsed());
     }
@@ -503,94 +447,62 @@ fn run(
     let budget = options
         .max_file_bytes
         .unwrap_or_else(|| image.len().saturating_mul(16).saturating_add(4 << 30));
-    let mut rebuild = logs::add_files(evtx::rebuild::Rebuild::new(), &mut found_files, budget);
-    let file_inputs = found_files
-        .iter()
-        .filter(|f| matches!(f.report.read, FileRead::Input { .. }))
-        .count();
+    let (mut rebuild, file_inputs) = logs::add_files(
+        Rebuild::new().recover_records(options.recover_records),
+        &mut found_files,
+        budget,
+    );
     if let Some(carve) = carve.as_mut() {
-        rebuild = rebuild.carve(carve);
+        rebuild = rebuild.carve(CarveInput::new("whole image", carve));
     }
-    let rebuild_options =
-        evtx::rebuild::RebuildOptions::new().recover_records(options.recover_records);
-    let rebuild_report = rebuild.options(rebuild_options).write_to(&dir)?;
-    info!("the logs were rebuilt in {:.1?}", started.elapsed());
+    let (rebuild, failure) = match rebuild.write_logs_to(dir) {
+        Ok(report) => (report, None),
+        Err(err) => (*err.report, Some(err.kind)),
+    };
+    info!("the rebuild took {:.1?}", started.elapsed());
 
-    let report = Report {
+    let carve = carve.as_ref().map(|carve| {
+        let mapped = !scan_incomplete
+            && found_files.iter().all(|f| {
+                f.report.state != FileState::Allocated
+                    || (!f.report.has_unmapped_clusters()
+                        && matches!(f.stream, Ok(_) | Err(NotRead::ResidentData)))
+            });
+        logs::carve_report(carve, file_inputs, mapped.then_some(found_files.as_slice()))
+    });
+    let recover = RecoveryReport {
         incomplete: scan_incomplete
-            || rebuild_report.is_incomplete()
+            || rebuild.is_incomplete()
             || found_files.iter().any(|f| f.report.is_incomplete()),
         image_size: image.len(),
         volumes: volume_reports,
         partition_table_notes: found.notes,
         files: found_files.into_iter().map(|f| f.report).collect(),
         files_over_limit,
-        carve: carve_counts.map(|c| CarveReport {
-            input: file_inputs,
-            chunks: c.chunks,
-            compressed_chunks: c.compressed_chunks,
-            reassembled_chunks: c.reassembled_chunks,
-            chunks_by_place: c.chunks_by_place,
-            lone_records: c.lone_records,
-            lone_records_with_synthetic_templates: c.lone_records_with_synthetic_templates,
-            lone_records_by_place: c.lone_records_by_place,
-            template_manifests: c.template_manifests,
-        }),
-        rebuild: rebuild_report,
+        carve,
+        error: None,
     };
-
-    dir.write_report(&report.rebuild)
-        .map_err(output_error(REBUILD_REPORT))?;
-    write_report(out_dir, options.existing_files, &report).map_err(output_error(RECOVER_REPORT))?;
+    let mut report = Report { recover, rebuild };
+    let saved = dir.write_json(RECOVER_REPORT, &report);
+    if let Err(err) = &saved {
+        report.recover.incomplete = true;
+        report.recover.error = Some(format!("could not write {RECOVER_REPORT}: {err}"));
+    }
+    // Preserve the typed rebuild failure even when its partial report could not be saved.
+    if let Some(source) = failure {
+        return Err(Error::Rebuild {
+            source,
+            report: Box::new(report),
+        });
+    }
+    if let Err(source) = saved {
+        return Err(Error::Output {
+            path: dir.path().join(RECOVER_REPORT),
+            source,
+            report: Some(Box::new(report)),
+        });
+    }
     Ok(report)
-}
-
-/// Writes `report` as [`RECOVER_REPORT`] into `dir`: under a temporary name first, then under
-/// its own, which replaces a file of that name only with [`ExistingFiles::Replace`].
-fn write_report(dir: &Path, existing: ExistingFiles, report: &Report) -> io::Result<()> {
-    let target = dir.join(RECOVER_REPORT);
-    let temporary = dir.join(format!("{RECOVER_REPORT}.{}.partial", std::process::id()));
-    // A file of that name that is there already is not this run's: leave it.
-    let mut file = std::fs::File::create_new(&temporary)?;
-    let written = (|| {
-        serde_json::to_writer_pretty(&mut file, report)?;
-        file.write_all(b"\n")?;
-        file.sync_all()?;
-        match existing {
-            ExistingFiles::Refuse => keep_new(&temporary, &target),
-            _ => std::fs::rename(&temporary, &target),
-        }
-    })();
-    // Gone already after a rename.
-    let _ = std::fs::remove_file(&temporary);
-    written
-}
-
-/// Gives `temporary` the name `target` only if no file has it: in one step with a hard link,
-/// which fails when `target` exists, or, on a file system without hard links, by copying it
-/// into a file of that name made with `create_new`, which fails the same way. A copy that fails
-/// halfway is removed: that file is this run's.
-fn keep_new(temporary: &Path, target: &Path) -> io::Result<()> {
-    match std::fs::hard_link(temporary, target) {
-        Err(err) if err.kind() != io::ErrorKind::AlreadyExists => {
-            let mut new = std::fs::File::create_new(target)?;
-            let copied = io::copy(&mut std::fs::File::open(temporary)?, &mut new)
-                .and_then(|_| new.sync_all());
-            if copied.is_err() {
-                let _ = std::fs::remove_file(target);
-            }
-            copied
-        }
-        linked => linked,
-    }
-}
-
-/// Whether `a` and `b` name the same file that exists.
-fn is_same_file(a: &Path, b: &Path) -> bool {
-    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => false,
-    }
 }
 
 /// `err` and its sources, joined by `: `.
@@ -608,70 +520,79 @@ fn error_chain(err: &dyn std::error::Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::synth::MemImage;
 
-    fn empty_report() -> Report {
-        Report {
-            incomplete: false,
-            image_size: 0,
-            volumes: Vec::new(),
-            partition_table_notes: Vec::new(),
-            files: Vec::new(),
-            files_over_limit: 0,
-            carve: None,
-            rebuild: RebuildReport::default(),
+    #[test]
+    fn a_report_created_during_the_scan_survives_and_the_caller_gets_the_result() {
+        struct Race(PathBuf);
+        impl ReadAt for Race {
+            fn len(&self) -> u64 {
+                4096
+            }
+
+            fn read_exact_at(&self, _: u64, buf: &mut [u8]) -> io::Result<()> {
+                std::fs::write(&self.0, b"other report")?;
+                buf.fill(0);
+                Ok(())
+            }
         }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(RECOVER_REPORT);
+        let image = Arc::new(Race(path.clone()));
+        let err = recover(image, dir.path(), &RecoverOptions::new().carve(false)).unwrap_err();
+        let report = err.report().unwrap();
+        assert!(report.recover.incomplete);
+        assert!(
+            report
+                .recover
+                .error
+                .as_ref()
+                .unwrap()
+                .contains(RECOVER_REPORT)
+        );
+        assert!(!report.rebuild.is_incomplete());
+        assert_eq!(std::fs::read(path).unwrap(), b"other report");
     }
 
     #[test]
-    fn write_report_leaves_a_temporary_file_that_it_did_not_create() {
+    fn a_report_never_touches_an_unrelated_temporary_file() {
         let dir = tempfile::tempdir().unwrap();
         let temporary = dir
             .path()
             .join(format!("{RECOVER_REPORT}.{}.partial", std::process::id()));
         std::fs::write(&temporary, b"someone else's").unwrap();
-
-        let result = write_report(dir.path(), ExistingFiles::Refuse, &empty_report());
-
-        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        let image = Arc::new(MemImage(vec![]));
+        recover(image, dir.path(), &RecoverOptions::new()).unwrap();
         assert_eq!(std::fs::read(&temporary).unwrap(), b"someone else's");
-        assert!(!dir.path().join(RECOVER_REPORT).exists());
-    }
-
-    fn temporary_files(dir: &Path) -> Vec<String> {
-        std::fs::read_dir(dir)
-            .unwrap()
-            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-            .filter(|name| name.ends_with(".partial"))
-            .collect()
+        assert!(dir.path().join(RECOVER_REPORT).is_file());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
     }
 
     #[test]
-    fn write_report_refuses_to_replace_a_report_and_removes_its_temporary_file() {
+    fn only_a_requested_replacement_changes_an_existing_report() {
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join(RECOVER_REPORT);
         std::fs::write(&target, b"earlier").unwrap();
-
-        let result = write_report(dir.path(), ExistingFiles::Refuse, &empty_report());
-
-        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        let options = RecoverOptions::new();
+        let image = || Arc::new(MemImage(vec![]));
+        let err = recover(image(), dir.path(), &options).unwrap_err();
+        assert!(
+            matches!(&err, Error::Output { source, .. } if source.kind() == io::ErrorKind::AlreadyExists)
+        );
+        assert!(err.report().is_none());
         assert_eq!(std::fs::read(&target).unwrap(), b"earlier");
-        assert!(temporary_files(dir.path()).is_empty());
-    }
-
-    #[test]
-    fn write_report_writes_a_new_report_or_replaces_one_when_asked() {
-        let dir = tempfile::tempdir().unwrap();
-        let target = dir.path().join(RECOVER_REPORT);
-
-        write_report(dir.path(), ExistingFiles::Refuse, &empty_report()).unwrap();
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        let replaced = recover(
+            image(),
+            dir.path(),
+            &options.on_existing(OnExisting::Replace),
+        )
+        .unwrap();
         let written: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&target).unwrap()).unwrap();
-        assert_eq!(written["image_size"], 0);
-        assert!(temporary_files(dir.path()).is_empty());
-
-        std::fs::write(&target, b"earlier").unwrap();
-        write_report(dir.path(), ExistingFiles::Replace, &empty_report()).unwrap();
-        assert_ne!(std::fs::read(&target).unwrap(), b"earlier");
-        assert!(temporary_files(dir.path()).is_empty());
+        assert_eq!(written["recover"]["image_size"], 0);
+        assert_eq!(written, serde_json::to_value(replaced).unwrap());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 }

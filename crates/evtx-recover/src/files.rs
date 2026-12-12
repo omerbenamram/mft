@@ -20,7 +20,7 @@ const BITMAP_RECORD: u64 = 6;
 /// One `.evtx` file that an MFT names, and what was done with it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct FileReport {
-    /// The volume it is on, by index in [`Report::volumes`](crate::Report::volumes).
+    /// The volume it is on, by index in [`RecoveryReport::volumes`](crate::RecoveryReport::volumes).
     pub volume: usize,
     /// Its MFT record number.
     pub record: u64,
@@ -110,7 +110,7 @@ pub enum FileRead {
     /// It was: its records are counted in the rebuild report's input `input`.
     Input {
         /// Its number among the rebuild's inputs, as `RebuildReport::inputs` and
-        /// `RebuiltFile::inputs` count them.
+        /// `RebuiltFile::from_inputs` count them.
         input: usize,
         /// What its first 8 bytes are.
         file_header: FileHeader,

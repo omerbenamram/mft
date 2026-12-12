@@ -1,33 +1,17 @@
-//! Everything that uses the `evtx` crate: carving the image, giving the rebuild the files read
-//! through NTFS and the carve as inputs of their own, and telling where in the image each
-//! carved chunk and lone record is.
-//!
-//! # The inputs of the rebuild
-//!
-//! Each `.evtx` file read through NTFS is one input of `evtx::rebuild::Rebuild`, read from the
-//! image as the rebuild asks for it, through the file's data runs. The carve is the last input.
-//! Of copies of a record, the rebuild writes the one from the most certain place (a chunk, then
-//! a compressed chunk, then a chunk's slack, then a lone record), and of copies from the same
-//! kind of place, the one from the first input. So a record that a file holds in a chunk is
-//! written from the file. A record written from the carve was found in no file, or found in a
-//! file only in a chunk's slack while the carve found it in a chunk. The rebuild's report does
-//! not say which records were found in both: see `RebuiltFile::inputs`.
-//!
-//! A file is given to the rebuild with a file header made here in place of its own first
-//! 4 KiB. A file header holds no records, and chunks are at fixed offsets after it, so this
-//! changes no record. It lets the rebuild read the chunks of a file whose header was
-//! overwritten, as a deleted file's can be, which would otherwise stop the whole rebuild.
+//! Read NTFS files through their data runs and locate carved data relative to their clusters.
+//! Each file is a separate rebuild input. The whole-image carve, when enabled, comes last.
 
 use std::io;
 use std::ops::Range;
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
 use evtx::carve::{CarvedEvtx, ChunkOrigin};
-use evtx::rebuild::Rebuild;
+use evtx::rebuild::{EvtxInput, Rebuild};
 use evtx::{EVTX_CHUNK_SIZE, EVTX_FILE_HEADER_SIZE};
 use forensic_image::{ReadAt, ReadAtCursor};
 use serde::Serialize;
 
+use crate::CarveReport;
 use crate::files::{CutShort, FileHeader, FileRead, FoundFile, NotRead};
 
 const FILE_MAGIC: &[u8; 8] = b"ElfFile\0";
@@ -46,63 +30,33 @@ pub(crate) fn carve(image: Arc<dyn ReadAt>) -> io::Result<Carve> {
     CarvedEvtx::new(ReadAtCursor::new(image))
 }
 
-/// A file read through NTFS, as the rebuild reads it: the file header made here, then the
-/// file's bytes after its own header, up to `len`.
-struct FileInput {
+/// The part of an NTFS stream within the file and byte limits. The rebuild reads its
+/// original header, including any damage, and can recover chunks even when it is gone.
+struct FilePrefix {
     stream: Arc<dyn ReadAt>,
     len: u64,
 }
 
-/// The header that each file is given (see the [module docs](self)).
-static FILE_HEADER: LazyLock<Vec<u8>> = LazyLock::new(file_header);
-
-impl ReadAt for FileInput {
+impl ReadAt for FilePrefix {
     fn len(&self) -> u64 {
         self.len
     }
 
     fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
-        let end = offset
-            .checked_add(buf.len() as u64)
-            .filter(|&end| end <= self.len)
-            .ok_or(io::ErrorKind::UnexpectedEof)?;
-        let in_header = HEADER.min(end).saturating_sub(offset) as usize;
-        if in_header > 0 {
-            let start = offset as usize;
-            buf[..in_header].copy_from_slice(&FILE_HEADER[start..start + in_header]);
+        if offset > self.len || buf.len() as u64 > self.len - offset {
+            return Err(io::ErrorKind::UnexpectedEof.into());
         }
-        let rest = &mut buf[in_header..];
-        if rest.is_empty() {
-            return Ok(());
-        }
-        self.stream.read_exact_at(offset.max(HEADER), rest)
+        self.stream.read_exact_at(offset, buf)
     }
 }
 
-/// An EVTX file header for a file of chunks at their fixed offsets, as `evtx` writes the one
-/// of a carve: version 3.1, marked dirty, with its CRC32. The parser counts the chunks from the
-/// file's size and finds the oldest from their headers, so the counts here are no matter.
-fn file_header() -> Vec<u8> {
-    let mut header = vec![0u8; EVTX_FILE_HEADER_SIZE];
-    header[..8].copy_from_slice(FILE_MAGIC);
-    header[32..36].copy_from_slice(&128u32.to_le_bytes());
-    header[36..38].copy_from_slice(&1u16.to_le_bytes());
-    header[38..40].copy_from_slice(&3u16.to_le_bytes());
-    header[40..42].copy_from_slice(&(EVTX_FILE_HEADER_SIZE as u16).to_le_bytes());
-    // Dirty.
-    header[120..124].copy_from_slice(&1u32.to_le_bytes());
-    let checksum = crc32fast::hash(&header[..120]);
-    header[124..128].copy_from_slice(&checksum.to_le_bytes());
-    header
-}
-
 /// Adds each file of `files` that can be read to `rebuild`, in order, up to `budget` bytes of
-/// all of them, and sets what each file's report says about it. Returns the rebuild.
+/// all of them, and sets what each file's report says about it. Returns the rebuild and the next input number.
 pub(crate) fn add_files<'a>(
     mut rebuild: Rebuild<'a>,
     files: &mut [FoundFile],
     mut budget: u64,
-) -> Rebuild<'a> {
+) -> (Rebuild<'a>, usize) {
     let mut input = 0usize;
     for file in files {
         let stream = match &file.stream {
@@ -152,9 +106,15 @@ pub(crate) fn add_files<'a>(
             cut_short,
         };
         input += 1;
-        rebuild = rebuild.evtx(ReadAtCursor::new(FileInput { stream, len }));
+        let report = &file.report;
+        let label = format!(
+            "volume {}, MFT {}-{}, {}",
+            report.volume, report.record, report.sequence, report.path
+        );
+        let reader = ReadAtCursor::new(FilePrefix { stream, len });
+        rebuild = rebuild.evtx(EvtxInput::from_reader(label, reader));
     }
-    rebuild
+    (rebuild, input)
 }
 
 /// How many carved chunks, or lone records, are where in the image, compared with the
@@ -182,23 +142,16 @@ impl PlaceCounts {
     }
 }
 
-/// What the carve found, and where.
-pub(crate) struct CarveCounts {
-    pub chunks: u64,
-    pub compressed_chunks: u64,
-    pub reassembled_chunks: u64,
-    pub chunks_by_place: Option<PlaceCounts>,
-    pub lone_records: u64,
-    pub lone_records_with_synthetic_templates: u64,
-    pub lone_records_by_place: Option<PlaceCounts>,
-    pub template_manifests: u64,
-}
-
 /// Counts what `carve` found, and where each carved chunk and lone record is compared with the
 /// clusters of allocated files. Without a complete map, count only what was found.
-pub(crate) fn carve_counts(carve: &Carve, files: Option<&[FoundFile]>) -> CarveCounts {
+pub(crate) fn carve_report(
+    carve: &Carve,
+    input: usize,
+    files: Option<&[FoundFile]>,
+) -> CarveReport {
     let allocated = files.map(AllocatedFiles::new);
-    let mut counts = CarveCounts {
+    let mut counts = CarveReport {
+        input,
         chunks: 0,
         compressed_chunks: 0,
         reassembled_chunks: 0,
@@ -212,21 +165,15 @@ pub(crate) fn carve_counts(carve: &Carve, files: Option<&[FoundFile]>) -> CarveC
         lone_records_by_place: files.map(|_| PlaceCounts::default()),
         template_manifests: carve.template_manifests().len() as u64,
     };
-    for n in 0..carve.chunk_count() {
-        let extents = match carve.chunk_origin(n) {
-            Some(ChunkOrigin::Raw { extents, .. }) => extents,
-            Some(ChunkOrigin::Lznt1 { extents, .. }) => {
-                counts.compressed_chunks += 1;
-                extents
-            }
-            _ => continue,
+    for origin in carve.chunk_origins() {
+        let ChunkOrigin::Carved(chunk) = origin else {
+            continue;
         };
         counts.chunks += 1;
-        if extents.len() > 1 {
-            counts.reassembled_chunks += 1;
-        }
+        counts.compressed_chunks += u64::from(chunk.compression.is_some());
+        counts.reassembled_chunks += u64::from(chunk.is_reassembled());
         if let (Some(map), Some(places)) = (&allocated, &mut counts.chunks_by_place) {
-            let (inside, total) = map.overlap(extents.iter().cloned());
+            let (inside, total) = map.overlap(chunk.extents.iter().cloned());
             places.add(inside, total);
         }
     }
@@ -285,43 +232,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_file_header_reads_as_one() {
-        let header = file_header();
-        let parsed = evtx::EvtxFileHeader::from_stream(&mut io::Cursor::new(&header)).unwrap();
-        assert!(parsed.validate_checksum());
-        assert_eq!(parsed.header_block_size, 4096);
-    }
+    fn a_limited_stream_keeps_the_original_header_and_stops_at_its_limit() {
+        use std::io::{Read, Seek, SeekFrom};
 
-    struct Mem(Vec<u8>);
-
-    impl ReadAt for Mem {
-        fn len(&self) -> u64 {
-            self.0.len() as u64
-        }
-
-        fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
-            let start = offset as usize;
-            let src = self
-                .0
-                .get(start..start + buf.len())
-                .ok_or(io::ErrorKind::UnexpectedEof)?;
-            buf.copy_from_slice(src);
-            Ok(())
-        }
-    }
-
-    #[test]
-    fn a_file_input_has_the_made_up_header_then_the_file() {
-        let input = FileInput {
-            stream: Arc::new(Mem(vec![7u8; 5000])),
+        let input = FilePrefix {
+            stream: Arc::new(crate::synth::MemImage(vec![7; 5000])),
             len: 4500,
         };
-        let mut buf = vec![0u8; 200];
+        let mut buf = [0; 200];
         input.read_exact_at(4000, &mut buf).unwrap();
-        assert_eq!(&buf[..96], &FILE_HEADER[4000..]);
-        assert!(buf[96..].iter().all(|&b| b == 7));
-        assert!(input.read_exact_at(4400, &mut buf).is_err());
-        assert!(input.read_exact_at(u64::MAX, &mut buf).is_err());
+        assert_eq!(buf, [7; 200]);
+        for offset in [4400, u64::MAX] {
+            assert_eq!(
+                input.read_exact_at(offset, &mut buf).unwrap_err().kind(),
+                io::ErrorKind::UnexpectedEof
+            );
+        }
+        let mut cursor = ReadAtCursor::new(input);
+        assert_eq!(cursor.seek(SeekFrom::End(-100)).unwrap(), 4400);
+        assert_eq!(cursor.read(&mut buf).unwrap(), 100);
+        assert_eq!(cursor.read(&mut buf).unwrap(), 0);
     }
 
     #[test]

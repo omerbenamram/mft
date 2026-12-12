@@ -24,21 +24,21 @@ or VHDX. Nothing is converted or copied.
 evtx-recover disk.E01 -o recovered
 ```
 
-It prints a summary and writes into `recovered/`:
+The command writes a set of `.evtx` files and one `recover-report.json` in `recovered/`.
+Files are named `<channel>_<computer>.evtx`. A log that was cleared can have later generations
+such as `_gen2`. Records that name no log go into `unknown-log.evtx`.
 
-- the rebuilt `.evtx` files of each log, named `<channel>_<computer>.evtx` (with `_gen2` and on
-  for a log that was cleared, and `unknown-log.evtx` for records that name no log);
-- `rebuild-report.json`, the report of `evtx::rebuild`: for each file written, its records, how
-  many came from each input, where they were found (chunk, compressed chunk, slack, lone record)
-  and the record IDs missing; and for each input, what it held and what was lost;
-- `recover-report.json`, this tool's own report: the volumes and partition tables found, each
-  `.evtx` file found (volume, MFT record, path, allocated or deleted, size, how it is stored,
-  fragments, and its number among the rebuild's inputs, or why it was not read), and what
-  carving found, with the carve's number among the inputs. The inputs are numbered in the order
-  of the files, and the carve comes last.
+The report has two sections. Pass `--json` to print that same object in place of the summary.
 
-`--json` prints both reports as one JSON object, `{"recover": ..., "rebuild": ...}`, instead of
-the summary. The default scan searches for chunks, lone records and template manifests.
+- `recover` describes the volumes and partition tables, each allocated or deleted file that
+  NTFS named, its MFT record, path, storage and fragments, and what the whole-image scan found.
+  A file's `input` is its index in `rebuild.inputs`. A file skipped before the rebuild has a
+  reason instead. The carve is the last input.
+- `rebuild` lists each input with its label and losses. Each file under `rebuild.logs[].files`
+  includes its records, missing IDs, chosen inputs (`from_inputs`) and how many records the
+  file scan and the carve both found (`found_in.both`).
+
+The default scan searches for chunks, lone records and template manifests.
 It also uses lone records to reassemble fragmented chunks. Use `--no-carve` to read only files
 found through NTFS. Both paths include old records from chunk slack unless you pass
 `--no-recover-records`. A blank channel appears as `unknown channel` in the summary and stays
@@ -46,17 +46,20 @@ empty in JSON.
 
 Use `--overwrite` to replace existing output files. The image itself is always protected.
 If other `.evtx` files are present, it leaves them untouched and warns on standard error. Use
-the files listed in `rebuild-report.json` to identify the logs from this run.
+only the files listed under `rebuild.logs[].files` to identify the logs from this run.
+A report left by an older version under another name stays untouched.
 
 The exit status also applies to `--json`.
 
 - **0** means recovery completed, even if no NTFS volumes or logs were found. Gaps in record
   IDs alone do not indicate a read failure.
 - **1** means the image could not be opened or carved, or the output could not be written.
+  If the rebuild stops, the command still tries to save the partial report with the error
+  and completed files. `--json` prints that report even when it could not be saved.
 - **2** means the command-line arguments were invalid.
 - **3** means partial results were written. The scan skipped a volume or file, a read failed,
-  or the rebuild lost data. Check `incomplete` in `recover-report.json` for the whole run.
-  The same field in `rebuild-report.json` covers only the inputs passed to the rebuild.
+  or the rebuild lost data. Check `recover.incomplete` for the whole run.
+  `rebuild.incomplete` covers only the inputs passed to the rebuild.
 
 ## Library
 
@@ -65,30 +68,32 @@ use evtx_recover::{RecoverOptions, recover_path};
 
 let options = RecoverOptions::new();
 let report = recover_path("evidence/disk.E01", "recovered", &options)?;
-for log in report.logs() {
+for log in &report.rebuild.logs {
+    let found = log.found_in();
     println!(
-        "{:?}: {} records, {} from files read through NTFS, {} from the carve",
-        log.log, log.records, log.from_files, log.from_carve,
+        "{:?} — {} only in files, {} only in the carve, {} in both",
+        log.name, found.evtx_only, found.carve_only, found.both,
     );
 }
 # Ok::<(), evtx_recover::Error>(())
 ```
 
 `recover` takes an image already opened, as an `Arc<dyn forensic_image::ReadAt>`.
+`recover_path` also protects the input path and hard links to it against replacement.
+By default an existing report stops the run before it reads the image. Use
+`RecoverOptions::on_existing(evtx_recover::OnExisting::Replace)` to replace regular files.
+On failure, `Error::report()` returns the partial report when one is available.
 
 ## What to know
 
-- **Which records are the same.** Two records of a log with the same record ID, timestamp and
-  XML rendering are one record found twice, as `evtx::rebuild` compares them. A record carved
-  outside its chunk whose template was not found comes out with a synthetic template: it renders
-  differently from the same record read with its chunk, so it is written as one more record,
-  under the unknown log.
-- **Files or carve.** Of copies of a record, the rebuild writes the one from the most certain
-  place, and of copies from the same kind of place, the one from the first input: the files
-  come before the carve. So `from_files` counts the records that a file holds in a chunk, which
-  carving often found too, and `from_carve` the records found in no file, or found in a file
-  only in a chunk's slack while the carve found them in a chunk. How many records both found
-  is not reported: `evtx::rebuild` does not say.
+- **Which records are the same.** The rebuild compares log identity, record ID, timestamp
+  and rendered content. If a lone record lacks its template, its rendering can differ from
+  that of a record in a whole chunk. A shared ID and time alone do not establish a match.
+  The carve's synthetic template count describes discovery, before the rebuild drops copies.
+- **Which copy was written.** The rebuild prefers a record from an intact chunk, then a
+  compressed chunk, then slack, then a lone record. Among equally good copies it takes the
+  first input. The files come before the carve. The summary's `from files` and `from the carve`
+  are the chosen copies. A record `found by both` is already included in one of those counts.
 - **Inside or outside the files.** For each carved chunk and each record carved outside a
   chunk, `recover-report.json` says whether its bytes lie inside the clusters of the allocated
   `.evtx` files, partly, or outside them (in free clusters, deleted files among them, in other
@@ -101,9 +106,10 @@ for log in report.logs() {
   the extension records its attribute list names, only those that still point back at it are
   read: another file may have reused the rest. `clusters_missing` counts the clusters that no
   record maps any more, which read as zeros.
-- **A file whose header is gone.** Each file is read with a file header made by this tool in
-  place of its own first 4 KiB, which holds no records: its chunks are at fixed offsets. So a
-  file whose header was overwritten still gives its chunks; `file_header` says what was there.
+- **A file whose header is gone.** The rebuild reads the original bytes. When the header
+  cannot be parsed, it still looks for chunks at their fixed offsets. The scan's
+  `file_header` describes the first eight bytes. The rebuild input's `damaged_file_header`
+  tells you whether the engine had to read past a damaged header.
 - **What is not read.** EFS-encrypted files and BitLocker volumes are not decrypted, and are
   reported as not read. Volume shadow copies are not read as such (carving finds their chunks).
   A volume that no partition table names is not looked for through NTFS (carving covers it), nor

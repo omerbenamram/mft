@@ -26,6 +26,14 @@ fn unpack(name: &str, dir: &std::path::Path) -> PathBuf {
     out
 }
 
+fn rebuilt_files(json: &serde_json::Value) -> impl Iterator<Item = &serde_json::Value> {
+    json["rebuild"]["logs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|log| log["files"].as_array().unwrap())
+}
+
 #[test]
 fn help_explains_full_recovery_and_the_file_only_option() {
     let out = Command::cargo_bin("evtx-recover")
@@ -57,8 +65,9 @@ fn file_only_recovery_still_includes_slack_unless_disabled() {
             .assert()
             .success();
         let json: serde_json::Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
-        let files = json["rebuild"]["files"].as_array().unwrap();
-        let records: u64 = files.iter().map(|f| f["records"].as_u64().unwrap()).sum();
+        let records: u64 = rebuilt_files(&json)
+            .map(|f| f["records"].as_u64().unwrap())
+            .sum();
         assert_eq!(records, expected);
     }
 }
@@ -90,11 +99,17 @@ fn prints_a_summary_and_writes_the_logs() {
     assert!(
         stdout.contains(
             "Microsoft-Windows-LanguagePackSetup/Operational on DESKTOP-1N4R894: 16 records in \
-             1 files, 0 from files, 16 from the carve"
+             1 file, 0 from files, 16 from the carve, 0 found by both"
         ),
         "{stdout}"
     );
     assert!(stdout.contains("1 put together from pieces"), "{stdout}");
+    assert!(
+        stdout.contains("4 from files, 0 from the carve, 4 found by both"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("1 files,"), "{stdout}");
+    assert!(!stdout.contains("rebuild-report.json"));
     assert!(out_dir.join("Security_temporal.evtx").exists());
 }
 
@@ -113,6 +128,7 @@ fn skipping_files_makes_the_location_of_carved_data_unknown() {
     let json: serde_json::Value =
         serde_json::from_slice(&std::fs::read(out_dir.join(evtx_recover::RECOVER_REPORT)).unwrap())
             .unwrap();
+    let json = &json["recover"];
     assert_eq!(json["files_over_limit"], 4);
     assert_eq!(out.status.code(), Some(3));
     assert_eq!(json["incomplete"], true);
@@ -143,6 +159,11 @@ fn prints_the_report_as_json() {
         String::from_utf8_lossy(&out.stderr)
     );
     let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        std::fs::read(dir.path().join("out/recover-report.json")).unwrap(),
+        out.stdout
+    );
+    assert!(!dir.path().join("out/rebuild-report.json").exists());
     let report = &json["recover"];
     assert_eq!(report["incomplete"], false);
     assert_eq!(report["files"].as_array().unwrap().len(), 4);
@@ -151,12 +172,77 @@ fn prints_the_report_as_json() {
     assert_eq!(report["volumes"][0]["status"], "read");
     assert_eq!(json["rebuild"]["inputs"].as_array().unwrap().len(), 4);
     assert!(
-        json["rebuild"]["files"]
+        json["rebuild"]["logs"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|file| file["log"]["channel"] == "")
+            .any(|log| log["name"]["channel"] == "")
     );
+}
+
+#[test]
+fn a_fatal_rebuild_preserves_the_same_partial_report_on_disk_and_stdout() {
+    let dir = tempfile::tempdir().unwrap();
+    let image = unpack("disk.vmdk", dir.path());
+    let output = dir.path().join("out");
+    std::fs::create_dir(&output).unwrap();
+    let conflict = output.join("Security_IE8Win7.evtx");
+    std::fs::write(&conflict, b"older log").unwrap();
+    let out = Command::cargo_bin("evtx-recover")
+        .unwrap()
+        .arg(&image)
+        .args(["--no-carve", "--json", "-o"])
+        .arg(&output)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(std::fs::read(&conflict).unwrap(), b"older log");
+    assert_eq!(
+        std::fs::read(output.join("recover-report.json")).unwrap(),
+        out.stdout
+    );
+    assert!(!output.join("rebuild-report.json").exists());
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["recover"]["incomplete"], true);
+    assert_eq!(json["rebuild"]["incomplete"], true);
+    assert!(
+        json["rebuild"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("Security_IE8Win7.evtx")
+    );
+    assert_eq!(json["recover"]["files"].as_array().unwrap().len(), 4);
+    let files: Vec<_> = rebuilt_files(&json).collect();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0]["file_name"], "Security_temporal.evtx");
+    assert_eq!(files[0]["records"], 7);
+    assert!(output.join("Security_temporal.evtx").is_file());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("after writing 1 file:"));
+}
+
+#[test]
+fn a_report_hard_link_to_the_image_is_rejected_before_recovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let image = unpack("disk.vmdk", dir.path());
+    let report = dir.path().join(evtx_recover::RECOVER_REPORT);
+    std::fs::hard_link(&image, &report).unwrap();
+    let bytes = std::fs::read(&image).unwrap();
+    let out = Command::cargo_bin("evtx-recover")
+        .unwrap()
+        .arg(&image)
+        .args(["--json", "--overwrite", "-o"])
+        .arg(dir.path())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert_eq!(std::fs::read(&report).unwrap(), bytes);
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+}
+
+#[test]
+fn missing_arguments_are_a_usage_error() {
+    Command::cargo_bin("evtx-recover").unwrap().assert().code(2);
 }
 
 #[test]
@@ -183,12 +269,17 @@ fn partial_json_distinguishes_rebuild_loss_from_a_skipped_file() {
         let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(json["recover"]["incomplete"], true);
         assert_eq!(json["rebuild"]["incomplete"], rebuild_lost_records);
+        assert_eq!(
+            std::fs::read(output.join(evtx_recover::RECOVER_REPORT)).unwrap(),
+            out.stdout
+        );
+        assert!(!output.join("rebuild-report.json").exists());
         let stderr = String::from_utf8(out.stderr).unwrap();
         if args.is_empty() {
             assert!(!stderr.contains("other .evtx"), "{stderr}");
         } else {
             assert!(stderr.contains("7 other .evtx"), "{stderr}");
-            assert_eq!(json["rebuild"]["files"].as_array().unwrap().len(), 1);
+            assert_eq!(rebuilt_files(&json).count(), 1);
             let logs = output
                 .read_dir()
                 .unwrap()
