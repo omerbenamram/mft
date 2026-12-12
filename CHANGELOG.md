@@ -8,33 +8,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - The workspace's `ntfs` tools (`ntfs-info`, `ntfs-mount`) and the NTFS explorer GUI open VMware VMDK disks (flat, sparse, `streamOptimized` and snapshots) and Hyper-V VHDX and VHD disks (fixed, dynamic and differencing, with a VHDX log replayed in memory), read by the new `vmdk` and `vhdx` crates. `Image::open` moved to the new `disk-image` crate, which `ntfs::image` re-exports.
-- `evtx-recover` reads allocated and deleted Windows event logs through NTFS and searches the whole disk image for chunks, lone records and their templates. It handles raw, E01, AFF, VMDK, VHD and VHDX images. It reassembles fragmented chunks, writes each event once and reports which sources held it. Use `--no-carve` to read only files found through NTFS and `--no-recover-records` to skip old records in chunk slack. The unpublished library offers `carve(bool)` and `recover_records(bool)`.
-- Recovery checks both GPT copies and MBR partitions, including extended partitions. It reads deleted files only through MFT records that still belong to them. The report counts missing clusters and unscanned MFT records. An unreadable MFT sector costs only the records it contains. A mismatch between the boot sector and MFT record size stops recovery from that volume. The summary escapes control and text-direction characters in names from the image.
-- `forensic-image` adds `ReadAtCursor` to use any `ReadAt` as `Read + Seek` and implements `ReadAt` for `Arc<T>`.
-
-- The workspace's `ntfs` crate has `FileSystem::open_data_stream_from_records`, which opens a non-resident stream from a given set of MFT records only, each extent at the VCN its own attribute states, without following the attribute list. VCNs that none of the records maps read as zeros and are counted in `RecordsStream::missing_clusters`. It is for deleted files, whose attribute list can name records that another file has since reused.
+- `evtx-recover disk.E01 -o recovered` reads allocated and deleted event logs from NTFS
+  and carves the whole image, including compressed and fragmented chunks, isolated records
+  and templates. It accepts raw, E01, AFF, VMDK, VHD and VHDX images. Use `--no-carve`
+  for files only or `--no-recover-records` to skip chunk slack in both paths.
+- `recover-report.json` and `--json` give the same result. `recover` lists the volumes,
+  files, MFT records and carve results. `rebuild.logs` lists completed files, missing IDs,
+  chosen sources and records found by both methods. Recovery exits with 3 after partial
+  success and 1 on failure. A stopped rebuild keeps its partial report.
+- Recovery bounds file reads to the volume, partition and image. It gives allocated files
+  priority over deleted ones, checks deleted runs against the allocation bitmap and counts
+  fragments in file order. An incomplete map leaves carved location counts unknown.
+  Output replacement requires `--overwrite` and protects the image and its hard links.
+- `forensic-image` adds `ReadAtCursor` for `Read + Seek` access and implements `ReadAt`
+  for `Arc<T>`. The `ntfs` crate adds `FileSystem::open_data_stream_from_records` to open a
+  deleted stream from known extents. Unmapped clusters read as zeros and are counted in
+  `RecordsStream::missing_clusters`.
 
 ### Changed
-- **Breaking:** `evtx-recover` writes one `recover-report.json` with the same `recover` and `rebuild` sections as `--json` and the Rust `Report`. The logs are grouped under `rebuild.logs`. Their files show both the selected inputs and how many records were found through NTFS and by carving. Each NTFS input names its volume, MFT record, sequence and path. Rust callers use `RecoverOptions::on_existing(OnExisting::Replace)` to allow replacement. A failed rebuild preserves a partial report through `Error::report()` and tries to write it to disk.
-- Recovery passes original file headers to the rebuild, which can report a damaged header and still read the chunks. It protects hard links to the image and refuses to replace symbolic links or special files.
-- The workspace's `ewf` crate decodes chunks of E01, S01 and Ex01 images in parallel for long reads and for `EwfReader::verify`. All readers share up to one fewer helper thread than the system reports available CPUs. Each caller also decodes chunks itself, even when no helper is free or a thread cannot start. The reader reserves at most 32 KiB to start decompressing each chunk and shares its decoded bytes with the cache. On the 20 GiB CFReDS data-leakage E01, on 4 cores, reading the whole image took 28 s instead of 78 s, `verify` 20 s instead of 73 s, and `evtx-recover` 27 s instead of 90 s. The bytes and the errors are the same as before.
+- The `ewf` crate decodes E01, S01 and Ex01 chunks in parallel for long reads and
+  `EwfReader::verify`. Callers share a limited number of helper threads. Each caller can
+  also decode on its own. The reader shares decoded bytes with its cache and starts
+  decompressing with at most 32 KiB per chunk.
 - `Image::open` in the workspace's `ntfs` crate chooses the format by the file's content, and by the extension only when no signature matches. An EWF or AFF image under another name, or a fixed VHD named `.img`, used to be read as raw bytes (the VHD with its 512-byte footer at the end); it is now read as its format.
 
 ### Fixed
-- `evtx-recover` opens the allocation bitmap only for deleted files. It keeps block counts and caches up to four 4 KiB blocks so nearby fragments can reuse the same reads. It counts unreadable ranges and padding beyond the last cluster as unchecked.
-- `evtx-recover` prepares the report before opening the image. It refuses to overwrite a report that appeared during the scan, even with `--overwrite`. If both a log and the report fail to save, the error tells you about both failures.
-- `evtx-recover` gives allocated files priority over deleted ones for the byte budget and when choosing between equally good copies of a record. The report still lists files in MFT order.
-- `evtx-recover` stops NTFS reads and file extent maps at the end of the volume, partition or image, whichever comes first. Carving still covers the whole image.
-- When an MFT read fails, `evtx-recover` reads that range one record at a time without retrying the whole range for every record.
-- `evtx-recover` counts a backward jump between adjacent runs as two fragments. Sorting the runs by disk position used to hide that jump.
-- When `evtx-recover` cannot open the full `$MFT`, it warns and scans the runs in record 0. It reports the remaining records as unscanned even when the attribute list was readable at first.
-- The `evtx-recover` summary labels blank channels as `unknown channel` and keeps the original value in JSON.
-- `evtx-recover` warns on standard error when the output directory contains other `.evtx` files, including logs left by a previous run with `--overwrite`. It leaves those files untouched.
-- **Breaking:** `evtx-recover` exits with status 3 after writing partial results, including with `--json`. `recover.incomplete` covers the whole run. `rebuild.incomplete` covers only the rebuild.
-- **Breaking:** `evtx-recover` reports `chunks_by_place` and `lone_records_by_place` as `null` (`None` in Rust) when it cannot map every allocated log. It used to count carved data in skipped files as outside allocated logs.
-- The workspace's `ewf` crate fails a read that would end past byte `u64::MAX` of the media with `UnexpectedEof`, instead of returning bytes from the wrong place. A crafted Ex01 can claim media of exactly `u64::MAX` bytes.
-- The workspace's `ewf` crate refuses a chunk whose table entry claims more stored bytes than a chunk of the image's chunk size can need (the chunk size, plus 1/64 of it, plus 1024 bytes), before it allocates a buffer for them. A crafted image could claim gigabytes for each chunk. No image written by libewf or EnCase that the tests read comes within a kilobyte of that bound.
-- The workspace's `ntfs` crate reads every record of a fragmented `$MFT` whose `$DATA` extents continue in extension records named by the `$ATTRIBUTE_LIST` of record 0. It used to read only the records that the first extent maps, so on such a volume `Volume::mft_record_capacity` was too small and every record past the first extent failed to read. When the attribute list names a record that does not hold the extent, the volume still opens with the first extent, as before, and a warning is logged.
+- EWF reads past `u64::MAX` return `UnexpectedEof`. EWF readers reject oversized stored
+  chunks before allocating buffers for them.
+- The `ntfs` crate reads fragmented `$MFT` data across extension records. If later
+  extents cannot be opened, recovery scans the runs in record 0 and reports unscanned
+  records. A failed batch read falls back to individual records in that range.
 
 ## [0.11.0] - 2026-12-05
 

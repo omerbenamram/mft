@@ -1,22 +1,13 @@
 # `evtx-recover` — event logs from a disk image, in one step
 
-`evtx-recover` takes a disk image and recovers the Windows event logs (EVTX) on it, from two
-sources at once:
+`evtx-recover` reads Windows event logs from a disk image and writes new `.evtx` files
+grouped by computer and channel. It reads raw, E01 (EWF), AFF, VMDK, VHD and VHDX images
+directly. Work from a stable copy because recovery can read the same chunk more than once.
 
-- **The file system.** Each NTFS volume of the image (the image itself, or a partition of its MBR
-  or GPT) has its MFT read, and every `.evtx` file it names is read through NTFS: allocated files,
-  and deleted files whose MFT record still holds their data runs. Following the data runs gives a
-  fragmented or NTFS-compressed log whole, which a signature carver can't.
-- **Carving.** The whole image is carved for EVTX chunks and for records outside any chunk, with
-  the carver of the [`evtx`](https://github.com/omerbenamram/evtx) crate. This covers slack,
-  unallocated space, areas outside any volume, and logs whose file is gone.
-
-Each file, read through NTFS as it is needed, and the carve are inputs of their own to
-`evtx::rebuild`, which writes each record once, into a set of `.evtx` files for each log
-(computer and channel), and reports how many records of each file came from each input.
-
-The image is read in place, in any format the workspace opens: raw, E01 (EWF), AFF, VMDK, VHD
-or VHDX. Nothing is converted or copied.
+- **NTFS files.** Recovery follows data runs for allocated files and deleted files whose
+  MFT records still identify their contents. This can recover a fragmented log in full.
+- **Carving.** Recovery searches the whole image for chunks and isolated records, including
+  in unallocated space and outside partitions.
 
 ## Command line
 
@@ -89,9 +80,10 @@ On failure, `Error::report()` returns the partial report when one is available.
 ## What to know
 
 - **Which records are the same.** The rebuild compares log identity, record ID, timestamp
-  and rendered content. If a lone record lacks its template, its rendering can differ from
-  that of a record in a whole chunk. A shared ID and time alone do not establish a match.
-  The carve's synthetic template count describes discovery, before the rebuild drops copies.
+  and rendered content. A lone record missing a template can also match a record in a
+  complete chunk by its exact original bytes. The complete copies must agree on the log,
+  rendering and templates. A shared ID and time alone do not establish a match. The carve
+  counts synthetic templates before the rebuild drops copies.
 - **Which copy was written.** The rebuild prefers a record from an intact chunk, then a
   compressed chunk, then slack, then a lone record. Among equally good copies it takes the
   first input. Allocated files come first, then deleted files, then the carve. The file list
@@ -104,8 +96,8 @@ On failure, `Error::report()` returns the partial report when one is available.
   allocated files incomplete, `chunks_by_place` and `lone_records_by_place` are `null`. The
   totals still count all chunks and lone records found.
 - **Deleted files.** A deleted file is read from the clusters its MFT record names. Those
-  clusters are free, and may hold another file's data since: `clusters_now_in_use` says how many
-  of them `$Bitmap` marks in use now, and the rebuild keeps only what reads as EVTX chunks. Of
+  clusters may now hold another file's data. `clusters_now_in_use` counts those that
+  `$Bitmap` marks in use. The rebuild keeps only what reads as EVTX chunks. Of
   the extension records its attribute list names, only those that still point back at it are
   read: another file may have reused the rest. `clusters_missing` counts the clusters that no
   record maps any more, which read as zeros.
@@ -119,6 +111,6 @@ On failure, `Error::report()` returns the partial report when one is available.
   is a file system other than NTFS. Partitions are found with 512-byte sectors in an MBR, and with
   512- or 4096-byte sectors in a GPT.
 - **Limits.** At most 65,535 `.evtx` files are read (`--max-files`; the rebuild takes 65,536
-  inputs, one of which is the carve), each up to the most an EVTX file holds (a header and
+  inputs, reserving one for the carve), each up to the most an EVTX file holds (a header and
   65,535 chunks). The combined input size is limited to 16 times the image's size plus 4 GiB.
-  The rebuild may read each input more than once. What a limit leaves out is reported.
+  Recovery reports what each limit leaves out.
