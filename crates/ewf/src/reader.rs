@@ -818,7 +818,7 @@ impl Ewf2Reader {
     }
 
     /// Decodes chunk `chunk_index` from its segment file, without the cache.
-    fn decode_chunk_at(&self, chunk_index: u64) -> Result<Decoded> {
+    fn decode_chunk_at(&self, chunk_index: u64) -> Result<Chunk> {
         if chunk_index >= self.chunk_count() {
             return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
         }
@@ -835,7 +835,7 @@ impl Ewf2Reader {
 
         let chunk = if is_pattern_fill {
             // Pattern fill: the "offset" field stores an 8-byte fill pattern.
-            Decoded::Pattern(entry.offset_raw)
+            Chunk::Pattern(entry.offset_raw)
         } else {
             let data_offset = u64::from_le_bytes(entry.offset_raw);
             let data_size = usize::try_from(entry.size)
@@ -852,7 +852,8 @@ impl Ewf2Reader {
                 data_offset.saturating_add(data_size as u64),
             )?;
             let expected_len = expected_chunk_len(self.media_size, self.chunk_size, chunk_index);
-            Decoded::Data(self.decode_chunk(&slice, is_compressed, is_checksumed, expected_len)?)
+            let data = self.decode_chunk(&slice, is_compressed, is_checksumed, expected_len)?;
+            Chunk::Data(Arc::new(data))
         };
 
         Ok(chunk)
@@ -1609,7 +1610,7 @@ impl Ewf1Reader {
     }
 
     /// Decodes chunk `chunk_index` from its segment file, without the cache.
-    fn decode_chunk_at(&self, chunk_index: u64) -> Result<Decoded> {
+    fn decode_chunk_at(&self, chunk_index: u64) -> Result<Chunk> {
         if chunk_index >= self.chunk_count() {
             return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
         }
@@ -1620,12 +1621,8 @@ impl Ewf1Reader {
 
         let slice = read_file_range(&segment.file, segment.file_len, start, end)?;
         let expected_len = expected_chunk_len(self.media_size, self.chunk_size, chunk_index);
-        Ok(Decoded::Data(decode_chunk_v1(
-            &slice,
-            is_compressed,
-            self.chunk_size,
-            expected_len,
-        )?))
+        let data = decode_chunk_v1(&slice, is_compressed, self.chunk_size, expected_len)?;
+        Ok(Chunk::Data(Arc::new(data)))
     }
 
     fn group_for_chunk(&self, chunk_index: u64) -> Result<(&Ewf1Segment, &Ewf1ChunkGroup, usize)> {
@@ -1960,8 +1957,8 @@ pub(crate) fn expected_chunk_len(media_size: u64, chunk_size: usize, chunk_index
 /// file.
 #[derive(Debug, Clone)]
 enum Chunk {
-    /// The leading bytes of the chunk.
-    Data(Arc<[u8]>),
+    /// Share the decoder's allocation with the cache without copying its bytes.
+    Data(Arc<Vec<u8>>),
     /// A chunk that repeats an 8-byte pattern (EWF2 pattern fill).
     Pattern([u8; 8]),
 }
@@ -1970,46 +1967,15 @@ impl Chunk {
     /// Copies `buf.len()` bytes of the chunk into `buf`, starting `within` bytes into it.
     fn copy_to(&self, within: usize, buf: &mut [u8]) {
         match self {
-            Chunk::Data(data) => copy_data(data, within, buf),
+            Chunk::Data(data) => {
+                let available = data.get(within..).unwrap_or(&[]);
+                let take = available.len().min(buf.len());
+                buf[..take].copy_from_slice(&available[..take]);
+                buf[take..].fill(0);
+            }
             Chunk::Pattern(pattern) => copy_pattern(pattern, within, buf),
         }
     }
-}
-
-/// A chunk as a reader decodes it, before it goes into the cache, if it does.
-#[derive(Debug)]
-enum Decoded {
-    /// The leading bytes of the chunk.
-    Data(Vec<u8>),
-    /// A chunk that repeats an 8-byte pattern (EWF2 pattern fill).
-    Pattern([u8; 8]),
-}
-
-impl Decoded {
-    /// Copies `buf.len()` bytes of the chunk into `buf`, starting `within` bytes into it.
-    fn copy_to(&self, within: usize, buf: &mut [u8]) {
-        match self {
-            Decoded::Data(data) => copy_data(data, within, buf),
-            Decoded::Pattern(pattern) => copy_pattern(pattern, within, buf),
-        }
-    }
-}
-
-impl From<Decoded> for Chunk {
-    fn from(decoded: Decoded) -> Self {
-        match decoded {
-            Decoded::Data(data) => Chunk::Data(data.into()),
-            Decoded::Pattern(pattern) => Chunk::Pattern(pattern),
-        }
-    }
-}
-
-/// Copies the bytes of a chunk that starts with `data` and reads as zeros after it.
-fn copy_data(data: &[u8], within: usize, buf: &mut [u8]) {
-    let available = data.get(within..).unwrap_or(&[]);
-    let take = available.len().min(buf.len());
-    buf[..take].copy_from_slice(&available[..take]);
-    buf[take..].fill(0);
 }
 
 /// Copies the bytes of a chunk that repeats `pattern`.
@@ -2087,7 +2053,7 @@ struct Chunks<'a> {
     chunk_size: usize,
     cache: &'a ChunkCache,
     /// Decodes a chunk from the image files, without the cache.
-    decode: &'a (dyn Fn(u64) -> Result<Decoded> + Sync),
+    decode: &'a (dyn Fn(u64) -> Result<Chunk> + Sync),
     window_chunks: usize,
     parallel_min_bytes: usize,
     /// Tests use an isolated budget so they can exercise saturation on any host.
@@ -2115,7 +2081,7 @@ impl<'a> Chunks<'a> {
         media_len: u64,
         chunk_size: usize,
         cache: &'a ChunkCache,
-        decode: &'a (dyn Fn(u64) -> Result<Decoded> + Sync),
+        decode: &'a (dyn Fn(u64) -> Result<Chunk> + Sync),
     ) -> Self {
         Self {
             media_len,
@@ -2180,12 +2146,9 @@ impl<'a> Chunks<'a> {
             chunk.copy_to(within, buf);
             return Ok(());
         }
-        let decoded = (self.decode)(index)?;
-        decoded.copy_to(within, buf);
-        self.cache
-            .lock()
-            .expect("poisoned")
-            .put(index, decoded.into());
+        let chunk = (self.decode)(index)?;
+        chunk.copy_to(within, buf);
+        self.cache.lock().expect("poisoned").put(index, chunk);
         Ok(())
     }
 
@@ -2246,7 +2209,7 @@ impl<'a> Chunks<'a> {
             let mut before = Vec::new();
             for index in from..keep_from.min(bad) {
                 match (self.decode)(index) {
-                    Ok(decoded) => before.push((index, decoded.into())),
+                    Ok(chunk) => before.push((index, chunk)),
                     Err(_) => break,
                 }
             }
@@ -2347,26 +2310,18 @@ impl<'a> Chunks<'a> {
     ) -> Decoding {
         let mut decoding = Decoding::default();
         for piece in pieces {
-            let keep = piece.index >= keep_from;
-            match piece.cached {
-                Some(chunk) => {
+            let chunk = piece.cached.map_or_else(|| (self.decode)(piece.index), Ok);
+            match chunk {
+                Ok(chunk) => {
                     chunk.copy_to(piece.within, piece.out);
-                    if keep {
+                    if piece.index >= keep_from {
                         decoding.keep.push((piece.index, chunk));
                     }
                 }
-                None => match (self.decode)(piece.index) {
-                    Ok(decoded) => {
-                        decoded.copy_to(piece.within, piece.out);
-                        if keep {
-                            decoding.keep.push((piece.index, decoded.into()));
-                        }
-                    }
-                    Err(e) => {
-                        decoding.error = Some((piece.index, e));
-                        break;
-                    }
-                },
+                Err(e) => {
+                    decoding.error = Some((piece.index, e));
+                    break;
+                }
             }
         }
         decoding
@@ -2395,6 +2350,11 @@ fn inflate_chunk(compressed: &[u8], chunk_size: usize, expected_len: usize) -> R
         .read_to_end(&mut out)?;
     if out.len() < expected_len {
         return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "short compressed chunk").into());
+    }
+    // A growing Vec can reserve more than a chunk. The cache now retains this
+    // buffer, so discard excess capacity beyond the size its budget accounts for.
+    if out.capacity() > chunk_size {
+        out.shrink_to_fit();
     }
     Ok(out)
 }
@@ -4737,12 +4697,12 @@ mod tests {
     }
 
     /// Chunk `i` of the tests below: its index, as 8 bytes repeated.
-    fn test_chunk(i: u64) -> Result<Decoded> {
-        Ok(Decoded::Pattern(i.to_le_bytes()))
+    fn test_chunk(i: u64) -> Result<Chunk> {
+        Ok(Chunk::Pattern(i.to_le_bytes()))
     }
 
     /// A decoder of [`test_chunk`]s that counts the chunks that it decodes.
-    fn counting(decoded: &AtomicU64) -> impl Fn(u64) -> Result<Decoded> + Sync + '_ {
+    fn counting(decoded: &AtomicU64) -> impl Fn(u64) -> Result<Chunk> + Sync + '_ {
         move |i| {
             decoded.fetch_add(1, Ordering::Relaxed);
             test_chunk(i)
@@ -4788,7 +4748,7 @@ mod tests {
         media_len: u64,
         size: usize,
         cache: &'a ChunkCache,
-        decode: &'a (dyn Fn(u64) -> Result<Decoded> + Sync),
+        decode: &'a (dyn Fn(u64) -> Result<Chunk> + Sync),
         window: usize,
     ) -> Chunks<'a> {
         Chunks {
@@ -4804,7 +4764,7 @@ mod tests {
         size: usize,
         offset: u64,
         len: usize,
-        decode: &dyn Fn(u64) -> Result<Decoded>,
+        decode: &dyn Fn(u64) -> Result<Chunk>,
     ) -> Result<Vec<u8>> {
         let mut out = vec![0u8; len];
         let mut done = 0;
@@ -4964,7 +4924,7 @@ mod tests {
             let mut latest = latest_window.lock().expect("poisoned");
             assert!(window >= *latest, "chunk {i} after window {latest}");
             *latest = window;
-            Ok(Decoded::Pattern([i as u8; 8]))
+            Ok(Chunk::Pattern([i as u8; 8]))
         };
         let cache = new_cache(chunk_cache_capacity(1).get());
         let mut buf = vec![0u8; len];
@@ -5291,6 +5251,44 @@ mod tests {
                 assert_eq!(buf, expected, "within {within}, len {len}");
             }
         }
+    }
+
+    #[test]
+    fn test_cached_chunks_share_the_decoded_bytes() -> Result<()> {
+        let size = 32 * 1024;
+        let address = AtomicUsize::new(0);
+        let decode = |_| {
+            let bytes = vec![7; size];
+            address.store(bytes.as_ptr() as usize, Ordering::Relaxed);
+            Ok(Chunk::Data(Arc::new(bytes)))
+        };
+        let cache = new_cache(1);
+        let mut out = [0; 1];
+        Chunks::new(size as u64, size, &cache, &decode).read(0, &mut out)?;
+        assert_eq!(out, [7]);
+        let cache = cache.lock().unwrap();
+        let Some(Chunk::Data(bytes)) = cache.peek(&0) else {
+            panic!("missing chunk");
+        };
+        assert_eq!(bytes.as_ptr() as usize, address.load(Ordering::Relaxed));
+        Ok(())
+    }
+
+    #[test]
+    fn test_inflate_capacity_stays_within_the_cache_budget() -> Result<()> {
+        // An odd number of sectors can make a growing Vec reserve more than the
+        // nominal size of a chunk. The cache must not retain that extra allocation.
+        for size in [32 * 1024, 601 * 512] {
+            let compressed = zlib_compress(&vec![7; size]);
+            let bytes = inflate_chunk(&compressed, size, size)?;
+            assert_eq!(bytes.len(), size);
+            assert!(
+                bytes.capacity() * chunk_cache_capacity(size).get() <= CHUNK_CACHE_BYTES,
+                "size {size}, capacity {}",
+                bytes.capacity()
+            );
+        }
+        Ok(())
     }
 
     #[test]
