@@ -468,21 +468,17 @@ fn read_file(
 
     let cluster_size = u64::from(volume.header.cluster_size);
     let volume_clusters = readable_clusters(volume);
-    let clusters_past_volume_end = layout.runs.iter().fold(0u64, |n, run| {
-        n.saturating_add(run.end - run.start.max(volume_clusters).min(run.end))
-    });
-    let extents = layout
-        .runs
-        .iter()
-        .filter_map(|run| {
-            let end = run.end.min(volume_clusters);
-            if run.start >= end {
-                return None;
-            }
-            let base = volume.volume_offset();
-            Some(base + run.start * cluster_size..base + end * cluster_size)
-        })
-        .collect();
+    let base = volume.volume_offset();
+    let mut clusters_past_volume_end = 0u64;
+    let mut extents = Vec::new();
+    for run in &layout.runs {
+        clusters_past_volume_end = clusters_past_volume_end
+            .saturating_add(run.end.saturating_sub(run.start.max(volume_clusters)));
+        let end = run.end.min(volume_clusters);
+        if run.start < end {
+            extents.push(base + run.start * cluster_size..base + end * cluster_size);
+        }
+    }
 
     let report = FileReport {
         volume: volume_index,
@@ -895,6 +891,16 @@ mod tests {
 
     #[test]
     fn extents_stop_at_the_volume_end() {
+        check_extent_end(350 * CLUSTER_SIZE, 255);
+    }
+
+    #[test]
+    fn extents_stop_at_the_last_complete_cluster_in_a_truncated_image() {
+        // The volume starts one cluster into the image and has 200 complete clusters left.
+        check_extent_end(201 * CLUSTER_SIZE + CLUSTER_SIZE / 2, 199);
+    }
+
+    fn check_extent_end(image_size: usize, last_lcn: i64) {
         let mut volume = SynthVolume::new(256, 32);
         volume.set_record(
             10,
@@ -903,7 +909,10 @@ mod tests {
                     1,
                     4 * CLUSTER_SIZE as u64,
                     &[
-                        Run::Data { lcn: 255, len: 2 },
+                        Run::Data {
+                            lcn: last_lcn,
+                            len: 2,
+                        },
                         Run::Data { lcn: 300, len: 2 },
                     ],
                 )
@@ -912,14 +921,15 @@ mod tests {
         );
         let mut image = vec![0; CLUSTER_SIZE];
         image.extend(volume.into_image());
-        image.resize(350 * CLUSTER_SIZE, 0);
+        image.resize(image_size, 0);
         let cluster = CLUSTER_SIZE as u64;
         let volume = Volume::open(Arc::new(MemImage(image)), cluster).unwrap();
         let scan = scan(0, &volume, usize::MAX).unwrap();
         let file = &scan.files[0];
         assert_eq!(file.report.clusters_past_volume_end, 3);
         assert!(file.report.has_unmapped_clusters());
-        assert_eq!(file.extents, [256 * cluster..257 * cluster]);
+        let start = cluster + last_lcn as u64 * cluster;
+        assert_eq!(file.extents, [start..start + cluster]);
     }
 
     #[test]
