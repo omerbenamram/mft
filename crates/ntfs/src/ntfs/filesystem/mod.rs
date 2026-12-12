@@ -1,6 +1,6 @@
 mod file_system;
 
-pub use file_system::{DirectoryEntry, FileSystem, MAX_IN_MEMORY_STREAM_BYTES};
+pub use file_system::{DirectoryEntry, FileSystem, MAX_IN_MEMORY_STREAM_BYTES, RecordsStream};
 
 /// Returns `true` if the directory entry name is `"."` or `".."`.
 ///

@@ -190,7 +190,7 @@ fn it_dumps_a_usn_journal() {
     assert!(output.status.success(), "{output:?}");
     assert!(output.stderr.is_empty(), "{output:?}");
 
-    let records: Vec<serde_json::Value> = String::from_utf8(output.stdout)
+    let mut records: Vec<serde_json::Value> = String::from_utf8(output.stdout)
         .unwrap()
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
@@ -203,6 +203,8 @@ fn it_dumps_a_usn_journal() {
             record["offset"].as_i64().unwrap()
         );
     }
+    // evtx-recover enables serde_json's preserve_order in workspace builds.
+    records[0].sort_all_objects();
     insta::assert_snapshot!(serde_json::to_string_pretty(&records[0]).unwrap());
 }
 

@@ -8,9 +8,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - The workspace's `ntfs` tools (`ntfs-info`, `ntfs-mount`) and the NTFS explorer GUI open VMware VMDK disks (flat, sparse, `streamOptimized` and snapshots) and Hyper-V VHDX and VHD disks (fixed, dynamic and differencing, with a VHDX log replayed in memory), read by the new `vmdk` and `vhdx` crates. `Image::open` moved to the new `disk-image` crate, which `ntfs::image` re-exports.
+- `evtx-recover disk.E01 -o recovered` reads allocated and deleted event logs from NTFS
+  and carves the whole image, including compressed and fragmented chunks, isolated records
+  and templates. It accepts raw, E01, AFF, VMDK, VHD and VHDX images. Use `--no-carve`
+  for files only or `--no-recover-records` to skip chunk slack in both paths.
+- `recover-report.json` and `--json` give the same result. `recover` lists the volumes,
+  files, MFT records and carve results. `rebuild.logs` lists completed files, missing IDs,
+  chosen sources and records found by both methods. Recovery exits with 3 after partial
+  success and 1 on failure. A stopped rebuild keeps its partial report.
+- Recovery bounds file reads to the volume, partition and image. It gives allocated files
+  priority over deleted ones, checks deleted runs against the allocation bitmap and counts
+  fragments in file order even when a stream cannot open. An incomplete map leaves carved
+  location counts unknown. A damaged GPT with no backup or usable MBR, an invalid
+  boot indicator on a populated entry in a recognized partition table, or an MFT
+  record marked `BAAD` makes recovery incomplete. The report puts `reason` and `fault`
+  directly on the affected entries.
+  Output replacement requires `--overwrite` and protects the image and its hard links.
+- `forensic-image` adds `ReadAtCursor` for `Read + Seek` access and implements `ReadAt`
+  for `Arc<T>`. The `ntfs` crate adds `FileSystem::open_data_stream_from_records` to open a
+  deleted stream from known extents. Unmapped clusters read as zeros and are counted in
+  `RecordsStream::missing_clusters`. `end_vcn` marks the end of the last known extent.
 
 ### Changed
+- The `ewf` crate decodes E01, S01 and Ex01 chunks in parallel for long reads and
+  `EwfReader::verify`. Callers share a limited number of helper threads. Each caller can
+  also decode on its own. The reader shares decoded bytes with its cache and starts
+  decompressing with at most 32 KiB per chunk.
 - `Image::open` in the workspace's `ntfs` crate chooses the format by the file's content, and by the extension only when no signature matches. An EWF or AFF image under another name, or a fixed VHD named `.img`, used to be read as raw bytes (the VHD with its 512-byte footer at the end); it is now read as its format.
+
+### Fixed
+- EWF reads past `u64::MAX` return `UnexpectedEof`. EWF readers reject oversized stored
+  chunks before allocating buffers for them and avoid wrapping the limit for large sectors.
+- The `ntfs` crate reads fragmented `$MFT` data across extension records. If later
+  extents cannot be opened, recovery scans the runs in record 0 and reports unscanned
+  records. A failed batch read falls back to individual records in that range.
 
 ## [0.11.0] - 2026-12-05
 

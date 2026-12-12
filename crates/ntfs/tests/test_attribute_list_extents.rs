@@ -275,3 +275,110 @@ fn test_compressed_stream_with_multiple_extents_reads_across_extents() {
     fs.export_file_default_stream_to_path(BASE, &out).unwrap();
     assert_eq!(std::fs::read(&out).unwrap(), content);
 }
+
+const SPLIT_BASE: u64 = 20;
+const SPLIT_EXT: u64 = 21;
+
+/// A file of 8 clusters whose `$DATA` is split in two extents: VCNs 0-3 in base record
+/// [`SPLIT_BASE`] and VCNs 4-7 in extension record [`SPLIT_EXT`], tied by a resident attribute
+/// list. Returns the file system and the file's content.
+fn split_file_volume() -> (ntfs::ntfs::FileSystem, Vec<u8>) {
+    let mut vol = SynthVolume::new(256, 32);
+    let free = vol.first_free_lcn();
+    let content = text(8 * CLUSTER_SIZE - 100, "split-file");
+    let stored = pad_to_cluster(content.clone());
+    let (lcn_a, lcn_b) = (free + 30, free + 2);
+    vol.write_clusters(lcn_a, &stored[..4 * CLUSTER_SIZE]);
+    vol.write_clusters(lcn_b, &stored[4 * CLUSTER_SIZE..]);
+
+    let mut list = Vec::new();
+    list.extend(attribute_list_entry(ATTR_DATA, "", 0, SPLIT_BASE, 1));
+    list.extend(attribute_list_entry(ATTR_DATA, "", 4, SPLIT_EXT, 1));
+    vol.set_record(
+        SPLIT_BASE,
+        Record::file()
+            .attr(resident_attr(ATTR_ATTRIBUTE_LIST, "", 2, &list))
+            .attr(
+                NonResident {
+                    vcn_last: 3,
+                    allocated_size: stored.len() as u64,
+                    ..NonResident::data(
+                        1,
+                        content.len() as u64,
+                        &[Run::Data {
+                            lcn: lcn_a as i64,
+                            len: 4,
+                        }],
+                    )
+                }
+                .build(),
+            ),
+    );
+    vol.set_record(
+        SPLIT_EXT,
+        Record::extension_of(SPLIT_BASE).attr(
+            NonResident {
+                vcn_first: 4,
+                vcn_last: 7,
+                allocated_size: 0,
+                file_size: 0,
+                valid_data_length: 0,
+                ..NonResident::data(
+                    1,
+                    0,
+                    &[Run::Data {
+                        lcn: lcn_b as i64,
+                        len: 4,
+                    }],
+                )
+            }
+            .build(),
+        ),
+    );
+    (vol.into_fs(), content)
+}
+
+fn read_all(reader: &dyn ntfs::image::ReadAt) -> Vec<u8> {
+    let mut out = vec![0u8; reader.len() as usize];
+    reader.read_exact_at(0, &mut out).unwrap();
+    out
+}
+
+#[test]
+fn stream_from_the_base_and_every_extension_record_is_the_whole_file() {
+    let (fs, content) = split_file_volume();
+    let records = [
+        fs.volume().read_mft_entry(SPLIT_BASE).unwrap(),
+        fs.volume().read_mft_entry(SPLIT_EXT).unwrap(),
+    ];
+
+    let stream = fs.open_data_stream_from_records(&records, "").unwrap();
+
+    assert_eq!(read_all(stream.reader.as_ref()), content);
+    assert_eq!(stream.missing_clusters, 0);
+    assert_eq!(stream.end_vcn, 8);
+}
+
+#[test]
+fn stream_from_records_reads_zeros_where_a_left_out_extension_mapped() {
+    let (fs, content) = split_file_volume();
+    // The attribute list still names the extension record, but it is not given.
+    let records = [fs.volume().read_mft_entry(SPLIT_BASE).unwrap()];
+
+    let stream = fs.open_data_stream_from_records(&records, "").unwrap();
+
+    let read = read_all(stream.reader.as_ref());
+    assert_eq!(read.len(), content.len());
+    assert_eq!(read[..4 * CLUSTER_SIZE], content[..4 * CLUSTER_SIZE]);
+    assert!(read[4 * CLUSTER_SIZE..].iter().all(|&b| b == 0));
+    assert_eq!(stream.missing_clusters, 4);
+    assert_eq!(stream.end_vcn, 4);
+}
+
+#[test]
+fn stream_from_records_without_the_extent_at_vcn_0_fails() {
+    let (fs, _) = split_file_volume();
+    let records = [fs.volume().read_mft_entry(SPLIT_EXT).unwrap()];
+
+    assert!(fs.open_data_stream_from_records(&records, "").is_err());
+}

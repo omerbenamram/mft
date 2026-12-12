@@ -8,6 +8,7 @@
 //! It also holds what the image readers share:
 //!
 //! - [`RawImage`], a plain file read as an image;
+//! - [`ReadAtCursor`], which reads any [`ReadAt`] as `Read + Seek`;
 //! - [`Error`], the error type of the VMDK, VHD and VHDX readers;
 //! - [`linked`]: finding and checking the files an image names by path, such as the parent of a
 //!   differencing disk, and opening a chain of such parents.
@@ -37,12 +38,15 @@
 // Makes the Rust examples of README.md doc tests of this crate.
 #![cfg_attr(doctest, doc = include_str!("../README.md"))]
 
+mod cursor;
 mod error;
 pub mod linked;
 mod raw;
 
 use std::io;
+use std::sync::Arc;
 
+pub use cursor::ReadAtCursor;
 pub use error::{Error, Result};
 pub use raw::RawImage;
 
@@ -62,5 +66,16 @@ pub trait ReadAt: Send + Sync {
     /// Returns `true` iff `len() == 0`.
     fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+}
+
+/// An image shared behind an [`Arc`] reads as the image does.
+impl<T: ReadAt + ?Sized> ReadAt for Arc<T> {
+    fn len(&self) -> u64 {
+        (**self).len()
+    }
+
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        (**self).read_exact_at(offset, buf)
     }
 }
