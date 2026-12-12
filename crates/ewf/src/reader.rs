@@ -2007,7 +2007,9 @@ const MAX_DECODE_THREADS: usize = 16;
 /// libewf and EnCase need at most `chunk_size + 11`.
 fn max_stored_chunk_len(chunk_size: usize) -> u64 {
     let chunk_size = chunk_size as u64;
-    chunk_size + chunk_size / 64 + 1024
+    chunk_size
+        .saturating_add(chunk_size / 64)
+        .saturating_add(1024)
 }
 
 /// Fails when chunk `chunk_index` claims to be stored in more bytes than a chunk can need, before
@@ -3948,6 +3950,14 @@ mod tests {
     /// A chunk whose table entry claims far more stored bytes than a chunk can need is refused
     /// before those bytes are read: in an E01, where the one chunk of a table ends where its
     /// sectors section ends, 64 KiB past its data; and in an Ex01, whose entry says 64 KiB.
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn stored_size_limit_cannot_wrap_for_large_sector_geometry() {
+        let size = u32::MAX as usize * u32::MAX as usize;
+        assert_eq!(max_stored_chunk_len(size), u64::MAX);
+        check_stored_chunk_len(0, 512, size).unwrap();
+    }
+
     #[test]
     fn test_a_chunk_stored_in_more_than_a_chunk_can_need_is_refused() -> Result<()> {
         let dir = tempfile::tempdir()?;

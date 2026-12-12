@@ -420,7 +420,7 @@ fn read_file(
     let sequence = entry.header.sequence;
     let allocated = entry.is_allocated();
     let records: Vec<MftEntry> = std::iter::once(entry).chain(extensions).collect();
-    let mut layout = DataLayout::of(&records);
+    let layout = DataLayout::of(&records);
 
     // The stream and the clusters reported come from the same records.
     let mut clusters_missing = 0;
@@ -433,7 +433,6 @@ fn read_file(
     } else {
         match fs.open_data_stream_from_records(&records, "") {
             Ok(stream) => {
-                layout.runs = lcn_ranges(&stream.runs);
                 clusters_missing = stream.missing_clusters;
                 Ok(stream.reader)
             }
@@ -526,8 +525,7 @@ struct DataLayout {
     size: u64,
     compressed: bool,
     sparse: bool,
-    /// Runs of stored clusters, as LCN ranges. When the file's data opens, they are the runs
-    /// it is read from.
+    /// Runs of stored clusters, as LCN ranges in file order.
     runs: Vec<Range<u64>>,
 }
 
@@ -535,6 +533,7 @@ impl DataLayout {
     /// The layout that `records`, a base record and its extension records, give.
     fn of(records: &[MftEntry]) -> Self {
         let mut layout = DataLayout::default();
+        let mut extensions = Vec::new();
         for record in records {
             for attr in record
                 .iter_attributes_matching(Some(vec![MftAttributeType::DATA]))
@@ -557,11 +556,22 @@ impl DataLayout {
                             layout.sparse = flags.contains(AttributeDataFlags::SPARSE);
                         }
                         if let Some(runs) = attr.data.as_data_runs() {
-                            layout.runs.extend(lcn_ranges(&runs.data_runs));
+                            let ranges = lcn_ranges(&runs.data_runs);
+                            if nr.vnc_first == 0 {
+                                layout.runs.extend(ranges);
+                            } else {
+                                extensions.push((nr.vnc_first, ranges));
+                            }
                         }
                     }
                 }
             }
+        }
+        // Match the stream's file order even if the stream cannot be opened.
+        // Holes carry no physical clusters and never appear in these ranges.
+        extensions.sort_by_key(|(vcn, _)| *vcn);
+        for (_, ranges) in extensions {
+            layout.runs.extend(ranges);
         }
         layout
     }
@@ -1149,6 +1159,36 @@ mod tests {
         };
         assert_eq!(layout.fragments(), 3);
         assert_eq!(layout.clusters(), 7);
+    }
+
+    #[test]
+    fn layout_before_opening_a_stream_uses_file_order_for_extension_records() {
+        let mut disk = SynthVolume::new(256, 32);
+        for (record, vcn) in [(20, 0), (21, 2), (22, 1)] {
+            let entry = if vcn == 0 {
+                Record::file()
+            } else {
+                Record::extension_of(20)
+            };
+            let data = NonResident {
+                vcn_first: vcn,
+                vcn_last: vcn,
+                ..NonResident::data(
+                    1,
+                    3 * CLUSTER_SIZE as u64,
+                    &[Run::Data {
+                        lcn: 100 + vcn as i64,
+                        len: 1,
+                    }],
+                )
+            };
+            disk.set_record(record, entry.attr(data.build()));
+        }
+        let volume = Volume::open(Arc::new(MemImage(disk.into_image())), 0).unwrap();
+        let records = [20, 21, 22].map(|n| volume.read_mft_entry(n).unwrap());
+        let layout = DataLayout::of(&records);
+        assert_eq!(layout.clusters(), 3);
+        assert_eq!(layout.fragments(), 1);
     }
 
     #[test]

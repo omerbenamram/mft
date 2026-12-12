@@ -98,6 +98,8 @@ pub enum PartitionTableProblem {
     /// The image starts with neither an NTFS boot sector nor an MBR, and holds no GPT: no
     /// volume is looked for, and the image is carved only.
     NoVolumeOrPartitionTable,
+    /// A GPT signature survived but neither copy was usable and there was no MBR.
+    GptUnreadable,
     /// The MBR is the protective MBR of a GPT, but no GPT could be read: the MBR's own entries
     /// are used.
     ProtectiveMbrWithoutGpt,
@@ -173,6 +175,9 @@ impl fmt::Display for PartitionTableProblem {
             Self::NoVolumeOrPartitionTable => {
                 f.write_str("no NTFS boot sector at the start of the image, and no partition table")
             }
+            Self::GptUnreadable => f.write_str(
+                "neither GPT copy could be read and there is no MBR to locate partitions",
+            ),
             Self::ProtectiveMbrWithoutGpt => f.write_str(
                 "the MBR is a GPT's protective MBR, but no GPT could be read; its entries are used",
             ),
@@ -306,7 +311,8 @@ pub(crate) fn find(image: &dyn ReadAt) -> Found {
 
     let entries = (sector0[510..512] == [0x55, 0xaa]).then(|| mbr_entries(&sector0));
     let protective = entries.iter().flatten().any(|e| e.partition_type == 0xee);
-    if gpt(image, &mut found) {
+    let valid_gpt = gpt(image, &mut found);
+    if valid_gpt {
         if !protective {
             found.note(0, PartitionTableProblem::GptWithoutProtectiveMbr);
         }
@@ -314,8 +320,14 @@ pub(crate) fn find(image: &dyn ReadAt) -> Found {
         found.note(0, PartitionTableProblem::ProtectiveMbrWithoutGpt);
     }
     let Some(entries) = entries else {
-        if found.candidates.is_empty() {
-            found.note(0, PartitionTableProblem::NoVolumeOrPartitionTable);
+        if !valid_gpt {
+            // At this point only a GPT signature can have produced a note.
+            let problem = if found.notes.is_empty() {
+                PartitionTableProblem::NoVolumeOrPartitionTable
+            } else {
+                PartitionTableProblem::GptUnreadable
+            };
+            found.note(0, problem);
         }
         return found;
     };
@@ -827,6 +839,26 @@ mod tests {
                 fault: GptFault::Crc32Mismatch
             }
         ));
+    }
+
+    #[test]
+    fn a_wiped_mbr_and_broken_gpt_leave_the_scan_incomplete() {
+        let mut disk = gpt_disk(true);
+        disk[..512].fill(0);
+        let scan = |disk: Vec<u8>| {
+            let found = find(&MemImage(disk));
+            crate::volume_scan_incomplete(&[], &found.notes)
+        };
+        assert!(!scan(disk.clone()), "the backup is still readable");
+        disk.truncate(disk.len() - 512);
+        assert!(
+            scan(disk),
+            "the signature survived but neither GPT can be read"
+        );
+        assert!(
+            !scan(vec![0; 128 * 512]),
+            "no evidence of a partition table"
+        );
     }
 
     #[test]

@@ -281,6 +281,7 @@ fn volume_scan_incomplete(volumes: &[VolumeReport], notes: &[PartitionTableNote]
         matches!(
             note.problem,
             PartitionTableProblem::FirstSectorUnreadable
+                | PartitionTableProblem::GptUnreadable
                 | PartitionTableProblem::ProtectiveMbrWithoutGpt
                 | PartitionTableProblem::ExtendedChainLoops
                 | PartitionTableProblem::ExtendedBootRecordUnreadable
