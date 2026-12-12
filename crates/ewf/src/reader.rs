@@ -30,8 +30,8 @@ use std::fs::File;
 use std::io::{self, Read};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
 
 // --- EWF signatures (file header; first 8 bytes) ---
 const ADCRYPT_SIGNATURE: [u8; 8] = *b"ADCRYPT\0";
@@ -818,7 +818,7 @@ impl Ewf2Reader {
     }
 
     /// Decodes chunk `chunk_index` from its segment file, without the cache.
-    fn decode_chunk_at(&self, chunk_index: u64) -> Result<Decoded> {
+    fn decode_chunk_at(&self, chunk_index: u64) -> Result<Chunk> {
         if chunk_index >= self.chunk_count() {
             return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
         }
@@ -835,7 +835,7 @@ impl Ewf2Reader {
 
         let chunk = if is_pattern_fill {
             // Pattern fill: the "offset" field stores an 8-byte fill pattern.
-            Decoded::Pattern(entry.offset_raw)
+            Chunk::Pattern(entry.offset_raw)
         } else {
             let data_offset = u64::from_le_bytes(entry.offset_raw);
             let data_size = usize::try_from(entry.size)
@@ -852,7 +852,8 @@ impl Ewf2Reader {
                 data_offset.saturating_add(data_size as u64),
             )?;
             let expected_len = expected_chunk_len(self.media_size, self.chunk_size, chunk_index);
-            Decoded::Data(self.decode_chunk(&slice, is_compressed, is_checksumed, expected_len)?)
+            let data = self.decode_chunk(&slice, is_compressed, is_checksumed, expected_len)?;
+            Chunk::Data(Arc::new(data))
         };
 
         Ok(chunk)
@@ -1609,7 +1610,7 @@ impl Ewf1Reader {
     }
 
     /// Decodes chunk `chunk_index` from its segment file, without the cache.
-    fn decode_chunk_at(&self, chunk_index: u64) -> Result<Decoded> {
+    fn decode_chunk_at(&self, chunk_index: u64) -> Result<Chunk> {
         if chunk_index >= self.chunk_count() {
             return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
         }
@@ -1620,12 +1621,8 @@ impl Ewf1Reader {
 
         let slice = read_file_range(&segment.file, segment.file_len, start, end)?;
         let expected_len = expected_chunk_len(self.media_size, self.chunk_size, chunk_index);
-        Ok(Decoded::Data(decode_chunk_v1(
-            &slice,
-            is_compressed,
-            self.chunk_size,
-            expected_len,
-        )?))
+        let data = decode_chunk_v1(&slice, is_compressed, self.chunk_size, expected_len)?;
+        Ok(Chunk::Data(Arc::new(data)))
     }
 
     fn group_for_chunk(&self, chunk_index: u64) -> Result<(&Ewf1Segment, &Ewf1ChunkGroup, usize)> {
@@ -1955,13 +1952,12 @@ pub(crate) fn expected_chunk_len(media_size: u64, chunk_size: usize, chunk_index
 /// A decoded chunk, shared between the cache and the reads that use it.
 ///
 /// A chunk is kept as the media bytes it decodes to, which may be fewer than the chunk size (a
-/// short last chunk); the rest of the chunk reads as zeros. Nothing allocates by the chunk size:
-/// that number comes from the volume section and is not tied to the data that is really in the
-/// file.
+/// short last chunk). The rest of the chunk reads as zeros. The volume section can claim a
+/// much larger chunk than the file contains.
 #[derive(Debug, Clone)]
 enum Chunk {
-    /// The leading bytes of the chunk.
-    Data(Arc<[u8]>),
+    /// Share the decoder's allocation with the cache without copying its bytes.
+    Data(Arc<Vec<u8>>),
     /// A chunk that repeats an 8-byte pattern (EWF2 pattern fill).
     Pattern([u8; 8]),
 }
@@ -1970,46 +1966,15 @@ impl Chunk {
     /// Copies `buf.len()` bytes of the chunk into `buf`, starting `within` bytes into it.
     fn copy_to(&self, within: usize, buf: &mut [u8]) {
         match self {
-            Chunk::Data(data) => copy_data(data, within, buf),
+            Chunk::Data(data) => {
+                let available = data.get(within..).unwrap_or(&[]);
+                let take = available.len().min(buf.len());
+                buf[..take].copy_from_slice(&available[..take]);
+                buf[take..].fill(0);
+            }
             Chunk::Pattern(pattern) => copy_pattern(pattern, within, buf),
         }
     }
-}
-
-/// A chunk as a reader decodes it, before it goes into the cache, if it does.
-#[derive(Debug)]
-enum Decoded {
-    /// The leading bytes of the chunk.
-    Data(Vec<u8>),
-    /// A chunk that repeats an 8-byte pattern (EWF2 pattern fill).
-    Pattern([u8; 8]),
-}
-
-impl Decoded {
-    /// Copies `buf.len()` bytes of the chunk into `buf`, starting `within` bytes into it.
-    fn copy_to(&self, within: usize, buf: &mut [u8]) {
-        match self {
-            Decoded::Data(data) => copy_data(data, within, buf),
-            Decoded::Pattern(pattern) => copy_pattern(pattern, within, buf),
-        }
-    }
-}
-
-impl From<Decoded> for Chunk {
-    fn from(decoded: Decoded) -> Self {
-        match decoded {
-            Decoded::Data(data) => Chunk::Data(data.into()),
-            Decoded::Pattern(pattern) => Chunk::Pattern(pattern),
-        }
-    }
-}
-
-/// Copies the bytes of a chunk that starts with `data` and reads as zeros after it.
-fn copy_data(data: &[u8], within: usize, buf: &mut [u8]) {
-    let available = data.get(within..).unwrap_or(&[]);
-    let take = available.len().min(buf.len());
-    buf[..take].copy_from_slice(&available[..take]);
-    buf[take..].fill(0);
 }
 
 /// Copies the bytes of a chunk that repeats `pattern`.
@@ -2063,10 +2028,22 @@ fn window_chunks(chunk_size: usize) -> usize {
     (WINDOW_BYTES / chunk_size).clamp(1, WINDOW_CHUNKS)
 }
 
-/// How many threads a window may decode on: the parallelism that the system reports.
-fn available_threads() -> usize {
-    static THREADS: OnceLock<usize> = OnceLock::new();
-    *THREADS.get_or_init(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
+/// Every reader draws helpers from the same budget. The caller always decodes too.
+/// The counter shares no chunk data, so relaxed ordering is enough.
+static SPARE: LazyLock<AtomicUsize> = LazyLock::new(|| {
+    AtomicUsize::new(std::thread::available_parallelism().map_or(0, |n| n.get() - 1))
+});
+
+/// A window holds these slots until all of its helpers have joined, even on an error.
+struct Helpers<'a> {
+    spare: &'a AtomicUsize,
+    count: usize,
+}
+
+impl Drop for Helpers<'_> {
+    fn drop(&mut self) {
+        self.spare.fetch_add(self.count, Ordering::Relaxed);
+    }
 }
 
 /// The chunks of a reader's media, read through its cache.
@@ -2075,11 +2052,11 @@ struct Chunks<'a> {
     chunk_size: usize,
     cache: &'a ChunkCache,
     /// Decodes a chunk from the image files, without the cache.
-    decode: &'a (dyn Fn(u64) -> Result<Decoded> + Sync),
+    decode: &'a (dyn Fn(u64) -> Result<Chunk> + Sync),
     window_chunks: usize,
     parallel_min_bytes: usize,
-    /// The threads that a window may decode on; `None` for [`available_threads`].
-    threads: Option<usize>,
+    /// Tests use an isolated budget so they can exercise saturation on any host.
+    spare: Option<AtomicUsize>,
 }
 
 /// One chunk of a window: where its bytes go, and the chunk if the cache has it.
@@ -2103,7 +2080,7 @@ impl<'a> Chunks<'a> {
         media_len: u64,
         chunk_size: usize,
         cache: &'a ChunkCache,
-        decode: &'a (dyn Fn(u64) -> Result<Decoded> + Sync),
+        decode: &'a (dyn Fn(u64) -> Result<Chunk> + Sync),
     ) -> Self {
         Self {
             media_len,
@@ -2112,7 +2089,7 @@ impl<'a> Chunks<'a> {
             decode,
             window_chunks: window_chunks(chunk_size),
             parallel_min_bytes: PARALLEL_MIN_BYTES,
-            threads: None,
+            spare: None,
         }
     }
 
@@ -2168,12 +2145,9 @@ impl<'a> Chunks<'a> {
             chunk.copy_to(within, buf);
             return Ok(());
         }
-        let decoded = (self.decode)(index)?;
-        decoded.copy_to(within, buf);
-        self.cache
-            .lock()
-            .expect("poisoned")
-            .put(index, decoded.into());
+        let chunk = (self.decode)(index)?;
+        chunk.copy_to(within, buf);
+        self.cache.lock().expect("poisoned").put(index, chunk);
         Ok(())
     }
 
@@ -2234,7 +2208,7 @@ impl<'a> Chunks<'a> {
             let mut before = Vec::new();
             for index in from..keep_from.min(bad) {
                 match (self.decode)(index) {
-                    Ok(decoded) => before.push((index, decoded.into())),
+                    Ok(chunk) => before.push((index, chunk)),
                     Err(_) => break,
                 }
             }
@@ -2250,30 +2224,40 @@ impl<'a> Chunks<'a> {
         decoding.error.map_or(Ok(()), |(_, e)| Err(e))
     }
 
-    /// How many threads a window decodes `misses` chunks on: no more than the system's
-    /// parallelism, [`MAX_DECODE_THREADS`] or one per miss, and each with at least
-    /// `parallel_min_bytes` of chunks to decode.
-    fn decode_threads(&self, misses: usize) -> usize {
+    /// Take only the helper slots available now. Leave at least one chunk and
+    /// `parallel_min_bytes` of work per thread, including the calling thread.
+    fn reserve_helpers(&self, misses: usize) -> Option<Helpers<'_>> {
         let by_work = misses.saturating_mul(self.chunk_size) / self.parallel_min_bytes.max(1);
-        if by_work < 2 {
-            return 1;
+        let threads = by_work.min(misses).min(MAX_DECODE_THREADS);
+        if threads < 2 {
+            return None;
         }
-        self.threads
-            .unwrap_or_else(available_threads)
-            .min(MAX_DECODE_THREADS)
-            .min(misses)
-            .min(by_work)
-            .max(1)
+        let requested = threads - 1;
+        let spare = self.spare.as_ref().unwrap_or(&SPARE);
+        let available = spare.load(Ordering::Relaxed);
+        let count = available.min(requested);
+        if count == 0 {
+            return None;
+        }
+        // If another caller took the slots first, do the work here instead of waiting.
+        spare
+            .compare_exchange(
+                available,
+                available - count,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            )
+            .ok()?;
+        Some(Helpers { spare, count })
     }
 
     /// Decodes the pieces of `window` that are not cached and copies every piece, on several
     /// threads when the chunks to decode are large enough. Keeps the chunks from `keep_from` on.
     fn decode_window(&self, window: Vec<Piece<'_>>, keep_from: u64) -> Decoding {
         let misses = window.iter().filter(|piece| piece.cached.is_none()).count();
-        let threads = self.decode_threads(misses);
-        if threads == 1 {
+        let Some(helpers) = self.reserve_helpers(misses) else {
             return self.decode_pieces(window, keep_from);
-        }
+        };
 
         // The threads take the pieces in offset order from one queue. A thread stops at its
         // first error, and every thread stops taking pieces then: those left are all after it.
@@ -2295,7 +2279,7 @@ impl<'a> Chunks<'a> {
         std::thread::scope(|scope| {
             // A thread that the system refuses is one fewer to share the work: the calling
             // thread takes pieces until the queue is empty in any case.
-            let others: Vec<_> = (1..threads)
+            let others: Vec<_> = (0..helpers.count)
                 .map_while(|_| std::thread::Builder::new().spawn_scoped(scope, work).ok())
                 .collect();
             let mut decoding = work();
@@ -2325,26 +2309,18 @@ impl<'a> Chunks<'a> {
     ) -> Decoding {
         let mut decoding = Decoding::default();
         for piece in pieces {
-            let keep = piece.index >= keep_from;
-            match piece.cached {
-                Some(chunk) => {
+            let chunk = piece.cached.map_or_else(|| (self.decode)(piece.index), Ok);
+            match chunk {
+                Ok(chunk) => {
                     chunk.copy_to(piece.within, piece.out);
-                    if keep {
+                    if piece.index >= keep_from {
                         decoding.keep.push((piece.index, chunk));
                     }
                 }
-                None => match (self.decode)(piece.index) {
-                    Ok(decoded) => {
-                        decoded.copy_to(piece.within, piece.out);
-                        if keep {
-                            decoding.keep.push((piece.index, decoded.into()));
-                        }
-                    }
-                    Err(e) => {
-                        decoding.error = Some((piece.index, e));
-                        break;
-                    }
-                },
+                Err(e) => {
+                    decoding.error = Some((piece.index, e));
+                    break;
+                }
             }
         }
         decoding
@@ -2364,15 +2340,20 @@ const CHUNK_CACHE_BYTES: usize = 64 * 1024 * 1024;
 /// Inflates the zlib stream of a compressed chunk.
 ///
 /// Returns the bytes the stream decodes to, at most `chunk_size` and at least `expected_len`.
-/// The buffer grows with the decoded data, so its size is bounded by what the stored bytes can
-/// expand to, whatever the chunk size says.
+/// Reserve at most 32 KiB, enough for a typical E01 chunk. Larger buffers grow only as
+/// the stream produces bytes, whatever chunk size the volume header claims.
 fn inflate_chunk(compressed: &[u8], chunk_size: usize, expected_len: usize) -> Result<Vec<u8>> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(expected_len.min(32 * 1024));
     ZlibDecoder::new(compressed)
         .take(chunk_size as u64)
         .read_to_end(&mut out)?;
     if out.len() < expected_len {
         return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "short compressed chunk").into());
+    }
+    // A growing Vec can reserve more than a chunk. The cache now retains this
+    // buffer, so discard excess capacity beyond the size its budget accounts for.
+    if out.capacity() > chunk_size {
+        out.shrink_to_fit();
     }
     Ok(out)
 }
@@ -4706,6 +4687,7 @@ mod tests {
         // the chunk size (asking for 2^60 bytes aborted the process).
         let out = decode_chunk_v1(&compressed, true, huge, 4096)?;
         assert_eq!(out, vec![7u8; 4096]);
+        assert!(out.capacity() <= 32 * 1024);
 
         let mut stored = vec![9u8; 1000];
         stored.extend_from_slice(&adler32_rfc1950(&[9u8; 1000]).to_le_bytes());
@@ -4715,12 +4697,12 @@ mod tests {
     }
 
     /// Chunk `i` of the tests below: its index, as 8 bytes repeated.
-    fn test_chunk(i: u64) -> Result<Decoded> {
-        Ok(Decoded::Pattern(i.to_le_bytes()))
+    fn test_chunk(i: u64) -> Result<Chunk> {
+        Ok(Chunk::Pattern(i.to_le_bytes()))
     }
 
     /// A decoder of [`test_chunk`]s that counts the chunks that it decodes.
-    fn counting(decoded: &AtomicU64) -> impl Fn(u64) -> Result<Decoded> + Sync + '_ {
+    fn counting(decoded: &AtomicU64) -> impl Fn(u64) -> Result<Chunk> + Sync + '_ {
         move |i| {
             decoded.fetch_add(1, Ordering::Relaxed);
             test_chunk(i)
@@ -4766,13 +4748,13 @@ mod tests {
         media_len: u64,
         size: usize,
         cache: &'a ChunkCache,
-        decode: &'a (dyn Fn(u64) -> Result<Decoded> + Sync),
+        decode: &'a (dyn Fn(u64) -> Result<Chunk> + Sync),
         window: usize,
     ) -> Chunks<'a> {
         Chunks {
             window_chunks: window,
             parallel_min_bytes: 0,
-            threads: Some(4),
+            spare: Some(AtomicUsize::new(3)),
             ..Chunks::new(media_len, size, cache, decode)
         }
     }
@@ -4782,7 +4764,7 @@ mod tests {
         size: usize,
         offset: u64,
         len: usize,
-        decode: &dyn Fn(u64) -> Result<Decoded>,
+        decode: &dyn Fn(u64) -> Result<Chunk>,
     ) -> Result<Vec<u8>> {
         let mut out = vec![0u8; len];
         let mut done = 0;
@@ -4942,12 +4924,12 @@ mod tests {
             let mut latest = latest_window.lock().expect("poisoned");
             assert!(window >= *latest, "chunk {i} after window {latest}");
             *latest = window;
-            Ok(Decoded::Pattern([i as u8; 8]))
+            Ok(Chunk::Pattern([i as u8; 8]))
         };
         let cache = new_cache(chunk_cache_capacity(1).get());
         let mut buf = vec![0u8; len];
         let chunks = Chunks {
-            threads: Some(4),
+            spare: Some(AtomicUsize::new(3)),
             ..Chunks::new(len as u64, 1, &cache, &decode)
         };
         assert_eq!(chunks.window_chunks, WINDOW_CHUNKS);
@@ -4972,7 +4954,7 @@ mod tests {
         };
         let cache = new_cache(256);
         let chunks = Chunks {
-            threads: Some(4),
+            spare: Some(AtomicUsize::new(3)),
             ..Chunks::new(size as u64 * 8, size, &cache, &decode)
         };
         chunks.read(0, &mut vec![0u8; 4 * size])?;
@@ -4988,11 +4970,60 @@ mod tests {
         };
         let cache = new_cache(256);
         let chunks = Chunks {
-            threads: Some(4),
+            spare: Some(AtomicUsize::new(3)),
             ..Chunks::new(size as u64 * 8, size, &cache, &decode)
         };
         chunks.read(0, &mut vec![0u8; 3 * size])?;
         assert!(threads.threads() > 1);
+        Ok(())
+    }
+
+    /// The first caller holds every helper slot until its window finishes. A second
+    /// caller must still be able to finish a large read, without spawning another helper.
+    #[test]
+    fn test_a_saturated_window_leaves_other_callers_free_to_decode() -> Result<()> {
+        use std::sync::mpsc::channel;
+        use std::time::Duration;
+
+        let size = 1 << 20;
+        let caller = std::thread::current().id();
+        let extra = AtomicBool::new(false);
+        let (started, ready) = channel();
+        let (release, wait) = channel();
+        let wait = Mutex::new(wait);
+        let timeout = Duration::from_secs(10);
+        let decode = |i| {
+            if i == 0 {
+                started.send(()).unwrap();
+                wait.lock().unwrap().recv_timeout(timeout).unwrap();
+            } else if i >= 4 && std::thread::current().id() != caller {
+                extra.store(true, Ordering::Relaxed);
+            }
+            test_chunk(i)
+        };
+        let cache = new_cache(1);
+        let chunks = test_chunks((7 * size) as u64, size, &cache, &decode, 4);
+        let mut first = vec![0; 4 * size];
+        let mut second = vec![0; 3 * size];
+        std::thread::scope(|scope| -> Result<()> {
+            let other = scope.spawn(|| chunks.read(0, &mut first));
+            ready.recv_timeout(timeout).unwrap();
+            assert!(chunks.reserve_helpers(3).is_none());
+            let result = chunks.read((4 * size) as u64, &mut second);
+            release.send(()).unwrap();
+            other.join().unwrap()?;
+            result
+        })?;
+        assert_eq!(chunks.reserve_helpers(4).unwrap().count, 3);
+        assert!(
+            !extra.load(Ordering::Relaxed),
+            "second read spawned extra decoders"
+        );
+        assert_eq!(first, read_one_by_one(size, 0, first.len(), &test_chunk)?);
+        assert_eq!(
+            second,
+            read_one_by_one(size, (4 * size) as u64, second.len(), &test_chunk)?
+        );
         Ok(())
     }
 
@@ -5001,10 +5032,11 @@ mod tests {
         let cache = new_cache(1);
         let threads = |chunk_size: usize, cores: usize, misses: usize| {
             Chunks {
-                threads: Some(cores),
+                spare: Some(AtomicUsize::new(cores - 1)),
                 ..Chunks::new(u64::MAX, chunk_size, &cache, &test_chunk)
             }
-            .decode_threads(misses)
+            .reserve_helpers(misses)
+            .map_or(1, |helpers| 1 + helpers.count)
         };
         // Less than two threads' worth of bytes: the calling thread alone.
         assert_eq!(threads(512, 64, 4), 1);
@@ -5219,6 +5251,44 @@ mod tests {
                 assert_eq!(buf, expected, "within {within}, len {len}");
             }
         }
+    }
+
+    #[test]
+    fn test_cached_chunks_share_the_decoded_bytes() -> Result<()> {
+        let size = 32 * 1024;
+        let address = AtomicUsize::new(0);
+        let decode = |_| {
+            let bytes = vec![7; size];
+            address.store(bytes.as_ptr() as usize, Ordering::Relaxed);
+            Ok(Chunk::Data(Arc::new(bytes)))
+        };
+        let cache = new_cache(1);
+        let mut out = [0; 1];
+        Chunks::new(size as u64, size, &cache, &decode).read(0, &mut out)?;
+        assert_eq!(out, [7]);
+        let cache = cache.lock().unwrap();
+        let Some(Chunk::Data(bytes)) = cache.peek(&0) else {
+            panic!("missing chunk");
+        };
+        assert_eq!(bytes.as_ptr() as usize, address.load(Ordering::Relaxed));
+        Ok(())
+    }
+
+    #[test]
+    fn test_inflate_capacity_stays_within_the_cache_budget() -> Result<()> {
+        // An odd number of sectors can make a growing Vec reserve more than the
+        // nominal size of a chunk. The cache must not retain that extra allocation.
+        for size in [32 * 1024, 601 * 512] {
+            let compressed = zlib_compress(&vec![7; size]);
+            let bytes = inflate_chunk(&compressed, size, size)?;
+            assert_eq!(bytes.len(), size);
+            assert!(
+                bytes.capacity() * chunk_cache_capacity(size).get() <= CHUNK_CACHE_BYTES,
+                "size {size}, capacity {}",
+                bytes.capacity()
+            );
+        }
+        Ok(())
     }
 
     #[test]
