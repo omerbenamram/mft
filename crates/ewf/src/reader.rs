@@ -1952,9 +1952,8 @@ pub(crate) fn expected_chunk_len(media_size: u64, chunk_size: usize, chunk_index
 /// A decoded chunk, shared between the cache and the reads that use it.
 ///
 /// A chunk is kept as the media bytes it decodes to, which may be fewer than the chunk size (a
-/// short last chunk); the rest of the chunk reads as zeros. Nothing allocates by the chunk size:
-/// that number comes from the volume section and is not tied to the data that is really in the
-/// file.
+/// short last chunk). The rest of the chunk reads as zeros. The volume section can claim a
+/// much larger chunk than the file contains.
 #[derive(Debug, Clone)]
 enum Chunk {
     /// Share the decoder's allocation with the cache without copying its bytes.
@@ -2341,10 +2340,10 @@ const CHUNK_CACHE_BYTES: usize = 64 * 1024 * 1024;
 /// Inflates the zlib stream of a compressed chunk.
 ///
 /// Returns the bytes the stream decodes to, at most `chunk_size` and at least `expected_len`.
-/// The buffer grows with the decoded data, so its size is bounded by what the stored bytes can
-/// expand to, whatever the chunk size says.
+/// Reserve at most 32 KiB, enough for a typical E01 chunk. Larger buffers grow only as
+/// the stream produces bytes, whatever chunk size the volume header claims.
 fn inflate_chunk(compressed: &[u8], chunk_size: usize, expected_len: usize) -> Result<Vec<u8>> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(expected_len.min(32 * 1024));
     ZlibDecoder::new(compressed)
         .take(chunk_size as u64)
         .read_to_end(&mut out)?;
@@ -4688,6 +4687,7 @@ mod tests {
         // the chunk size (asking for 2^60 bytes aborted the process).
         let out = decode_chunk_v1(&compressed, true, huge, 4096)?;
         assert_eq!(out, vec![7u8; 4096]);
+        assert!(out.capacity() <= 32 * 1024);
 
         let mut stored = vec![9u8; 1000];
         stored.extend_from_slice(&adler32_rfc1950(&[9u8; 1000]).to_le_bytes());
