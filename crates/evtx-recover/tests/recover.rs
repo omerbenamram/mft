@@ -3,9 +3,7 @@
 //! in free clusters outside any file, the chunk of a fifth log and a chunk of a sixth split in
 //! two pieces.
 
-use std::fs::File;
-use std::io::{self, Read};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use evtx_recover::{
@@ -13,30 +11,22 @@ use evtx_recover::{
     RECOVER_REPORT, RebuiltLog, RecoverOptions, Report, Storage, VolumeLocation, VolumeStatus,
     recover, recover_path,
 };
-use flate2::read::GzDecoder;
 use forensic_image::ReadAt;
+
+#[allow(dead_code)]
+#[path = "../../ntfs/tests/common/synth.rs"]
+mod synth;
+
+mod common;
+
+use common::unpack;
+use synth::MemImage;
 
 /// Where the volume starts on the fixture disks, and its size.
 const VOLUME_OFFSET: u64 = 1 << 20;
 const VOLUME_SIZE: usize = 8 << 20;
 /// Where the chunk of the fifth log is in the volume.
 const LANGUAGE_CHUNK: usize = 7 * 1024 * 1024 - 256 * 1024;
-
-fn fixture_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../testdata/evtx-recover")
-}
-
-/// Unpacks the fixture disk `name` into `dir`.
-fn unpack(name: &str, dir: &Path) -> PathBuf {
-    let path = fixture_dir().join(format!("{name}.gz"));
-    let mut bytes = Vec::new();
-    GzDecoder::new(File::open(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display())))
-        .read_to_end(&mut bytes)
-        .unwrap();
-    let out = dir.join(name);
-    std::fs::write(&out, bytes).unwrap();
-    out
-}
 
 /// The NTFS volume of the fixture disks, as its own image.
 fn volume() -> Vec<u8> {
@@ -47,27 +37,9 @@ fn volume() -> Vec<u8> {
     volume
 }
 
-struct Mem(Vec<u8>);
-
-impl ReadAt for Mem {
-    fn len(&self) -> u64 {
-        self.0.len() as u64
-    }
-
-    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
-        let start = usize::try_from(offset).map_err(|_| io::ErrorKind::UnexpectedEof)?;
-        let src = start
-            .checked_add(buf.len())
-            .and_then(|end| self.0.get(start..end))
-            .ok_or(io::ErrorKind::UnexpectedEof)?;
-        buf.copy_from_slice(src);
-        Ok(())
-    }
-}
-
 fn run(image: Vec<u8>, options: &RecoverOptions) -> (Report, tempfile::TempDir) {
     let out = tempfile::tempdir().unwrap();
-    let report = recover(Arc::new(Mem(image)), out.path(), options).unwrap();
+    let report = recover(Arc::new(MemImage(image)), out.path(), options).unwrap();
     (report, out)
 }
 
@@ -195,6 +167,65 @@ fn files_are_read_through_ntfs_whatever_their_layout() {
     assert_eq!((whole.fragments, whole.storage), (1, Storage::Plain));
     // 4 records and 3 more in its chunk's slack.
     assert_eq!(records_read(&report, whole), 7);
+}
+
+#[test]
+fn a_live_file_gets_credit_before_a_deleted_file_naming_the_same_clusters() {
+    use synth::{
+        ATTR_DATA, ATTR_FILE_NAME, CLUSTER_SIZE, NonResident, Record, Run, SynthVolume,
+        file_name_value, resident_attr,
+    };
+
+    let mut disk = SynthVolume::new(256, 32);
+    let mut bytes = vec![0; 4096];
+    bytes.extend_from_slice(&volume()[LANGUAGE_CHUNK..LANGUAGE_CHUNK + 65536]);
+    disk.write_clusters(100, &bytes);
+    disk.set_record(
+        6,
+        Record::file().attr(resident_attr(ATTR_DATA, "", 1, &[0xff; 32])),
+    );
+    for (record, flags, name) in [(10, 0, "Old.evtx"), (11, 1, "Live.evtx")] {
+        disk.set_record(
+            record,
+            Record {
+                flags,
+                ..Record::file()
+            }
+            .attr(resident_attr(
+                ATTR_FILE_NAME,
+                "",
+                0,
+                &file_name_value(5, name),
+            ))
+            .attr(
+                NonResident::data(
+                    1,
+                    bytes.len() as u64,
+                    &[Run::Data {
+                        lcn: 100,
+                        len: (bytes.len() / CLUSTER_SIZE) as u64,
+                    }],
+                )
+                .build(),
+            ),
+        );
+    }
+    let options = RecoverOptions::new().carve(false).recover_records(false);
+    let (report, _out) = run(disk.into_image(), &options);
+    // Both inputs contain 17 candidate records. Only 16 can be rebuilt.
+    let files = &report.recover.files;
+    assert_eq!((files[0].record, files[1].record), (10, 11));
+    assert_eq!(records_read(&report, &files[0]), 17);
+    assert_eq!(records_read(&report, &files[1]), 17);
+    let written = report.rebuild.files().next().unwrap();
+    assert_eq!(written.from_inputs.len(), 1);
+    let source = &written.from_inputs[0];
+    assert_eq!(source.records, 16);
+    assert!(
+        report.rebuild.inputs[source.input]
+            .label
+            .ends_with("Live.evtx")
+    );
 }
 
 #[test]
@@ -609,7 +640,7 @@ fn limits_on_files_and_bytes_are_reported() {
 #[test]
 fn files_in_the_output_directory_are_not_replaced_unless_asked() {
     let out = tempfile::tempdir().unwrap();
-    let image = || -> Arc<dyn ReadAt> { Arc::new(Mem(volume())) };
+    let image = || -> Arc<dyn ReadAt> { Arc::new(MemImage(volume())) };
     recover(image(), out.path(), &RecoverOptions::new()).unwrap();
     let err = recover(image(), out.path(), &RecoverOptions::new()).unwrap_err();
     assert!(

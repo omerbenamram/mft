@@ -114,8 +114,8 @@ impl RecoverOptions {
         self
     }
 
-    /// The most bytes read from all `.evtx` files together, which bounds the work that a
-    /// crafted MFT can make. By default 16 times the image's size, plus 4 GiB: NTFS compression
+    /// The most bytes of `.evtx` input given to the rebuild across all files. Each file may be
+    /// read more than once. By default 16 times the image's size, plus 4 GiB: NTFS compression
     /// stores a log in a sixteenth of its size at best. A file past the limit is read in part
     /// or not at all, and its [`FileReport::read`] says so.
     pub fn max_file_bytes(mut self, bytes: u64) -> Self {

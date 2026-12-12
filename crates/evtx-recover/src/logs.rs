@@ -12,7 +12,7 @@ use forensic_image::{ReadAt, ReadAtCursor};
 use serde::Serialize;
 
 use crate::CarveReport;
-use crate::files::{CutShort, FileHeader, FilePrefix, FileRead, FoundFile, NotRead};
+use crate::files::{CutShort, FileHeader, FilePrefix, FileRead, FileState, FoundFile, NotRead};
 
 const FILE_MAGIC: &[u8; 8] = b"ElfFile\0";
 const HEADER: u64 = EVTX_FILE_HEADER_SIZE as u64;
@@ -30,69 +30,72 @@ pub(crate) fn carve(image: Arc<dyn ReadAt>) -> io::Result<Carve> {
     CarvedEvtx::new(ReadAtCursor::new(image))
 }
 
-/// Adds each file of `files` that can be read to `rebuild`, in order, up to `budget` bytes of
-/// all of them, and sets what each file's report says about it. Returns the rebuild and the next input number.
+/// Offer allocated files first, so a deleted file naming reused clusters cannot win a tie.
+/// Keep discovery order in the report. Return the rebuild and the next input number.
 pub(crate) fn add_files<'a>(
     mut rebuild: Rebuild<'a>,
     files: &mut [FoundFile],
     mut budget: u64,
 ) -> (Rebuild<'a>, usize) {
     let mut input = 0usize;
-    for file in files {
-        let stream = match &file.stream {
-            Ok(stream) => Arc::clone(stream),
-            Err(reason) => {
+    for allocated in [true, false] {
+        for file in files
+            .iter_mut()
+            .filter(|file| (file.report.state == FileState::Allocated) == allocated)
+        {
+            let Ok(stream) = &file.stream else {
+                // The MFT scan already recorded why this stream could not be opened.
+                continue;
+            };
+            let size = stream.len();
+            if size <= HEADER {
                 file.report.read = FileRead::NotRead {
-                    reason: reason.clone(),
+                    reason: NotRead::TooSmall,
                 };
                 continue;
             }
-        };
-        let size = stream.len();
-        if size <= HEADER {
-            file.report.read = FileRead::NotRead {
-                reason: NotRead::TooSmall,
+            let mut len = size;
+            let mut cut_short = None;
+            if len > MAX_EVTX_FILE_SIZE {
+                len = MAX_EVTX_FILE_SIZE;
+                cut_short = Some(CutShort::LargerThanEvtx);
+            }
+            if len > budget {
+                len = budget;
+                cut_short = Some(CutShort::ByteLimit);
+            }
+            if len <= HEADER {
+                file.report.read = FileRead::NotRead {
+                    reason: NotRead::ByteLimit,
+                };
+                budget = 0;
+                continue;
+            }
+            budget -= len;
+            let mut magic = [0u8; 8];
+            let file_header = match stream.read_exact_at(0, &mut magic) {
+                Ok(()) if &magic == FILE_MAGIC => FileHeader::Evtx,
+                Ok(()) => FileHeader::NotEvtx,
+                Err(_) => FileHeader::Unreadable,
             };
-            continue;
-        }
-        let mut len = size;
-        let mut cut_short = None;
-        if len > MAX_EVTX_FILE_SIZE {
-            len = MAX_EVTX_FILE_SIZE;
-            cut_short = Some(CutShort::LargerThanEvtx);
-        }
-        if len > budget {
-            len = budget;
-            cut_short = Some(CutShort::ByteLimit);
-        }
-        if len <= HEADER {
-            file.report.read = FileRead::NotRead {
-                reason: NotRead::ByteLimit,
+            file.report.read = FileRead::Input {
+                input,
+                file_header,
+                bytes: len,
+                cut_short,
             };
-            budget = 0;
-            continue;
+            input += 1;
+            let report = &file.report;
+            let label = format!(
+                "volume {}, MFT {}-{}, {}",
+                report.volume, report.record, report.sequence, report.path
+            );
+            let reader = ReadAtCursor::new(FilePrefix {
+                stream: Arc::clone(stream),
+                len,
+            });
+            rebuild = rebuild.evtx(EvtxInput::from_reader(label, reader));
         }
-        budget -= len;
-        let mut magic = [0u8; 8];
-        let file_header = match stream.read_exact_at(0, &mut magic) {
-            Ok(()) if &magic == FILE_MAGIC => FileHeader::Evtx,
-            Ok(()) => FileHeader::NotEvtx,
-            Err(_) => FileHeader::Unreadable,
-        };
-        file.report.read = FileRead::Input {
-            input,
-            file_header,
-            bytes: len,
-            cut_short,
-        };
-        input += 1;
-        let report = &file.report;
-        let label = format!(
-            "volume {}, MFT {}-{}, {}",
-            report.volume, report.record, report.sequence, report.path
-        );
-        let reader = ReadAtCursor::new(FilePrefix { stream, len });
-        rebuild = rebuild.evtx(EvtxInput::from_reader(label, reader));
     }
     (rebuild, input)
 }
@@ -174,7 +177,7 @@ impl AllocatedFiles {
     fn new(files: &[FoundFile]) -> Self {
         let mut ranges: Vec<Range<u64>> = files
             .iter()
-            .filter(|f| f.report.state == crate::FileState::Allocated)
+            .filter(|f| f.report.state == FileState::Allocated)
             .flat_map(|f| f.extents.iter().cloned())
             .collect();
         ranges.sort_by_key(|r| r.start);

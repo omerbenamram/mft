@@ -92,8 +92,9 @@ On failure, `Error::report()` returns the partial report when one is available.
   The carve's synthetic template count describes discovery, before the rebuild drops copies.
 - **Which copy was written.** The rebuild prefers a record from an intact chunk, then a
   compressed chunk, then slack, then a lone record. Among equally good copies it takes the
-  first input. The files come before the carve. The summary's `from files` and `from the carve`
-  are the chosen copies. A record `found by both` is already included in one of those counts.
+  first input. Allocated files come first, then deleted files, then the carve. The file list
+  in `recover` stays in MFT order. The summary's `from files` and `from the carve` are the
+  chosen copies. A record `found by both` is already included in one of those counts.
 - **Inside or outside the files.** For each carved chunk and each record carved outside a
   chunk, `recover-report.json` says whether its bytes lie inside the clusters of the allocated
   `.evtx` files, partly, or outside them (in free clusters, deleted files among them, in other
@@ -117,5 +118,5 @@ On failure, `Error::report()` returns the partial report when one is available.
   512- or 4096-byte sectors in a GPT.
 - **Limits.** At most 65,535 `.evtx` files are read (`--max-files`; the rebuild takes 65,536
   inputs, one of which is the carve), each up to the most an EVTX file holds (a header and
-  65,535 chunks), and at most 16 times the image's size plus 4 GiB from all files together. What
-  a limit leaves out is reported.
+  65,535 chunks). The combined input size is limited to 16 times the image's size plus 4 GiB.
+  The rebuild may read each input more than once. What a limit leaves out is reported.

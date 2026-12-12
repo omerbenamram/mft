@@ -1,30 +1,15 @@
 //! The `evtx-recover` command.
 
-use std::fs::File;
-use std::io::Read;
-use std::path::PathBuf;
-
 use assert_cmd::Command;
-use flate2::read::GzDecoder;
+
+mod common;
+use common::unpack;
 
 #[allow(dead_code)]
 #[path = "../../ntfs/tests/common/synth.rs"]
 mod synth;
 
 use synth::{ATTR_DATA, ATTR_FILE_NAME, Record, SynthVolume, file_name_value, resident_attr};
-
-fn unpack(name: &str, dir: &std::path::Path) -> PathBuf {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../testdata/evtx-recover")
-        .join(format!("{name}.gz"));
-    let mut bytes = Vec::new();
-    GzDecoder::new(File::open(&path).unwrap())
-        .read_to_end(&mut bytes)
-        .unwrap();
-    let out = dir.join(name);
-    std::fs::write(&out, bytes).unwrap();
-    out
-}
 
 fn rebuilt_files(json: &serde_json::Value) -> impl Iterator<Item = &serde_json::Value> {
     json["rebuild"]["logs"]
