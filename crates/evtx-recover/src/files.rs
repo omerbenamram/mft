@@ -240,23 +240,34 @@ pub(crate) fn scan(
     max_files: usize,
 ) -> Result<Scan, ntfs::ntfs::Error> {
     let fs = FileSystem::new(volume.clone());
+    let entry_size = u64::from(volume.header.mft_entry_size);
+    let mut capacity = volume.mft_record_capacity();
     let mft_stream = match fs.open_file_default_stream_read_at(MFT_RECORD) {
         Ok(stream) => stream,
         Err(err) => {
-            // Volume::open keeps the first extent when the attribute list is broken.
-            // Open record 0 alone to avoid following that list a second time.
+            // The attribute list may have been readable when the volume opened. Bound
+            // this fallback by the runs in record 0, even if the volume mapped more.
             let base = volume.read_mft_entry(MFT_RECORD)?;
             if base.is_dir() {
                 return Err(err);
             }
-            fs.open_data_stream_from_records(&[base], "")?.reader
+            let stream = fs.open_data_stream_from_records(&[base], "")?;
+            let clusters = stream
+                .runs
+                .iter()
+                .fold(0u64, |n, run| n.saturating_add(run.lcn_length));
+            let bytes = clusters.saturating_mul(u64::from(volume.header.cluster_size));
+            capacity = capacity.min(bytes / entry_size);
+            warn!(
+                "volume {volume_index}: cannot open the full $MFT ({err}). Scanning only the runs in record 0"
+            );
+            stream.reader
         }
     };
     // The size that the `$MFT` record states is an on-disk field: read no more records than its
     // runs map and the image holds.
-    let entry_size = u64::from(volume.header.mft_entry_size);
     let stated_records = mft_stream.len() / entry_size;
-    let records = stated_records.min(volume.mft_record_capacity());
+    let records = stated_records.min(capacity);
     let prefix = FilePrefix {
         stream: mft_stream,
         len: records * entry_size,
@@ -770,6 +781,10 @@ mod tests {
         // `$MFT` in two extents, the second named by its attribute list, as on a volume whose
         // MFT grew in pieces.
         let mut volume = SynthVolume::new(400, 64);
+        volume.set_record(
+            10,
+            named("Near.evtx", true).attr(resident_attr(ATTR_DATA, "", 1, b"x")),
+        );
         let mut list = Vec::new();
         list.extend(attribute_list_entry(ATTR_DATA, "", 0, 0, 1));
         list.extend(attribute_list_entry(
@@ -828,24 +843,54 @@ mod tests {
         let scan = scan_image(Arc::new(MemImage(split_mft(1).into_image()))).unwrap();
         assert_eq!(scan.records_scanned, 64);
         assert_eq!(scan.records_not_scanned, 0);
-        assert_eq!(scan.files.len(), 1);
-        assert_eq!(scan.files[0].report.record, 40);
+        let records: Vec<_> = scan.files.iter().map(|file| file.report.record).collect();
+        assert_eq!(records, [10, 40]);
     }
 
     #[test]
     fn a_broken_mft_attribute_list_keeps_files_in_the_first_extent() {
         // The second extent is in record 1, but the attribute list points to empty record 2.
-        let mut volume = split_mft(2);
-        volume.set_record(
-            10,
-            named("Near.evtx", true).attr(resident_attr(ATTR_DATA, "", 1, b"x")),
-        );
-        let scan = scan_image(Arc::new(MemImage(volume.into_image()))).unwrap();
+        let scan = scan_image(Arc::new(MemImage(split_mft(2).into_image()))).unwrap();
+        assert_first_mft_extent_only(scan);
+    }
+
+    fn assert_first_mft_extent_only(scan: Scan) {
         assert_eq!(scan.records_scanned, 16);
         assert_eq!(scan.records_not_scanned, 48);
         assert_eq!(scan.unreadable_records, 0);
         assert_eq!(scan.files.len(), 1);
         assert_eq!(scan.files[0].report.record, 10);
+    }
+
+    #[test]
+    fn mft_extension_that_becomes_unreadable_after_open_is_not_counted_as_scanned() {
+        struct FailingExtension {
+            image: MemImage,
+            reads: AtomicUsize,
+        }
+        impl ReadAt for FailingExtension {
+            fn len(&self) -> u64 {
+                self.image.len()
+            }
+
+            fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+                // Volume::open reads the extension in record 1. Fail only the next read,
+                // when the scanner opens the stream by following the attribute list again.
+                let extension = MFT_LCN * CLUSTER_SIZE as u64 + MFT_RECORD_SIZE as u64;
+                if offset == extension && self.reads.fetch_add(1, Ordering::Relaxed) == 1 {
+                    return Err(io::Error::other("lost extension record"));
+                }
+                self.image.read_exact_at(offset, buf)
+            }
+        }
+
+        let image = Arc::new(FailingExtension {
+            image: MemImage(split_mft(1).into_image()),
+            reads: AtomicUsize::default(),
+        });
+        let volume = Volume::open(image, 0).unwrap();
+        assert_eq!(volume.mft_record_capacity(), 64);
+        assert_first_mft_extent_only(scan(0, &volume, usize::MAX).unwrap());
     }
 
     #[test]

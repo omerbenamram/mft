@@ -27,7 +27,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `evtx-recover` stops NTFS reads and file extent maps at the end of the volume, partition or image, whichever comes first. Carving still covers the whole image.
 - When an MFT read fails, `evtx-recover` reads that range one record at a time without retrying the whole range for every record.
 - `evtx-recover` counts a backward jump between adjacent runs as two fragments. Sorting the runs by disk position used to hide that jump.
-- When a damaged `$MFT` attribute list prevents a full scan, `evtx-recover` keeps the logs in the first extent and reports how many records it could not scan.
+- When `evtx-recover` cannot open the full `$MFT`, it warns and scans the runs in record 0. It reports the remaining records as unscanned even when the attribute list was readable at first.
 - The `evtx-recover` summary labels blank channels as `unknown channel` and keeps the original value in JSON.
 - `evtx-recover` warns on standard error when the output directory contains other `.evtx` files, including logs left by a previous run with `--overwrite`. It leaves those files untouched.
 - **Breaking:** `evtx-recover` exits with status 3 after writing partial results, including with `--json`. `recover.incomplete` covers the whole run. `rebuild.incomplete` covers only the rebuild.
