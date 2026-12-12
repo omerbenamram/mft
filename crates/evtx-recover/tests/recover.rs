@@ -9,9 +9,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use evtx_recover::{
-    Carving, CutShort, Error, ExistingFiles, FileHeader, FileRead, FileReport, FileState,
-    LogSummary, NotRead, REBUILD_REPORT, RECOVER_REPORT, RecoverOptions, Report, Storage,
-    VolumeLocation, VolumeStatus, recover, recover_path,
+    CutShort, Error, ExistingFiles, FileHeader, FileRead, FileReport, FileState, LogSummary,
+    NotRead, REBUILD_REPORT, RECOVER_REPORT, RecoverOptions, Report, Storage, VolumeLocation,
+    VolumeStatus, recover, recover_path,
 };
 use flate2::read::GzDecoder;
 use forensic_image::ReadAt;
@@ -287,7 +287,7 @@ fn a_file_whose_header_was_overwritten_is_still_read() {
         .expect("the file is in the volume");
     volume[header..header + 4096].fill(0);
 
-    let (report, _out) = run(volume, &RecoverOptions::new().carving(Carving::Off));
+    let (report, _out) = run(volume, &RecoverOptions::new().carve(false));
     let whole = file(&report, "new-user-security.evtx");
     assert!(matches!(
         whole.read,
@@ -302,7 +302,7 @@ fn a_file_whose_header_was_overwritten_is_still_read() {
 
 #[test]
 fn without_carving_only_the_files_are_read() {
-    let options = RecoverOptions::new().carving(Carving::Off);
+    let options = RecoverOptions::new().carve(false);
     let (report, _out) = run(volume(), &options);
     assert!(report.carve.is_none());
     assert_eq!(report.rebuild.inputs.len(), 4);
@@ -465,14 +465,14 @@ fn a_volume_whose_mft_cannot_be_read_is_reported_and_the_image_still_carved() {
 
 #[test]
 fn limits_on_files_and_bytes_are_reported() {
-    let options = RecoverOptions::new().carving(Carving::Off).max_files(1);
+    let options = RecoverOptions::new().carve(false).max_files(1);
     let (report, _out) = run(volume(), &options);
     assert_eq!(report.files.len(), 1);
     assert_eq!(report.files_over_limit, 3);
 
     // The first file whole, 8 KiB of the second, nothing of the others.
     let options = RecoverOptions::new()
-        .carving(Carving::Off)
+        .carve(false)
         .max_file_bytes(69632 + 8192);
     let (report, _out) = run(volume(), &options);
     let reads: Vec<&FileRead> = report.files.iter().map(|f| &f.read).collect();

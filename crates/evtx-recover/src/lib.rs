@@ -56,7 +56,6 @@ use log::{info, warn};
 use ntfs::ntfs::Volume;
 use serde::Serialize;
 
-pub use evtx::carve::Scan;
 pub use evtx::rebuild::{
     ExistingFiles, InputReport, LogName, REPORT_FILE_NAME as REBUILD_REPORT, RebuildFailure,
     RebuildReport, RebuiltFile,
@@ -72,38 +71,11 @@ pub const RECOVER_REPORT: &str = "recover-report.json";
 /// The most `.evtx` files that are read: the rebuild takes 65,536 inputs, and the carve is one.
 pub const MAX_FILES: usize = logs::MAX_FILE_INPUTS;
 
-/// Whether [`recover`] carves the image, and what for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Carving {
-    /// The image is not carved: only the `.evtx` files of its NTFS volumes are read.
-    Off,
-    /// The whole image is carved, for what the [`Scan`] says.
-    Scan(Scan),
-}
-
-impl Default for Carving {
-    /// Carving for chunks, lone records and template manifests.
-    fn default() -> Self {
-        Carving::Scan(Scan::LoneRecordsAndManifests)
-    }
-}
-
-/// Whether the rebuild takes the old records in the slack of each chunk, past its last record:
-/// records of a chunk that was written again, which the chunk no longer counts.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum SlackRecords {
-    /// They are taken, where they still read as records.
-    #[default]
-    Recover,
-    /// They are left out.
-    Ignore,
-}
-
 /// What [`recover`] reads, and how it writes.
 #[derive(Debug, Clone)]
 pub struct RecoverOptions {
-    carving: Carving,
-    slack_records: SlackRecords,
+    carve: bool,
+    recover_records: bool,
     max_files: usize,
     max_file_bytes: Option<u64>,
     existing_files: ExistingFiles,
@@ -112,8 +84,8 @@ pub struct RecoverOptions {
 impl Default for RecoverOptions {
     fn default() -> Self {
         RecoverOptions {
-            carving: Carving::default(),
-            slack_records: SlackRecords::Recover,
+            carve: true,
+            recover_records: true,
             max_files: MAX_FILES,
             max_file_bytes: None,
             existing_files: ExistingFiles::Refuse,
@@ -129,16 +101,16 @@ impl RecoverOptions {
         Self::default()
     }
 
-    /// Whether to carve the image, and what for.
-    pub fn carving(mut self, carving: Carving) -> Self {
-        self.carving = carving;
+    /// Search the whole image for chunks, lone records and their templates (on by default).
+    /// Disable this to read only files found through NTFS.
+    pub fn carve(mut self, enabled: bool) -> Self {
+        self.carve = enabled;
         self
     }
 
-    /// Whether to take the old records in the slack of each chunk, past its last record.
-    /// [`SlackRecords::Recover`] by default.
-    pub fn slack_records(mut self, slack_records: SlackRecords) -> Self {
-        self.slack_records = slack_records;
+    /// Include old records in chunk slack, even when reading only NTFS files (on by default).
+    pub fn recover_records(mut self, enabled: bool) -> Self {
+        self.recover_records = enabled;
         self
     }
 
@@ -506,10 +478,11 @@ fn run(
 
     // 2. The carve.
     let started = Instant::now();
-    let mut carve = match options.carving {
-        Carving::Off => None,
-        Carving::Scan(scan) => Some(logs::carve(Arc::clone(&image), scan).map_err(Error::Carve)?),
-    };
+    let mut carve = options
+        .carve
+        .then(|| logs::carve(Arc::clone(&image)))
+        .transpose()
+        .map_err(Error::Carve)?;
     let scan_incomplete =
         files_over_limit > 0 || volume_scan_incomplete(&volume_reports, &found.notes);
     let carve_counts = carve.as_ref().map(|carve| {
@@ -538,8 +511,8 @@ fn run(
     if let Some(carve) = carve.as_mut() {
         rebuild = rebuild.carve(carve);
     }
-    let rebuild_options = evtx::rebuild::RebuildOptions::new()
-        .recover_records(options.slack_records == SlackRecords::Recover);
+    let rebuild_options =
+        evtx::rebuild::RebuildOptions::new().recover_records(options.recover_records);
     let rebuild_report = rebuild.options(rebuild_options).write_to(&dir)?;
     info!("the logs were rebuilt in {:.1?}", started.elapsed());
 

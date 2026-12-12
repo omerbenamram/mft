@@ -38,13 +38,13 @@ It prints a summary and writes into `recovered/`:
   of the files, and the carve comes last.
 
 `--json` prints both reports as one JSON object, `{"recover": ..., "rebuild": ...}`, instead of
-the summary. `--carve off` reads only the files; `--carve chunks`, `lone-records` or
-`lone-records-and-manifests` (the default) say what the image is carved for.
-The carver uses lone records to locate parts of fragmented chunks. `--carve chunks` skips
-that search and can miss records from those chunks too. A blank channel appears as
-`unknown channel` in the summary and stays empty in JSON.
-`--no-slack-records` leaves out the old records in the slack of each chunk. It refuses to
-replace a file in the output directory unless given `--overwrite`, and never replaces the image.
+the summary. The default scan searches for chunks, lone records and template manifests.
+It also uses lone records to reassemble fragmented chunks. Use `--no-carve` to read only files
+found through NTFS. Both paths include old records from chunk slack unless you pass
+`--no-recover-records`. A blank channel appears as `unknown channel` in the summary and stays
+empty in JSON.
+
+Use `--overwrite` to replace existing output files. The image itself is always protected.
 If other `.evtx` files are present, it leaves them untouched and warns on standard error. Use
 the files listed in `rebuild-report.json` to identify the logs from this run.
 
@@ -61,9 +61,9 @@ The exit status also applies to `--json`.
 ## Library
 
 ```rust,no_run
-use evtx_recover::{Carving, RecoverOptions, Scan, recover_path};
+use evtx_recover::{RecoverOptions, recover_path};
 
-let options = RecoverOptions::new().carving(Carving::Scan(Scan::LoneRecords));
+let options = RecoverOptions::new();
 let report = recover_path("evidence/disk.E01", "recovered", &options)?;
 for log in report.logs() {
     println!(

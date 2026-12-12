@@ -27,7 +27,7 @@ fn unpack(name: &str, dir: &std::path::Path) -> PathBuf {
 }
 
 #[test]
-fn help_explains_why_chunks_only_can_miss_records() {
+fn help_explains_full_recovery_and_the_file_only_option() {
     let out = Command::cargo_bin("evtx-recover")
         .unwrap()
         .arg("--help")
@@ -36,6 +36,33 @@ fn help_explains_why_chunks_only_can_miss_records() {
     assert!(out.status.success());
     let help = String::from_utf8(out.stdout).unwrap();
     assert!(help.contains("fragmented chunks"), "{help}");
+    assert!(help.contains("--no-carve"), "{help}");
+    assert!(help.contains("--no-recover-records"), "{help}");
+    assert!(
+        !help.contains("--scan") && !help.contains("--carve <"),
+        "{help}"
+    );
+}
+
+#[test]
+fn file_only_recovery_still_includes_slack_unless_disabled() {
+    let dir = tempfile::tempdir().unwrap();
+    let image = unpack("disk.vmdk", dir.path());
+    for (args, expected) in [(&[][..], 21), (&["--no-recover-records"][..], 18)] {
+        let out = Command::cargo_bin("evtx-recover")
+            .unwrap()
+            .arg(&image)
+            .args(["--json", "--no-carve"])
+            .args(args)
+            .arg("-o")
+            .arg(dir.path().join(expected.to_string()))
+            .assert()
+            .success();
+        let json: serde_json::Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+        let files = json["rebuild"]["files"].as_array().unwrap();
+        let records: u64 = files.iter().map(|f| f["records"].as_u64().unwrap()).sum();
+        assert_eq!(records, expected);
+    }
 }
 
 #[test]
@@ -108,7 +135,7 @@ fn prints_the_report_as_json() {
     let out = Command::cargo_bin("evtx-recover")
         .unwrap()
         .arg(&image)
-        .args(["--json", "--carve", "off", "-o"])
+        .args(["--json", "--no-carve", "-o"])
         .arg(dir.path().join("out"))
         .output()
         .unwrap();
@@ -142,7 +169,7 @@ fn partial_json_distinguishes_rebuild_loss_from_a_skipped_file() {
     for (args, rebuild_lost_records) in [
         (&[][..], true),
         (
-            &["--overwrite", "--carve", "off", "--max-files", "1"][..],
+            &["--overwrite", "--no-carve", "--max-files", "1"][..],
             false,
         ),
     ] {
@@ -249,7 +276,7 @@ fn summary_escapes_control_and_direction_characters_of_names_from_the_image() {
     let out = Command::cargo_bin("evtx-recover")
         .unwrap()
         .arg(&image)
-        .args(["--carve", "off", "-o"])
+        .args(["--no-carve", "-o"])
         .arg(dir.path().join("out"))
         .output()
         .unwrap();

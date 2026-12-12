@@ -22,7 +22,7 @@ use std::io;
 use std::ops::Range;
 use std::sync::{Arc, LazyLock};
 
-use evtx::carve::{CarveOptions, CarvedEvtx, ChunkOrigin, Scan};
+use evtx::carve::{CarvedEvtx, ChunkOrigin};
 use evtx::rebuild::Rebuild;
 use evtx::{EVTX_CHUNK_SIZE, EVTX_FILE_HEADER_SIZE};
 use forensic_image::{ReadAt, ReadAtCursor};
@@ -41,9 +41,9 @@ pub(crate) const MAX_FILE_INPUTS: usize = u16::MAX as usize;
 /// The carve of the image.
 pub(crate) type Carve = CarvedEvtx<ReadAtCursor<Arc<dyn ReadAt>>>;
 
-/// Carves `image` for what `scan` says.
-pub(crate) fn carve(image: Arc<dyn ReadAt>, scan: Scan) -> io::Result<Carve> {
-    CarvedEvtx::with_options(ReadAtCursor::new(image), CarveOptions::new().scan(scan))
+/// Search the image for chunks, lone records and their templates.
+pub(crate) fn carve(image: Arc<dyn ReadAt>) -> io::Result<Carve> {
+    CarvedEvtx::new(ReadAtCursor::new(image))
 }
 
 /// A file read through NTFS, as the rebuild reads it: the file header made here, then the

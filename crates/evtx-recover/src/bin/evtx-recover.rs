@@ -10,10 +10,10 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::Context as _;
-use clap::{Parser, ValueEnum};
+use clap::Parser;
 use evtx_recover::{
-    Carving, ExistingFiles, FileRead, FileState, MAX_FILES, REBUILD_REPORT, RECOVER_REPORT,
-    RecoverOptions, Report, Scan, SlackRecords, VolumeLocation, VolumeStatus,
+    ExistingFiles, FileRead, FileState, MAX_FILES, REBUILD_REPORT, RECOVER_REPORT, RecoverOptions,
+    Report, VolumeLocation, VolumeStatus,
 };
 use simplelog::{ColorChoice, ConfigBuilder, LevelFilter, TermLogger, TerminalMode};
 
@@ -21,6 +21,9 @@ use simplelog::{ColorChoice, ConfigBuilder, LevelFilter, TermLogger, TerminalMod
 /// allocated and deleted, read through the file system, and the chunks and records carved from
 /// the whole image. Writes the logs as rebuilt .evtx files, each record once, and reports where
 /// the records came from.
+///
+/// By default the image scan reassembles fragmented chunks, looks for templates for lone
+/// records and recovers old records from chunk slack.
 ///
 /// Exits with status 3 after writing partial results if inputs were skipped or data was lost.
 #[derive(Debug, Parser)]
@@ -40,13 +43,13 @@ struct Cli {
     #[arg(long)]
     json: bool,
 
-    /// What to carve the whole image for.
-    #[arg(long, value_enum, value_name = "WHAT", default_value_t = CarveArg::LoneRecordsAndManifests)]
-    carve: CarveArg,
-
-    /// Leave out the old records in the slack of each chunk.
+    /// Read only files found through NTFS. Skip the whole-image search for chunks and lone records.
     #[arg(long)]
-    no_slack_records: bool,
+    no_carve: bool,
+
+    /// Skip old records in the unused space of each chunk.
+    #[arg(long)]
+    no_recover_records: bool,
 
     /// The most .evtx files to read from all volumes.
     #[arg(long, value_name = "N", default_value_t = MAX_FILES)]
@@ -59,30 +62,6 @@ struct Cli {
     /// Log more: -v for each step and its time, -vv for each file and chunk problem.
     #[arg(short, action = clap::ArgAction::Count)]
     verbose: u8,
-}
-
-/// What `--carve` takes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-enum CarveArg {
-    /// Don't carve: read only the .evtx files of the NTFS volumes.
-    Off,
-    /// Chunks only. Skipping lone records can prevent reassembly of fragmented chunks.
-    Chunks,
-    /// Chunks, and records outside them.
-    LoneRecords,
-    /// Chunks, records outside them, and template manifests to find those records' templates.
-    LoneRecordsAndManifests,
-}
-
-impl From<CarveArg> for Carving {
-    fn from(arg: CarveArg) -> Self {
-        match arg {
-            CarveArg::Off => Carving::Off,
-            CarveArg::Chunks => Carving::Scan(Scan::ChunksOnly),
-            CarveArg::LoneRecords => Carving::Scan(Scan::LoneRecords),
-            CarveArg::LoneRecordsAndManifests => Carving::Scan(Scan::LoneRecordsAndManifests),
-        }
-    }
 }
 
 fn main() -> ExitCode {
@@ -113,12 +92,8 @@ fn main() -> ExitCode {
 
 fn run(cli: &Cli) -> anyhow::Result<ExitCode> {
     let options = RecoverOptions::new()
-        .carving(cli.carve.into())
-        .slack_records(if cli.no_slack_records {
-            SlackRecords::Ignore
-        } else {
-            SlackRecords::Recover
-        })
+        .carve(!cli.no_carve)
+        .recover_records(!cli.no_recover_records)
         .max_files(cli.max_files)
         .existing_files(if cli.overwrite {
             ExistingFiles::Replace
@@ -357,7 +332,7 @@ fn summary(cli: &Cli, report: &Report) -> String {
             }
         }
         None => {
-            let _ = writeln!(w, "Carving: not done (--carve off)");
+            let _ = writeln!(w, "Carving disabled (--no-carve)");
         }
     }
 

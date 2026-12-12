@@ -13,11 +13,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The workspace's `ntfs` crate has `FileSystem::open_data_stream_from_records`, which opens a non-resident stream from a given set of MFT records only, each extent at the VCN its own attribute states, without following the attribute list. VCNs that none of the records maps read as zeros and are counted in `RecordsStream::missing_clusters`. It is for deleted files, whose attribute list can name records that another file has since reused.
 
 ### Changed
+- `evtx-recover` searches the whole image by default. Use `--no-carve` to read only files found through NTFS and `--no-recover-records` to skip chunk slack. The Rust options are `carve(bool)` and `recover_records(bool)`.
 - The workspace's `ewf` crate decodes the chunks of E01, S01 and Ex01 images on all cores for long reads and for `EwfReader::verify`, which used one core. On the 20 GiB CFReDS data-leakage E01, on 4 cores, reading the whole image took 28 s instead of 78 s, `verify` 20 s instead of 73 s, and `evtx-recover` 27 s instead of 90 s. The bytes and the errors are the same as before.
 - `Image::open` in the workspace's `ntfs` crate chooses the format by the file's content, and by the extension only when no signature matches. An EWF or AFF image under another name, or a fixed VHD named `.img`, used to be read as raw bytes (the VHD with its 512-byte footer at the end); it is now read as its format.
 
 ### Fixed
-- `evtx-recover --help` explains that `--carve chunks` can miss fragmented chunks. The summary labels blank channels as `unknown channel` and keeps the original value in JSON.
+- The `evtx-recover` summary labels blank channels as `unknown channel` and keeps the original value in JSON.
 - `evtx-recover` warns on standard error when the output directory contains other `.evtx` files, including logs left by a previous run with `--overwrite`. It leaves those files untouched.
 - **Breaking:** `evtx-recover` exits with status 3 after writing partial results, including with `--json`. The new `incomplete` field in `recover-report.json` covers both the image scan and the rebuild.
 - **Breaking:** `evtx-recover` reports `chunks_by_place` and `lone_records_by_place` as `null` (`None` in Rust) when it cannot map every allocated log. It used to count carved data in skipped files as outside allocated logs.
