@@ -633,23 +633,7 @@ mod tests {
     use super::*;
     use std::io;
 
-    struct Mem(Vec<u8>);
-
-    impl ReadAt for Mem {
-        fn len(&self) -> u64 {
-            self.0.len() as u64
-        }
-
-        fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
-            let start = usize::try_from(offset).map_err(|_| io::ErrorKind::UnexpectedEof)?;
-            let src = start
-                .checked_add(buf.len())
-                .and_then(|end| self.0.get(start..end))
-                .ok_or(io::ErrorKind::UnexpectedEof)?;
-            buf.copy_from_slice(src);
-            Ok(())
-        }
-    }
+    use crate::synth::MemImage;
 
     fn boot_sector(oem: &[u8; 8]) -> [u8; 512] {
         let mut s = [0u8; 512];
@@ -670,7 +654,7 @@ mod tests {
     fn a_boot_sector_at_offset_0_is_the_whole_image() {
         let mut disk = vec![0u8; 4096];
         disk[..512].copy_from_slice(&boot_sector(NTFS_OEM_ID));
-        let found = find(&Mem(disk));
+        let found = find(&MemImage(disk));
         assert_eq!(found.candidates.len(), 1);
         assert_eq!(found.candidates[0].location, VolumeLocation::WholeImage);
         assert_eq!(found.candidates[0].content, Content::Ntfs(None));
@@ -698,7 +682,7 @@ mod tests {
         disk[ebr2 + 510] = 0x55;
         disk[ebr2 + 511] = 0xaa;
 
-        let found = find(&Mem(disk));
+        let found = find(&MemImage(disk));
         let got: Vec<_> = found
             .candidates
             .iter()
@@ -764,7 +748,7 @@ mod tests {
     #[test]
     fn gpt_partitions_are_found_and_a_damaged_primary_header_falls_back_to_the_backup() {
         for corrupt in [false, true] {
-            let found = find(&Mem(gpt_disk(corrupt)));
+            let found = find(&MemImage(gpt_disk(corrupt)));
             assert_eq!(found.candidates.len(), 1, "corrupt={corrupt}");
             let c = &found.candidates[0];
             assert_eq!(
@@ -818,7 +802,7 @@ mod tests {
     fn primary_gpt_header_without_signature_falls_back_to_the_backup() {
         let mut disk = gpt_disk(false);
         disk[512..520].fill(0);
-        let found = find(&Mem(disk));
+        let found = find(&MemImage(disk));
         assert_gpt_partition_found(&found);
         assert!(has_note(
             &found,
@@ -835,7 +819,7 @@ mod tests {
         // The disk grew after it was partitioned: its last sector is no GPT header, and the
         // backup is found where the primary header says it is.
         disk.extend(vec![0u8; 8 * 512]);
-        let found = find(&Mem(disk));
+        let found = find(&MemImage(disk));
         assert_gpt_partition_found(&found);
         assert!(has_note(
             &found,
@@ -849,7 +833,7 @@ mod tests {
     fn gpt_is_found_when_the_first_sector_is_wiped() {
         let mut disk = gpt_disk(false);
         disk[..512].fill(0);
-        let found = find(&Mem(disk));
+        let found = find(&MemImage(disk));
         assert_gpt_partition_found(&found);
         assert!(has_note(
             &found,
@@ -858,7 +842,7 @@ mod tests {
     }
 
     /// Fails reads of the first sector.
-    struct FirstSectorUnreadable(Mem);
+    struct FirstSectorUnreadable(MemImage);
 
     impl ReadAt for FirstSectorUnreadable {
         fn len(&self) -> u64 {
@@ -875,7 +859,7 @@ mod tests {
 
     #[test]
     fn gpt_is_found_when_the_first_sector_is_unreadable() {
-        let found = find(&FirstSectorUnreadable(Mem(gpt_disk(false))));
+        let found = find(&FirstSectorUnreadable(MemImage(gpt_disk(false))));
         assert_gpt_partition_found(&found);
         assert!(has_note(
             &found,
@@ -898,7 +882,7 @@ mod tests {
             disk[lba * 4096..lba * 4096 + 128 * 128].copy_from_slice(&small[at..at + 128 * 128]);
         }
         disk[..2 * 4096].fill(0);
-        let found = find(&Mem(disk));
+        let found = find(&MemImage(disk));
         assert_eq!(found.candidates.len(), 1);
         assert_eq!(found.candidates[0].offset, 40 * 4096);
     }
@@ -911,7 +895,7 @@ mod tests {
         disk[446..510].fill(0);
         mbr_entry(&mut disk[..512], 0, 0x07, 60, 8);
         disk[60 * 512..61 * 512].copy_from_slice(&boot_sector(NTFS_OEM_ID));
-        let found = find(&Mem(disk));
+        let found = find(&MemImage(disk));
         let offsets: Vec<_> = found.candidates.iter().map(|c| c.offset / 512).collect();
         assert_eq!(offsets, [40, 60]);
         assert!(has_note(
@@ -922,9 +906,9 @@ mod tests {
 
     #[test]
     fn an_image_without_volume_or_partition_table_has_no_candidates() {
-        let found = find(&Mem(vec![0xa5; 4096]));
+        let found = find(&MemImage(vec![0xa5; 4096]));
         assert!(found.candidates.is_empty());
         assert_eq!(found.notes.len(), 1);
-        assert!(find(&Mem(vec![0; 100])).candidates.is_empty());
+        assert!(find(&MemImage(vec![0; 100])).candidates.is_empty());
     }
 }

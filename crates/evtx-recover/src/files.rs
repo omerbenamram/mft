@@ -1,6 +1,7 @@
 //! Finding the `.evtx` files of an NTFS volume through its MFT: allocated ones, and deleted ones
 //! whose MFT record still holds their data runs.
 
+use std::cell::OnceCell;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::ops::Range;
 use std::sync::Arc;
@@ -277,14 +278,7 @@ pub(crate) fn scan(
             ),
         });
     }
-    let bitmap = match fs.open_file_default_stream_read_at(BITMAP_RECORD) {
-        Ok(bitmap) => Some(bitmap),
-        Err(err) => {
-            warn!("volume {volume_index}: $Bitmap can't be read: {err}");
-            None
-        }
-    };
-    let mut cluster_bitmap = LazyBitmap::new(volume, bitmap);
+    let cluster_bitmap = OnceCell::new();
 
     let mut scan = Scan {
         files: Vec::new(),
@@ -330,7 +324,7 @@ pub(crate) fn scan(
             volume_index,
             volume,
             &fs,
-            &mut cluster_bitmap,
+            &cluster_bitmap,
             entry,
             extensions,
             path,
@@ -406,7 +400,7 @@ fn read_file(
     volume_index: usize,
     volume: &Volume,
     fs: &FileSystem,
-    bitmap: &mut LazyBitmap,
+    bitmap: &OnceCell<Option<ClusterBitmap>>,
     entry: MftEntry,
     extensions: Vec<MftEntry>,
     path: String,
@@ -441,7 +435,14 @@ fn read_file(
     let state = if allocated {
         FileState::Allocated
     } else {
-        let (clusters_now_in_use, clusters_not_checked) = match bitmap.get() {
+        let bitmap = bitmap.get_or_init(|| {
+            let stream = fs
+                .open_file_default_stream_read_at(BITMAP_RECORD)
+                .inspect_err(|err| warn!("volume {volume_index}: $Bitmap can't be read: {err}"))
+                .ok()?;
+            Some(ClusterBitmap::read(stream, readable_clusters(volume)))
+        });
+        let (clusters_now_in_use, clusters_not_checked) = match bitmap {
             Some(bitmap) => {
                 let (in_use, unchecked) = bitmap.clusters_in_use(&layout.runs);
                 (Some(in_use), unchecked)
@@ -581,146 +582,113 @@ impl DataLayout {
     }
 }
 
-/// `$Bitmap` of a volume, read the first time a deleted file needs it.
-struct LazyBitmap {
-    stream: Option<Arc<dyn ReadAt>>,
-    /// How many clusters it is read for.
-    clusters: u64,
-    read: Option<ClusterBitmap>,
-}
-
-impl LazyBitmap {
-    fn new(volume: &Volume, stream: Option<Arc<dyn ReadAt>>) -> Self {
-        LazyBitmap {
-            stream,
-            clusters: readable_clusters(volume),
-            read: None,
-        }
-    }
-
-    /// The bitmap, or `None` when `$Bitmap` can't be opened.
-    fn get(&mut self) -> Option<&ClusterBitmap> {
-        let stream = self.stream.as_deref()?;
-        Some(
-            self.read
-                .get_or_insert_with(|| ClusterBitmap::read(stream, self.clusters)),
-        )
-    }
-}
-
-/// The most bytes of `$Bitmap` read: 256 MiB, which covers 2^31 clusters (8 TiB with 4 KiB
+/// The largest prefix of `$Bitmap` indexed is 256 MiB, covering 2^31 clusters (8 TiB with 4 KiB
 /// clusters). Clusters past it count as not checked.
 const MAX_BITMAP_BYTES: u64 = 256 << 20;
 /// `$Bitmap` is counted, and read when a larger read fails, in blocks of this many bytes.
 const BITMAP_BLOCK: usize = 4096;
 const BITMAP_BLOCK_BITS: u64 = BITMAP_BLOCK as u64 * 8;
-/// How many blocks are read at once.
-const BITMAP_BLOCKS_PER_READ: usize = 256;
+/// The largest sequential read while counting set bits.
+const BITMAP_READ_SIZE: usize = 1 << 20;
 
-/// `$Bitmap`, read once, with running counts for each block, so that the clusters of a run are
-/// counted in a time that does not grow with the run's length.
+/// Running counts for 4 KiB blocks keep even an 8 TiB volume's bitmap index at about 1 MiB.
+/// Only the two partial blocks of a run can require another read.
 struct ClusterBitmap {
-    bytes: Vec<u8>,
-    /// Whether each block could be read. An unreadable block reads as zeros here, and its
-    /// clusters count as not checked.
-    readable: Vec<bool>,
-    /// For each block, and one past the last: set bits in readable blocks before it.
-    ones_before: Vec<u64>,
-    /// For each block, and one past the last: bits of unreadable blocks before it.
-    unreadable_before: Vec<u64>,
+    stream: Arc<dyn ReadAt>,
+    clusters: u64,
+    /// For each block and one past the last, set and unreadable bits before that block.
+    before: Vec<(u64, u64)>,
 }
 
 impl ClusterBitmap {
-    /// Reads the bits of `bitmap` for clusters 0 to `clusters`, at most [`MAX_BITMAP_BYTES`].
-    fn read(bitmap: &dyn ReadAt, clusters: u64) -> Self {
-        let len = bitmap.len().min(clusters.div_ceil(8)).min(MAX_BITMAP_BYTES) as usize;
-        let mut bytes = vec![0u8; len];
-        let mut readable = vec![true; len.div_ceil(BITMAP_BLOCK)];
-        for (piece_index, piece) in bytes
-            .chunks_mut(BITMAP_BLOCK * BITMAP_BLOCKS_PER_READ)
-            .enumerate()
-        {
-            let piece_start = piece_index * BITMAP_BLOCK * BITMAP_BLOCKS_PER_READ;
-            if bitmap.read_exact_at(piece_start as u64, piece).is_ok() {
-                continue;
-            }
-            for (block_index, block) in piece.chunks_mut(BITMAP_BLOCK).enumerate() {
-                let start = piece_start + block_index * BITMAP_BLOCK;
-                if bitmap.read_exact_at(start as u64, block).is_err() {
-                    block.fill(0);
-                    readable[start / BITMAP_BLOCK] = false;
+    fn read(stream: Arc<dyn ReadAt>, clusters: u64) -> Self {
+        let len = stream.len().min(clusters.div_ceil(8)).min(MAX_BITMAP_BYTES) as usize;
+        let mut before = Vec::with_capacity(len.div_ceil(BITMAP_BLOCK) + 1);
+        let mut buffer = vec![0; len.min(BITMAP_READ_SIZE)];
+        let (mut ones, mut unreadable) = (0, 0);
+        for start in (0..len).step_by(BITMAP_READ_SIZE) {
+            let piece = &mut buffer[..(len - start).min(BITMAP_READ_SIZE)];
+            let ok = stream.read_exact_at(start as u64, piece).is_ok();
+            for (index, block) in piece.chunks_mut(BITMAP_BLOCK).enumerate() {
+                before.push((ones, unreadable));
+                let offset = (start + index * BITMAP_BLOCK) as u64;
+                if ok || stream.read_exact_at(offset, block).is_ok() {
+                    ones += count_ones(block);
+                } else {
+                    unreadable += block.len() as u64 * 8;
                 }
             }
         }
-        if readable.contains(&false) {
+        before.push((ones, unreadable));
+        if unreadable > 0 {
             warn!("parts of $Bitmap can't be read: the clusters they cover are not checked");
         }
-
-        let mut ones_before = Vec::with_capacity(readable.len() + 1);
-        let mut unreadable_before = Vec::with_capacity(readable.len() + 1);
-        let (mut ones, mut unreadable) = (0u64, 0u64);
-        for (block, &ok) in bytes.chunks(BITMAP_BLOCK).zip(&readable) {
-            ones_before.push(ones);
-            unreadable_before.push(unreadable);
-            if ok {
-                ones += count_ones(block);
-            } else {
-                unreadable += block.len() as u64 * 8;
-            }
-        }
-        ones_before.push(ones);
-        unreadable_before.push(unreadable);
-        ClusterBitmap {
-            bytes,
-            readable,
-            ones_before,
-            unreadable_before,
+        Self {
+            stream,
+            clusters: clusters.min(len as u64 * 8),
+            before,
         }
     }
 
-    /// How many clusters the bitmap covers.
+    /// Bits read, including padding in the final byte.
     fn bits(&self) -> u64 {
-        self.bytes.len() as u64 * 8
+        self.clusters.next_multiple_of(8)
     }
 
-    /// Of the clusters before `cluster`: how many are set in readable blocks, and how many are
-    /// in unreadable blocks.
-    fn before(&self, cluster: u64) -> (u64, u64) {
-        let cluster = cluster.min(self.bits());
-        let block = (cluster / BITMAP_BLOCK_BITS) as usize;
-        let within = cluster % BITMAP_BLOCK_BITS;
-        let (mut ones, mut unreadable) = (self.ones_before[block], self.unreadable_before[block]);
-        if within > 0 {
-            if self.readable[block] {
-                let start = block * BITMAP_BLOCK;
-                let full = (within / 8) as usize;
-                ones += count_ones(&self.bytes[start..start + full]);
-                let rest = within % 8;
-                if rest > 0 {
-                    let mask = (1u8 << rest) - 1;
-                    ones += u64::from((self.bytes[start + full] & mask).count_ones());
-                }
-            } else {
-                unreadable += within;
-            }
+    /// Count a range within one block. A failed reread leaves just that range unchecked.
+    fn partial(&self, block: usize, range: Range<u64>) -> Option<u64> {
+        let (ones, unreadable) = self.before[block];
+        let (next_ones, next_unreadable) = self.before[block + 1];
+        if unreadable != next_unreadable {
+            return None;
         }
-        (ones, unreadable)
+        let base = block as u64 * BITMAP_BLOCK_BITS;
+        let bits = (self.bits() - base).min(BITMAP_BLOCK_BITS);
+        match next_ones - ones {
+            0 => return Some(0),
+            n if n == bits => return Some(range.end - range.start),
+            _ => {}
+        }
+        let mut bytes = [0; BITMAP_BLOCK];
+        self.stream
+            .read_exact_at(base / 8, &mut bytes[..(bits / 8) as usize])
+            .ok()?;
+        let count = |bit: u64| {
+            let whole = ((bit - base) / 8) as usize;
+            let mut ones = count_ones(&bytes[..whole]);
+            if !bit.is_multiple_of(8) {
+                let mask = (1u8 << (bit % 8)) - 1;
+                ones += u64::from((bytes[whole] & mask).count_ones());
+            }
+            ones
+        };
+        Some(count(range.end) - count(range.start))
     }
 
-    /// How many clusters of `runs` are marked in use, and how many were not checked: past the
-    /// end of the bitmap, or in a part of it that can't be read.
+    /// Count full blocks by subtraction and inspect only the first and last partial blocks.
     fn clusters_in_use(&self, runs: &[Range<u64>]) -> (u64, u64) {
-        let bits = self.bits();
-        let mut in_use = 0u64;
-        let mut unchecked = 0u64;
+        let (mut in_use, mut unchecked) = (0u64, 0u64);
         for run in runs {
-            let (ones_start, unreadable_start) = self.before(run.start);
-            let (ones_end, unreadable_end) = self.before(run.end);
-            let covered = run.end.min(bits) - run.start.min(bits);
-            in_use = in_use.saturating_add(ones_end - ones_start);
-            unchecked = unchecked
-                .saturating_add(unreadable_end - unreadable_start)
-                .saturating_add(run.end - run.start - covered);
+            let end = run.end.min(self.clusters);
+            let mut start = run.start.min(end);
+            unchecked = unchecked.saturating_add((run.end - run.start) - (end - start));
+            while start < end {
+                let block = (start / BITMAP_BLOCK_BITS) as usize;
+                if start.is_multiple_of(BITMAP_BLOCK_BITS) && end - start >= BITMAP_BLOCK_BITS {
+                    let next = (end / BITMAP_BLOCK_BITS) as usize;
+                    in_use = in_use.saturating_add(self.before[next].0 - self.before[block].0);
+                    unchecked =
+                        unchecked.saturating_add(self.before[next].1 - self.before[block].1);
+                    start = next as u64 * BITMAP_BLOCK_BITS;
+                } else {
+                    let next = end.min((block as u64 + 1) * BITMAP_BLOCK_BITS);
+                    match self.partial(block, start..next) {
+                        Some(ones) => in_use = in_use.saturating_add(ones),
+                        None => unchecked = unchecked.saturating_add(next - start),
+                    }
+                    start = next;
+                }
+            }
         }
         (in_use, unchecked)
     }
@@ -1120,24 +1088,6 @@ mod tests {
         assert_eq!(layout.fragments(), 2);
     }
 
-    struct Mem(Vec<u8>);
-
-    impl ReadAt for Mem {
-        fn len(&self) -> u64 {
-            self.0.len() as u64
-        }
-
-        fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
-            let start = offset as usize;
-            let src = self
-                .0
-                .get(start..start + buf.len())
-                .ok_or(std::io::ErrorKind::UnexpectedEof)?;
-            buf.copy_from_slice(src);
-            Ok(())
-        }
-    }
-
     /// A `$Bitmap` that states `len` bytes, all zero.
     struct Zeros(u64);
 
@@ -1154,7 +1104,7 @@ mod tests {
 
     #[test]
     fn run_that_ends_near_the_largest_cluster_number_does_not_overflow() {
-        let bitmap = ClusterBitmap::read(&Zeros(1 << 62), u64::MAX);
+        let bitmap = ClusterBitmap::read(Arc::new(Zeros(1 << 62)), u64::MAX);
         assert_eq!(bitmap.bits(), MAX_BITMAP_BYTES * 8);
         assert_eq!(bitmap.clusters_in_use(&[u64::MAX - 16..u64::MAX]), (0, 16));
     }
@@ -1162,7 +1112,7 @@ mod tests {
     #[test]
     fn clusters_in_use_counts_set_bits_and_what_is_past_the_bitmap() {
         // Clusters 3, 8 and 9 are in use; the bitmap covers 16 clusters.
-        let bitmap = ClusterBitmap::read(&Mem(vec![0b0000_1000, 0b0000_0011]), 1000);
+        let bitmap = ClusterBitmap::read(Arc::new(MemImage(vec![0b0000_1000, 0b0000_0011])), 1000);
         assert_eq!(bitmap.clusters_in_use(&[0..10, 10..10]), (3, 0));
         assert_eq!(bitmap.clusters_in_use(&[4..8, 14..20]), (0, 4));
         assert_eq!(bitmap.clusters_in_use(&[9..9, 3..4, 8..9]), (2, 0));
@@ -1171,10 +1121,72 @@ mod tests {
             (0, u64::MAX - 100)
         );
         // Only the clusters asked for are read.
-        let bitmap = ClusterBitmap::read(&Mem(vec![0xff, 0xff]), 12);
+        let bitmap = ClusterBitmap::read(Arc::new(MemImage(vec![0xff, 0xff])), 12);
         assert_eq!(bitmap.bits(), 16);
-        let bitmap = ClusterBitmap::read(&Mem(vec![0xff, 0xff]), 8);
+        // Padding bits in the last byte do not describe clusters on the volume.
+        assert_eq!(bitmap.clusters_in_use(&[0..16]), (12, 4));
+        let bitmap = ClusterBitmap::read(Arc::new(MemImage(vec![0xff, 0xff])), 8);
         assert_eq!(bitmap.clusters_in_use(&[0..16]), (8, 8));
+    }
+
+    #[test]
+    fn bitmap_block_counts_match_individual_bits_across_run_boundaries() {
+        let bytes: Vec<_> = (0..3 * BITMAP_BLOCK + 5)
+            .map(|i| (i * 13 + 7) as u8)
+            .collect();
+        let clusters = bytes.len() as u64 * 8 - 3;
+        let bitmap = ClusterBitmap::read(Arc::new(MemImage(bytes.clone())), clusters);
+        let block = BITMAP_BLOCK_BITS;
+        let edges = [
+            0,
+            1,
+            7,
+            8,
+            block - 1,
+            block,
+            block + 1,
+            2 * block,
+            clusters - 1,
+            clusters,
+            clusters + 12,
+        ];
+        for &start in &edges {
+            for &end in edges.iter().filter(|&&end| end >= start) {
+                let ones = (start..end.min(clusters))
+                    .filter(|&bit| bytes[(bit / 8) as usize] & (1 << (bit % 8)) != 0)
+                    .count() as u64;
+                let unchecked = end.saturating_sub(start.max(clusters));
+                assert_eq!(
+                    bitmap.clusters_in_use(&[start..end]),
+                    (ones, unchecked),
+                    "{start}..{end}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_failed_bitmap_reread_only_loses_the_partial_blocks() {
+        struct BulkOnly;
+        impl ReadAt for BulkOnly {
+            fn len(&self) -> u64 {
+                3 * BITMAP_BLOCK as u64
+            }
+
+            fn read_exact_at(&self, _: u64, buf: &mut [u8]) -> io::Result<()> {
+                if buf.len() <= BITMAP_BLOCK {
+                    return Err(io::Error::other("bad sector"));
+                }
+                buf.fill(0x55);
+                Ok(())
+            }
+        }
+        let bitmap = ClusterBitmap::read(Arc::new(BulkOnly), u64::MAX);
+        let block = BITMAP_BLOCK_BITS;
+        assert_eq!(
+            bitmap.clusters_in_use(&[block - 7..2 * block + 5]),
+            (block / 2, 12)
+        );
     }
 
     #[test]
@@ -1189,7 +1201,7 @@ mod tests {
             bad: BITMAP_BLOCK as u64..BITMAP_BLOCK as u64 + 1,
             failed_large_reads: AtomicUsize::default(),
         };
-        let bitmap = ClusterBitmap::read(&image, u64::MAX);
+        let bitmap = ClusterBitmap::read(Arc::new(image), u64::MAX);
         assert_eq!(
             bitmap.clusters_in_use(&[0..3 * block]),
             (block + block / 2, block)

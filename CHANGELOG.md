@@ -21,6 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `Image::open` in the workspace's `ntfs` crate chooses the format by the file's content, and by the extension only when no signature matches. An EWF or AFF image under another name, or a fixed VHD named `.img`, used to be read as raw bytes (the VHD with its 512-byte footer at the end); it is now read as its format.
 
 ### Fixed
+- `evtx-recover` opens the allocation bitmap only for deleted files and keeps block counts instead of up to 256 MiB of bitmap bytes. It counts unreadable ranges and padding beyond the last cluster as unchecked.
 - `evtx-recover` prepares the report before opening the image. It refuses to overwrite a report that appeared during the scan, even with `--overwrite`. If both a log and the report fail to save, the error tells you about both failures.
 - `evtx-recover` gives allocated files priority over deleted ones for the byte budget and when choosing between equally good copies of a record. The report still lists files in MFT order.
 - `evtx-recover` stops NTFS reads and file extent maps at the end of the volume, partition or image, whichever comes first. Carving still covers the whole image.
