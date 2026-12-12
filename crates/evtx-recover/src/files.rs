@@ -1,7 +1,7 @@
 //! Finding the `.evtx` files of an NTFS volume through its MFT: allocated ones, and deleted ones
 //! whose MFT record still holds their data runs.
 
-use std::cell::OnceCell;
+use std::cell::{OnceCell, RefCell};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::ops::Range;
 use std::sync::Arc;
@@ -240,23 +240,34 @@ pub(crate) fn scan(
     max_files: usize,
 ) -> Result<Scan, ntfs::ntfs::Error> {
     let fs = FileSystem::new(volume.clone());
+    let entry_size = u64::from(volume.header.mft_entry_size);
+    let mut capacity = volume.mft_record_capacity();
     let mft_stream = match fs.open_file_default_stream_read_at(MFT_RECORD) {
         Ok(stream) => stream,
         Err(err) => {
-            // Volume::open keeps the first extent when the attribute list is broken.
-            // Open record 0 alone to avoid following that list a second time.
+            // The attribute list may have been readable when the volume opened. Bound
+            // this fallback by the runs in record 0, even if the volume mapped more.
             let base = volume.read_mft_entry(MFT_RECORD)?;
             if base.is_dir() {
                 return Err(err);
             }
-            fs.open_data_stream_from_records(&[base], "")?.reader
+            let stream = fs.open_data_stream_from_records(&[base], "")?;
+            let clusters = stream
+                .runs
+                .iter()
+                .fold(0u64, |n, run| n.saturating_add(run.lcn_length));
+            let bytes = clusters.saturating_mul(u64::from(volume.header.cluster_size));
+            capacity = capacity.min(bytes / entry_size);
+            warn!(
+                "volume {volume_index}: cannot open the full $MFT ({err}). Scanning only the runs in record 0"
+            );
+            stream.reader
         }
     };
     // The size that the `$MFT` record states is an on-disk field: read no more records than its
     // runs map and the image holds.
-    let entry_size = u64::from(volume.header.mft_entry_size);
     let stated_records = mft_stream.len() / entry_size;
-    let records = stated_records.min(volume.mft_record_capacity());
+    let records = stated_records.min(capacity);
     let prefix = FilePrefix {
         stream: mft_stream,
         len: records * entry_size,
@@ -457,21 +468,17 @@ fn read_file(
 
     let cluster_size = u64::from(volume.header.cluster_size);
     let volume_clusters = readable_clusters(volume);
-    let clusters_past_volume_end = layout.runs.iter().fold(0u64, |n, run| {
-        n.saturating_add(run.end - run.start.max(volume_clusters).min(run.end))
-    });
-    let extents = layout
-        .runs
-        .iter()
-        .filter_map(|run| {
-            let end = run.end.min(volume_clusters);
-            if run.start >= end {
-                return None;
-            }
-            let base = volume.volume_offset();
-            Some(base + run.start * cluster_size..base + end * cluster_size)
-        })
-        .collect();
+    let base = volume.volume_offset();
+    let mut clusters_past_volume_end = 0u64;
+    let mut extents = Vec::new();
+    for run in &layout.runs {
+        clusters_past_volume_end = clusters_past_volume_end
+            .saturating_add(run.end.saturating_sub(run.start.max(volume_clusters)));
+        let end = run.end.min(volume_clusters);
+        if run.start < end {
+            extents.push(base + run.start * cluster_size..base + end * cluster_size);
+        }
+    }
 
     let report = FileReport {
         volume: volume_index,
@@ -591,6 +598,12 @@ const BITMAP_BLOCK_BITS: u64 = BITMAP_BLOCK as u64 * 8;
 /// The largest sequential read while counting set bits.
 const BITMAP_READ_SIZE: usize = 1 << 20;
 
+#[derive(Default)]
+struct BitmapBlock {
+    number: Option<usize>,
+    bytes: Vec<u8>,
+}
+
 /// Running counts for 4 KiB blocks keep even an 8 TiB volume's bitmap index at about 1 MiB.
 /// Only the two partial blocks of a run can require another read.
 struct ClusterBitmap {
@@ -598,6 +611,8 @@ struct ClusterBitmap {
     clusters: u64,
     /// For each block and one past the last, set and unreadable bits before that block.
     before: Vec<(u64, u64)>,
+    /// Nearby fragments and files share up to 16 KiB of mixed blocks.
+    cache: [RefCell<BitmapBlock>; 4],
 }
 
 impl ClusterBitmap {
@@ -627,6 +642,7 @@ impl ClusterBitmap {
             stream,
             clusters: clusters.min(len as u64 * 8),
             before,
+            cache: Default::default(),
         }
     }
 
@@ -649,13 +665,21 @@ impl ClusterBitmap {
             n if n == bits => return Some(range.end - range.start),
             _ => {}
         }
-        let mut bytes = [0; BITMAP_BLOCK];
-        self.stream
-            .read_exact_at(base / 8, &mut bytes[..(bits / 8) as usize])
-            .ok()?;
+        let mut slot = self.cache[block % self.cache.len()].borrow_mut();
+        if slot.number != Some(block) {
+            // A failed read can still overwrite bytes from the previous block.
+            slot.number = None;
+            slot.bytes.resize(BITMAP_BLOCK, 0);
+            self.stream
+                .read_exact_at(base / 8, &mut slot.bytes[..(bits / 8) as usize])
+                .ok()?;
+            slot.number = Some(block);
+        }
+        let bytes = &slot.bytes;
+        let first = ((range.start - base) / 8) as usize;
         let count = |bit: u64| {
             let whole = ((bit - base) / 8) as usize;
-            let mut ones = count_ones(&bytes[..whole]);
+            let mut ones = count_ones(&bytes[first..whole]);
             if !bit.is_multiple_of(8) {
                 let mask = (1u8 << (bit % 8)) - 1;
                 ones += u64::from((bytes[whole] & mask).count_ones());
@@ -770,6 +794,10 @@ mod tests {
         // `$MFT` in two extents, the second named by its attribute list, as on a volume whose
         // MFT grew in pieces.
         let mut volume = SynthVolume::new(400, 64);
+        volume.set_record(
+            10,
+            named("Near.evtx", true).attr(resident_attr(ATTR_DATA, "", 1, b"x")),
+        );
         let mut list = Vec::new();
         list.extend(attribute_list_entry(ATTR_DATA, "", 0, 0, 1));
         list.extend(attribute_list_entry(
@@ -828,19 +856,18 @@ mod tests {
         let scan = scan_image(Arc::new(MemImage(split_mft(1).into_image()))).unwrap();
         assert_eq!(scan.records_scanned, 64);
         assert_eq!(scan.records_not_scanned, 0);
-        assert_eq!(scan.files.len(), 1);
-        assert_eq!(scan.files[0].report.record, 40);
+        let records: Vec<_> = scan.files.iter().map(|file| file.report.record).collect();
+        assert_eq!(records, [10, 40]);
     }
 
     #[test]
     fn a_broken_mft_attribute_list_keeps_files_in_the_first_extent() {
         // The second extent is in record 1, but the attribute list points to empty record 2.
-        let mut volume = split_mft(2);
-        volume.set_record(
-            10,
-            named("Near.evtx", true).attr(resident_attr(ATTR_DATA, "", 1, b"x")),
-        );
-        let scan = scan_image(Arc::new(MemImage(volume.into_image()))).unwrap();
+        let scan = scan_image(Arc::new(MemImage(split_mft(2).into_image()))).unwrap();
+        assert_first_mft_extent_only(scan);
+    }
+
+    fn assert_first_mft_extent_only(scan: Scan) {
         assert_eq!(scan.records_scanned, 16);
         assert_eq!(scan.records_not_scanned, 48);
         assert_eq!(scan.unreadable_records, 0);
@@ -849,7 +876,48 @@ mod tests {
     }
 
     #[test]
+    fn mft_extension_that_becomes_unreadable_after_open_is_not_counted_as_scanned() {
+        struct FailingExtension {
+            image: MemImage,
+            reads: AtomicUsize,
+        }
+        impl ReadAt for FailingExtension {
+            fn len(&self) -> u64 {
+                self.image.len()
+            }
+
+            fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+                // Volume::open reads the extension in record 1. Fail only the next read,
+                // when the scanner opens the stream by following the attribute list again.
+                let extension = MFT_LCN * CLUSTER_SIZE as u64 + MFT_RECORD_SIZE as u64;
+                if offset == extension && self.reads.fetch_add(1, Ordering::Relaxed) == 1 {
+                    return Err(io::Error::other("lost extension record"));
+                }
+                self.image.read_exact_at(offset, buf)
+            }
+        }
+
+        let image = Arc::new(FailingExtension {
+            image: MemImage(split_mft(1).into_image()),
+            reads: AtomicUsize::default(),
+        });
+        let volume = Volume::open(image, 0).unwrap();
+        assert_eq!(volume.mft_record_capacity(), 64);
+        assert_first_mft_extent_only(scan(0, &volume, usize::MAX).unwrap());
+    }
+
+    #[test]
     fn extents_stop_at_the_volume_end() {
+        check_extent_end(350 * CLUSTER_SIZE, 255);
+    }
+
+    #[test]
+    fn extents_stop_at_the_last_complete_cluster_in_a_truncated_image() {
+        // The volume starts one cluster into the image and has 200 complete clusters left.
+        check_extent_end(201 * CLUSTER_SIZE + CLUSTER_SIZE / 2, 199);
+    }
+
+    fn check_extent_end(image_size: usize, last_lcn: i64) {
         let mut volume = SynthVolume::new(256, 32);
         volume.set_record(
             10,
@@ -858,7 +926,10 @@ mod tests {
                     1,
                     4 * CLUSTER_SIZE as u64,
                     &[
-                        Run::Data { lcn: 255, len: 2 },
+                        Run::Data {
+                            lcn: last_lcn,
+                            len: 2,
+                        },
                         Run::Data { lcn: 300, len: 2 },
                     ],
                 )
@@ -867,14 +938,15 @@ mod tests {
         );
         let mut image = vec![0; CLUSTER_SIZE];
         image.extend(volume.into_image());
-        image.resize(350 * CLUSTER_SIZE, 0);
+        image.resize(image_size, 0);
         let cluster = CLUSTER_SIZE as u64;
         let volume = Volume::open(Arc::new(MemImage(image)), cluster).unwrap();
         let scan = scan(0, &volume, usize::MAX).unwrap();
         let file = &scan.files[0];
         assert_eq!(file.report.clusters_past_volume_end, 3);
         assert!(file.report.has_unmapped_clusters());
-        assert_eq!(file.extents, [256 * cluster..257 * cluster]);
+        let start = cluster + last_lcn as u64 * cluster;
+        assert_eq!(file.extents, [start..start + cluster]);
     }
 
     #[test]
@@ -1163,6 +1235,45 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn fragmented_files_reuse_mixed_bitmap_blocks_across_runs_and_files() {
+        struct CountingBitmap(AtomicUsize);
+
+        impl ReadAt for CountingBitmap {
+            fn len(&self) -> u64 {
+                5 * BITMAP_BLOCK as u64
+            }
+
+            fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                if offset == 4 * BITMAP_BLOCK as u64 {
+                    buf.fill(0);
+                    return Err(io::Error::other("failed after overwriting the buffer"));
+                }
+                buf.fill(0x55);
+                Ok(())
+            }
+        }
+
+        let stream = Arc::new(CountingBitmap(AtomicUsize::default()));
+        let bitmap = ClusterBitmap::read(stream.clone(), u64::MAX);
+        let block = BITMAP_BLOCK_BITS;
+        let runs: Vec<_> = (0..1024)
+            .map(|i| {
+                let start = (i % 2) * block + 8 * i;
+                start..start + 3
+            })
+            .collect();
+        for _ in 0..2 {
+            assert_eq!(bitmap.clusters_in_use(&runs), (2048, 0));
+        }
+        // One sequential read and one reread for each of the two mixed blocks.
+        assert_eq!(stream.0.load(Ordering::Relaxed), 3);
+        // A failed read into the same cache slot must not taint the earlier block.
+        assert_eq!(bitmap.clusters_in_use(&[4 * block..4 * block + 3]), (0, 3));
+        assert_eq!(bitmap.clusters_in_use(&[0..3]), (2, 0));
     }
 
     #[test]

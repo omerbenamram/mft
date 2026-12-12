@@ -21,13 +21,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `Image::open` in the workspace's `ntfs` crate chooses the format by the file's content, and by the extension only when no signature matches. An EWF or AFF image under another name, or a fixed VHD named `.img`, used to be read as raw bytes (the VHD with its 512-byte footer at the end); it is now read as its format.
 
 ### Fixed
-- `evtx-recover` opens the allocation bitmap only for deleted files and keeps block counts instead of up to 256 MiB of bitmap bytes. It counts unreadable ranges and padding beyond the last cluster as unchecked.
+- `evtx-recover` opens the allocation bitmap only for deleted files. It keeps block counts and caches up to four 4 KiB blocks so nearby fragments can reuse the same reads. It counts unreadable ranges and padding beyond the last cluster as unchecked.
 - `evtx-recover` prepares the report before opening the image. It refuses to overwrite a report that appeared during the scan, even with `--overwrite`. If both a log and the report fail to save, the error tells you about both failures.
 - `evtx-recover` gives allocated files priority over deleted ones for the byte budget and when choosing between equally good copies of a record. The report still lists files in MFT order.
 - `evtx-recover` stops NTFS reads and file extent maps at the end of the volume, partition or image, whichever comes first. Carving still covers the whole image.
 - When an MFT read fails, `evtx-recover` reads that range one record at a time without retrying the whole range for every record.
 - `evtx-recover` counts a backward jump between adjacent runs as two fragments. Sorting the runs by disk position used to hide that jump.
-- When a damaged `$MFT` attribute list prevents a full scan, `evtx-recover` keeps the logs in the first extent and reports how many records it could not scan.
+- When `evtx-recover` cannot open the full `$MFT`, it warns and scans the runs in record 0. It reports the remaining records as unscanned even when the attribute list was readable at first.
 - The `evtx-recover` summary labels blank channels as `unknown channel` and keeps the original value in JSON.
 - `evtx-recover` warns on standard error when the output directory contains other `.evtx` files, including logs left by a previous run with `--overwrite`. It leaves those files untouched.
 - **Breaking:** `evtx-recover` exits with status 3 after writing partial results, including with `--json`. `recover.incomplete` covers the whole run. `rebuild.incomplete` covers only the rebuild.
