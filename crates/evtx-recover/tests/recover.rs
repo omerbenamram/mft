@@ -3,7 +3,8 @@
 //! in free clusters outside any file, the chunk of a fifth log and a chunk of a sixth split in
 //! two pieces.
 
-use std::path::Path;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use evtx_recover::{
@@ -635,6 +636,76 @@ fn limits_on_files_and_bytes_are_reported() {
         );
     }
     assert_eq!(report.rebuild.inputs.len(), 2);
+}
+
+#[test]
+fn an_unusable_output_directory_fails_before_the_image_is_opened() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("file");
+    std::fs::write(&file, b"keep").unwrap();
+    let missing = dir.path().join("missing.E01");
+    let err = recover_path(missing, file.join("out"), &RecoverOptions::new()).unwrap_err();
+    assert!(matches!(err, Error::Output { report: None, .. }));
+    assert_eq!(std::fs::read(file).unwrap(), b"keep");
+}
+
+#[test]
+fn a_report_created_during_the_scan_survives_and_the_caller_gets_the_result() {
+    struct Race {
+        image: MemImage,
+        target: PathBuf,
+    }
+
+    impl ReadAt for Race {
+        fn len(&self) -> u64 {
+            self.image.len()
+        }
+
+        fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+            if offset == 0 {
+                std::fs::write(&self.target, b"other report")?;
+            }
+            self.image.read_exact_at(offset, buf)
+        }
+    }
+
+    for (existing, fail_log) in [
+        (OnExisting::Fail, false),
+        (OnExisting::Replace, false),
+        (OnExisting::Fail, true),
+    ] {
+        let out = tempfile::tempdir().unwrap();
+        let dir = out.path().join("out");
+        let target = dir.join(RECOVER_REPORT);
+        let image = if fail_log {
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::write(dir.join("Security_temporal.evtx"), b"prior log").unwrap();
+            volume()
+        } else {
+            // The report directory must already exist by the first read.
+            vec![0; 4096]
+        };
+        let image = Arc::new(Race {
+            image: MemImage(image),
+            target: target.clone(),
+        });
+        let options = RecoverOptions::new().carve(false).on_existing(existing);
+        let err = recover(image, &dir, &options).unwrap_err();
+        assert_eq!(matches!(&err, Error::Rebuild { .. }), fail_log);
+        let report = err.report().unwrap();
+        assert!(report.recover.incomplete);
+        assert!(
+            report
+                .recover
+                .error
+                .as_ref()
+                .unwrap()
+                .contains(RECOVER_REPORT)
+        );
+        assert_eq!(report.rebuild.is_incomplete(), fail_log);
+        assert!(err.to_string().contains(RECOVER_REPORT), "{err}");
+        assert_eq!(std::fs::read(target).unwrap(), b"other report");
+    }
 }
 
 #[test]

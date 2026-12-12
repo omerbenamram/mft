@@ -161,7 +161,7 @@ pub enum Error {
     #[error("failed to carve the image")]
     Carve(#[source] io::Error),
     /// The rebuild stopped. Only completed files appear in the report.
-    #[error("the rebuild stopped after writing {} file{}", report.rebuild.files().count(), if report.rebuild.files().count() == 1 { "" } else { "s" })]
+    #[error("{}", report.failure_message())]
     Rebuild {
         /// The underlying failure.
         #[source]
@@ -328,23 +328,16 @@ impl Report {
             FileRead::NotRead { .. } => None,
         }
     }
-}
 
-fn output_dir(
-    path: &Path,
-    image: Option<&Path>,
-    options: &RecoverOptions,
-) -> Result<OutputDir, Error> {
-    let dir = OutputDir::new(path)
-        .on_existing(options.on_existing)
-        .protect(image);
-    dir.check_destination(RECOVER_REPORT)
-        .map_err(|source| Error::Output {
-            path: dir.path().join(RECOVER_REPORT),
-            source,
-            report: None,
-        })?;
-    Ok(dir)
+    fn failure_message(&self) -> String {
+        let files = self.rebuild.files().count();
+        let noun = if files == 1 { "file" } else { "files" };
+        let message = format!("the rebuild stopped after writing {files} {noun}");
+        match &self.recover.error {
+            Some(error) => format!("{message} ({error})"),
+            None => message,
+        }
+    }
 }
 
 /// Opens the image at `image` and runs [`recover`] on it. The image's own file is never
@@ -355,12 +348,14 @@ pub fn recover_path(
     options: &RecoverOptions,
 ) -> Result<Report, Error> {
     let path = image.as_ref();
-    let dir = output_dir(out_dir.as_ref(), Some(path), options)?;
-    let opened = disk_image::Image::open(path).map_err(|source| Error::OpenImage {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    run(Arc::new(opened), &dir, options)
+    let dir = OutputDir::new(out_dir.as_ref()).protect([path]);
+    run(dir, options, || {
+        let opened = disk_image::Image::open(path).map_err(|source| Error::OpenImage {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        Ok(Arc::new(opened))
+    })
 }
 
 /// Recovers the event logs of `image` into `out_dir`, which is created if it is not there:
@@ -374,10 +369,24 @@ pub fn recover(
     out_dir: &Path,
     options: &RecoverOptions,
 ) -> Result<Report, Error> {
-    run(image, &output_dir(out_dir, None, options)?, options)
+    run(OutputDir::new(out_dir), options, || Ok(image))
 }
 
-fn run(image: Arc<dyn ReadAt>, dir: &OutputDir, options: &RecoverOptions) -> Result<Report, Error> {
+fn run(
+    dir: OutputDir,
+    options: &RecoverOptions,
+    open_image: impl FnOnce() -> Result<Arc<dyn ReadAt>, Error>,
+) -> Result<Report, Error> {
+    let dir = dir.on_existing(options.on_existing);
+    let save = dir
+        .prepare_report(RECOVER_REPORT)
+        .map_err(|source| Error::Output {
+            path: dir.path().join(RECOVER_REPORT),
+            source,
+            report: None,
+        })?;
+    let image = open_image()?;
+
     // 1. Volumes, and the `.evtx` files of each.
     let started = Instant::now();
     let found = volumes::find(image.as_ref());
@@ -467,7 +476,7 @@ fn run(image: Arc<dyn ReadAt>, dir: &OutputDir, options: &RecoverOptions) -> Res
     if let Some(carve) = carve.as_mut() {
         rebuild = rebuild.carve(CarveInput::new("whole image", carve));
     }
-    let (rebuild, failure) = match rebuild.write_logs_to(dir) {
+    let (rebuild, failure) = match rebuild.write_logs_to(&dir) {
         Ok(report) => (report, None),
         Err(err) => (*err.report, Some(err.kind)),
     };
@@ -495,7 +504,7 @@ fn run(image: Arc<dyn ReadAt>, dir: &OutputDir, options: &RecoverOptions) -> Res
         error: None,
     };
     let mut report = Report { recover, rebuild };
-    let saved = dir.write_json(RECOVER_REPORT, &report);
+    let saved = save.write_json(&report);
     if let Err(err) = &saved {
         report.recover.incomplete = true;
         report.recover.error = Some(format!("could not write {RECOVER_REPORT}: {err}"));
@@ -533,39 +542,6 @@ fn error_chain(err: &dyn std::error::Error) -> String {
 mod tests {
     use super::*;
     use crate::synth::MemImage;
-
-    #[test]
-    fn a_report_created_during_the_scan_survives_and_the_caller_gets_the_result() {
-        struct Race(PathBuf);
-        impl ReadAt for Race {
-            fn len(&self) -> u64 {
-                4096
-            }
-
-            fn read_exact_at(&self, _: u64, buf: &mut [u8]) -> io::Result<()> {
-                std::fs::write(&self.0, b"other report")?;
-                buf.fill(0);
-                Ok(())
-            }
-        }
-
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(RECOVER_REPORT);
-        let image = Arc::new(Race(path.clone()));
-        let err = recover(image, dir.path(), &RecoverOptions::new().carve(false)).unwrap_err();
-        let report = err.report().unwrap();
-        assert!(report.recover.incomplete);
-        assert!(
-            report
-                .recover
-                .error
-                .as_ref()
-                .unwrap()
-                .contains(RECOVER_REPORT)
-        );
-        assert!(!report.rebuild.is_incomplete());
-        assert_eq!(std::fs::read(path).unwrap(), b"other report");
-    }
 
     #[test]
     fn a_report_never_touches_an_unrelated_temporary_file() {

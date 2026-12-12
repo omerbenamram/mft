@@ -44,7 +44,9 @@ found through NTFS. Both paths include old records from chunk slack unless you p
 `--no-recover-records`. A blank channel appears as `unknown channel` in the summary and stays
 empty in JSON.
 
-Use `--overwrite` to replace existing output files. The image itself is always protected.
+Recovery prepares its report in the output directory before it opens the image. An existing
+report stops the scan unless you pass `--overwrite`. A report that appears during the scan
+is left alone even with `--overwrite`. The input path and hard links to it are protected.
 If other `.evtx` files are present, it leaves them untouched and warns on standard error. Use
 only the files listed under `rebuild.logs[].files` to identify the logs from this run.
 A report left by an older version under another name stays untouched.
