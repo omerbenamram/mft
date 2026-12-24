@@ -90,9 +90,10 @@ jobs:
       - name: Run tests
         run: cargo test --workspace --exclude ntfs-explorer-gui --all-targets ${{ matrix.features }}
 
-      # Without the `mft_dump` feature Cargo does not build the tool, and a test that runs it must be
-      # left out. The folder of its own matters: in `target`, such a test finds the tool that the
-      # step above built.
+      # Without the `mft_dump` feature Cargo does not build the tool, so this step fails when a test
+      # that runs it is not left out. It builds in a folder of its own, because in `target` such a
+      # test finds the tool that the step above built, and passes. It takes the root package alone:
+      # with `--workspace`, another member asks for the feature and Cargo builds the tool again.
       - name: Run the tests of mft without its default features
         if: matrix.os == 'ubuntu-latest'
         run: cargo test --no-default-features --target-dir target/no-default-features
