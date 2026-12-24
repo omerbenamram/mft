@@ -11,7 +11,10 @@
 #                    `recipient-1024`, `recipient-2048` and `recipient-4096`, in that order
 #   signed.bin       an AFF1 image, signed with `recipient-2048`: metadata segments in mode 0, and
 #                    pages in mode 1
-#   content.raw      the content of both: two pages of 4096 bytes and a last one of 8 bytes
+#   encrypted-signed.bin  an AFF1 image that is encrypted with AFFLIB's defaults (passphrase
+#                    `password`), which compress the pages, and then signed with `recipient-2048`.
+#                    AFFLIB encrypts the size of the image too
+#   content.raw      the content of all three: two pages of 4096 bytes and a last one of 8 bytes
 #   recipient-*.key  the private keys (PKCS#8, PEM), and *.crt their certificates
 #   *-pkcs1.key      the same key as PKCS#1, and *-encrypted*.key both forms with a passphrase
 #   ec.crt           a certificate whose key is not RSA
@@ -42,7 +45,7 @@ python3 -c 'import sys; sys.stdout.buffer.write(bytes(i * 7 % 251 for i in range
   > content.raw
 
 # `affconvert` encrypts while it writes: `affcrypto -e` of this version damages the file's header.
-# The pages are not compressed (-x).
+# The pages are not compressed (-x), so the size of the image can be told without the key.
 AFFLIB_PASSPHRASE=password affconvert -q -x -s4k -o sealed.aff content.raw
 affcrypto -A -C recipient-1024.crt -C recipient-2048.crt -C recipient-4096.crt -p password sealed.aff
 mv sealed.aff sealed.bin
@@ -50,6 +53,12 @@ mv sealed.aff sealed.bin
 affconvert -q -s4k -o signed.aff content.raw
 affsign -k $key.key -c $key.crt signed.aff
 mv signed.aff signed.bin
+
+export AFFLIB_PASSPHRASE=password
+affconvert -q -s4k -o encrypted-signed.aff content.raw
+affsign -k $key.key -c $key.crt encrypted-signed.aff
+unset AFFLIB_PASSPHRASE
+mv encrypted-signed.aff encrypted-signed.bin
 
 # sign <segment> <arg> <data> <bits>: what AFFLIB signs is the name, a zero byte, `arg` and the data.
 sign() {

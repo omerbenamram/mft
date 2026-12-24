@@ -2,10 +2,18 @@
 
 #![cfg(feature = "crypto")]
 
-use aff::AffOpenOptions;
+use aff::{AffImage, AffOpenOptions};
 use forensic_image::ReadAt;
+use std::path::Path;
 
 mod common;
+
+fn open(path: &Path, auto_decrypt: bool) -> AffImage {
+    let mut opts = AffOpenOptions::new();
+    opts.passphrase = Some("password".to_string());
+    opts.auto_decrypt = auto_decrypt;
+    opts.open(path).unwrap()
+}
 
 #[test]
 fn test_decrypt_afflib_encrypted_fixture_matches_raw() {
@@ -65,4 +73,107 @@ fn segments_with_long_names_are_decrypted_exactly() {
         "affconvert -q -x -s4k -o sealed.aff content.raw"
     );
     assert_eq!(text("acquisition_date"), "2026-12-24 19:42:16\n");
+}
+
+/// AFFLIB compresses pages by default, before it encrypts them.
+#[test]
+fn an_image_that_is_compressed_and_encrypted_opens_with_its_passphrase() {
+    let img = open(&common::aff_fixture_path("encrypted-signed.bin"), true);
+    assert_eq!(img.len(), 8200);
+    assert_eq!(
+        common::read_all(&img).unwrap(),
+        common::aff_fixture("content.raw")
+    );
+
+    assert!(img.has_segment("imagesize").unwrap());
+    let size = img.read_segment("imagesize").unwrap().unwrap();
+    assert_eq!(size.name, "imagesize");
+    assert_eq!(size.data, common::aff_quad(8200));
+}
+
+/// The size of the image is known with the key, also when the segments stay as they are.
+#[test]
+fn an_image_that_is_not_decrypted_still_has_its_size() {
+    let img = open(&common::aff_fixture_path("encrypted-signed.bin"), false);
+    assert_eq!(img.len(), 8200);
+    assert!(!img.has_segment("imagesize").unwrap());
+
+    let error = common::read_all(&img).unwrap_err().to_string();
+    assert_eq!(error, "page 0 is encrypted, and `auto_decrypt` is off");
+}
+
+/// Without `imagesize`, the length of the last page gives the size. That needs the key too.
+#[test]
+fn the_size_of_an_encrypted_image_can_come_from_its_last_page() {
+    let fixture = common::aff_fixture("encrypted-signed.bin");
+    let mut segments = common::aff1_segments(&fixture);
+    segments.retain(|&(name, ..)| name != "imagesize/aes256");
+    let file = common::temp_file(&common::aff1_file(&segments));
+
+    let img = open(file.path(), true);
+    assert_eq!(img.len(), 8200);
+    assert_eq!(
+        common::read_all(&img).unwrap(),
+        common::aff_fixture("content.raw")
+    );
+    assert_eq!(open(file.path(), false).len(), 8200);
+}
+
+/// Only the first file of a directory that AFFLIB wrote has the key, and only one has the size.
+#[test]
+fn the_files_of_a_directory_share_the_key_of_the_first() {
+    let fixture = common::aff_fixture("encrypted-signed.bin");
+    let segments = common::aff1_segments(&fixture);
+    let file = |names: &[&str]| {
+        let mut segments = segments.clone();
+        segments.retain(|(name, ..)| names.contains(name));
+        common::aff1(&segments)
+    };
+
+    for last in [&["page1/aes256"][..], &["page1/aes256", "imagesize/aes256"]] {
+        let dir = common::afd(&[
+            file(&["affkey_aes256", "page0/aes256"]),
+            file(&["page2/aes256"]),
+            file(last),
+        ]);
+        let img = open(dir.path(), true);
+        assert_eq!(img.len(), 8200);
+        assert_eq!(
+            common::read_all(&img).unwrap(),
+            common::aff_fixture("content.raw")
+        );
+    }
+}
+
+/// An image can store a segment twice, plain and encrypted, in one file or in two. With the key the
+/// encrypted one counts, but a page comes before one with the deprecated name.
+#[test]
+fn an_encrypted_segment_has_precedence_when_the_image_decrypts() {
+    let fixture = common::aff_fixture("encrypted-signed.bin");
+    let mut encrypted = common::aff1_segments(&fixture);
+    encrypted
+        .retain(|(name, ..)| ["affkey_aes256", "page0/aes256", "imagesize/aes256"].contains(name));
+    let small = common::aff_quad(16);
+    let plain: [common::Segment; 4] = [
+        ("imagesize", &small, 2),
+        ("page0", &[b'p'; 4096], 0),
+        ("page1", &[b'q'; 4096], 0),
+        ("seg1/aes256", &[0xAB; 16], 0),
+    ];
+    let page0 = &common::aff_fixture("content.raw")[..4096];
+
+    let one_file = common::afd(&[common::aff1(&[&plain[..], &encrypted].concat())]);
+    let two_files = common::afd(&[common::aff1(&plain), common::aff1(&encrypted)]);
+    for dir in [one_file, two_files] {
+        let img = open(dir.path(), true);
+        assert_eq!(img.len(), 8200);
+        let content = common::read_all(&img).unwrap();
+        assert_eq!(&content[..4096], page0);
+        assert_eq!(content[4096..8192], [b'q'; 4096]);
+        assert_eq!(content[8192..], [0; 8]);
+
+        // An image that does not decrypt has no use for the encrypted ones.
+        let content = common::read_all(&open(dir.path(), false)).unwrap();
+        assert_eq!(content[..4096], [b'p'; 4096]);
+    }
 }

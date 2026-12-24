@@ -5,12 +5,13 @@
 //! - [`AffImage`], a read-only disk image view implementing [`forensic_image::ReadAt`]
 
 mod afd;
-mod aff1;
+pub(crate) mod aff1;
 mod afm;
-pub(crate) mod backend;
 mod open;
 pub(crate) mod page;
+mod reader;
+pub(crate) mod segments;
 mod split_raw;
 
-pub use backend::{ContainerKind, Segment};
-pub use open::{AffImage, AffOpenOptions};
+pub use open::{AffImage, AffOpenOptions, ContainerKind};
+pub use segments::Segment;

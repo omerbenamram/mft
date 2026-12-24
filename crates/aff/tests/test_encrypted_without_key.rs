@@ -18,6 +18,23 @@ fn reading_an_encrypted_page_without_the_key_is_an_error() {
     assert!(error.contains("page 0 is encrypted"), "{error}");
 }
 
+/// AFFLIB compresses the pages that it encrypts and encrypts the size of the image, so nothing tells
+/// where such an image ends. The error says what is missing, and not that the file is damaged.
+#[test]
+fn opening_a_compressed_and_encrypted_image_without_the_key_is_an_error() {
+    let image = common::aff_fixture_path("encrypted-signed.bin");
+    let error = AffOpenOptions::new().open(image).unwrap_err();
+    let why = if cfg!(feature = "crypto") {
+        "the image was opened without its passphrase or an unseal key file"
+    } else {
+        "this build of `aff` has no `crypto` feature to decrypt it"
+    };
+    assert_eq!(
+        common::message(&error),
+        format!("I/O error: page 2 is encrypted, and {why}")
+    );
+}
+
 /// A page that the image does not store reads as zeros, also next to an encrypted one.
 #[test]
 fn a_page_that_is_not_stored_still_reads_as_zeros() {

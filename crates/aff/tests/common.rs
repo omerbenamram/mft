@@ -1,8 +1,9 @@
 #![allow(dead_code)]
 
+use forensic_image::ReadAt as _;
 use std::env;
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Write as _};
 use std::path::{Path, PathBuf};
 
 pub fn ntfs_fixture_root() -> PathBuf {
@@ -41,10 +42,18 @@ pub fn temp_file(content: &[u8]) -> tempfile::NamedTempFile {
     file
 }
 
-/// Writes an AFF1 file with segments of `(name, data, arg)`, and a page size of 4096 bytes.
-pub fn aff1(segments: &[(&str, &[u8], u32)]) -> Vec<u8> {
+/// A segment of an AFF1 file: its name, data and arg.
+pub type Segment<'a> = (&'a str, &'a [u8], u32);
+
+/// Writes an AFF1 file with these segments, after one that gives a page size of 4096 bytes.
+pub fn aff1(segments: &[Segment]) -> Vec<u8> {
+    aff1_file(&[&[("pagesize", &[][..], 4096)], segments].concat())
+}
+
+/// Writes an AFF1 file with these segments only.
+pub fn aff1_file(segments: &[Segment]) -> Vec<u8> {
     let mut out = b"AFF10\r\n\0".to_vec();
-    for &(name, data, arg) in [("pagesize", &[][..], 4096)].iter().chain(segments) {
+    for &(name, data, arg) in segments {
         out.extend_from_slice(b"AFF\0");
         out.extend_from_slice(&(name.len() as u32).to_be_bytes());
         out.extend_from_slice(&(data.len() as u32).to_be_bytes());
@@ -56,6 +65,53 @@ pub fn aff1(segments: &[(&str, &[u8], u32)]) -> Vec<u8> {
         out.extend_from_slice(&seg_len.to_be_bytes());
     }
     out
+}
+
+/// Reads the segments of an AFF1 file, as they are stored.
+pub fn aff1_segments(file: &[u8]) -> Vec<Segment<'_>> {
+    let mut segments = Vec::new();
+    let mut rest = &file[8..];
+    while !rest.is_empty() {
+        let field = |i: usize| u32::from_be_bytes(rest[4 * i..][..4].try_into().unwrap());
+        let (name_len, data_len, arg) = (field(1) as usize, field(2) as usize, field(3));
+        let (name, data) = rest[16..][..name_len + data_len].split_at(name_len);
+        segments.push((std::str::from_utf8(name).unwrap(), data, arg));
+        rest = &rest[16 + name_len + data_len + 8..];
+    }
+    segments
+}
+
+/// Writes the files of an AFD directory.
+pub fn afd(files: &[Vec<u8>]) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    for (i, file) in files.iter().enumerate() {
+        std::fs::write(dir.path().join(format!("file_{i:03}.aff")), file).unwrap();
+    }
+    dir
+}
+
+/// Writes a number as AFFLIB does in a segment such as `imagesize`.
+pub fn aff_quad(v: u64) -> [u8; 8] {
+    v.rotate_left(32).to_be_bytes()
+}
+
+pub fn zlib(data: &[u8]) -> Vec<u8> {
+    let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    enc.write_all(data).unwrap();
+    enc.finish().unwrap()
+}
+
+/// Reads the whole content of an image.
+pub fn read_all(img: &aff::AffImage) -> std::io::Result<Vec<u8>> {
+    let mut content = vec![0xFF; img.len() as usize];
+    img.read_exact_at(0, &mut content)?;
+    Ok(content)
+}
+
+/// The message of an error and of each of its causes, as the tools print them.
+pub fn message(error: &dyn std::error::Error) -> String {
+    let causes = std::iter::successors(Some(error), |e| e.source());
+    causes.map(|e| e.to_string()).collect::<Vec<_>>().join(": ")
 }
 
 /// An AFF1 file whose segment `hello` (`world`, with an arg of 123) has this signature in mode 0.
