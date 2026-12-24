@@ -48,3 +48,8 @@ required-features = ["cli"]
 [[bin]]
 name = "aff-verify"
 required-features = ["cli"]
+
+# Runs the three tools, which Cargo builds for a test only when their feature is on.
+[[test]]
+name = "test_cli_tools"
+required-features = ["cli"]

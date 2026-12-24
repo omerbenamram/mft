@@ -37,6 +37,11 @@ ewfinfo = ["dep:clap", "dep:miette", "dep:dfxml", "dep:jiff", "dep:textwrap"]
 name = "ewfinfo"
 required-features = ["ewfinfo"]
 
+# Runs `ewfinfo`, which Cargo builds for a test only when its features are on.
+[[test]]
+name = "test_ewfinfo_golden"
+required-features = ["ewfinfo"]
+
 [dev-dependencies]
 tempfile = "3.27"
 
