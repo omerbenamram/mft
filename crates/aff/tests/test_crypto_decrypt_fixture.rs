@@ -47,3 +47,22 @@ fn test_wrong_passphrase_is_an_error() {
     let error = open("Password").unwrap_err();
     assert!(error.to_string().contains("wrong passphrase"), "{error}");
 }
+
+/// AFFLIB starts the decryption of a segment from the first 15 bytes of its name, not 16. With
+/// 16, the last byte of the first block is wrong when the name is longer than 15 bytes.
+#[test]
+fn segments_with_long_names_are_decrypted_exactly() {
+    let mut opts = AffOpenOptions::new();
+    opts.passphrase = Some("password".to_string());
+    let img = opts.open(common::aff_fixture_path("sealed.bin")).unwrap();
+    let text = |name| {
+        let segment = img.read_segment(name).unwrap().unwrap();
+        String::from_utf8_lossy(&segment.data).into_owned()
+    };
+
+    assert_eq!(
+        text("acquisition_commandline"),
+        "affconvert -q -x -s4k -o sealed.aff content.raw"
+    );
+    assert_eq!(text("acquisition_date"), "2026-12-24 19:42:16\n");
+}

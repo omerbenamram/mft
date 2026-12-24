@@ -68,6 +68,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `NotDecrypted`, where it said `MissingCertificate`, `MissingSegment` or `Bad`. A build of the
   `aff` crate without its `crypto` feature read the encrypted bytes as content and ignored a
   passphrase or a key file. It now refuses both.
+- `aff-verify` and `AffImage::read_segment` decrypt segments whose names are longer than 15 bytes
+  correctly. The 16th byte of such a segment was wrong: `acquisition_date` and
+  `acquisition_commandline` had one wrong character, and `aff-verify` said `Bad` for their
+  signatures.
 - EWF reads past `u64::MAX` return `UnexpectedEof`. EWF readers reject oversized stored
   chunks before allocating buffers for them and avoid wrapping the limit for large sectors.
 - The `ntfs` crate reads fragmented `$MFT` data across extension records. If later
