@@ -3,6 +3,7 @@ use predicates::prelude::*;
 
 mod common;
 
+#[cfg(feature = "crypto")]
 #[test]
 fn test_aff_cat_decrypts_afflib_fixture() {
     let aff_path = common::afflib_fixture_path("encrypted.aff");

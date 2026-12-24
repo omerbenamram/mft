@@ -22,6 +22,7 @@ use std::sync::Arc;
 use super::backend::{Backend, ContainerKind, Segment};
 use super::page::{
     PageCache, copy_page_bytes, decode_compressed_page, decoded_len_of_compressed_page,
+    encrypted_page_error,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -282,6 +283,10 @@ impl Aff1Image {
     /// Copies `buf.len()` bytes of page `page_index` into `buf`, starting `within` bytes into
     /// the page. A page that is not stored reads as zeros.
     ///
+    /// A page that is stored encrypted is an error. The crypto layer does not come here: it
+    /// reads the segments and decrypts them. So this is a read without that layer, which only a
+    /// build without the `crypto` feature makes.
+    ///
     /// Stored bytes are copied straight from the file. Only ZLIB and LZMA pages are decoded,
     /// and the decoded page is cached and shared, never copied as a whole.
     pub(crate) fn read_page_into(
@@ -294,6 +299,12 @@ impl Aff1Image {
             buf.fill(0);
             return Ok(());
         };
+        if entry.is_aes256 {
+            return Err(encrypted_page_error(
+                page_index,
+                "this build of `aff` has no `crypto` feature to decrypt it",
+            ));
+        }
 
         let seg = self
             .data

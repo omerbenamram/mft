@@ -1,3 +1,7 @@
+//! Opening an encrypted image with its passphrase.
+
+#![cfg(feature = "crypto")]
+
 use aff::AffOpenOptions;
 use forensic_image::ReadAt;
 
@@ -27,7 +31,6 @@ fn test_decrypt_afflib_encrypted_fixture_matches_raw() {
     assert_eq!(out, raw, "decrypted content mismatch");
 }
 
-#[cfg(feature = "crypto")]
 #[test]
 fn test_wrong_passphrase_is_an_error() {
     let open = |passphrase: &str| {

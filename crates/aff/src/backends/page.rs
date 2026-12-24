@@ -19,6 +19,15 @@ const STANDARD_PAGE_BYTES: usize = 16 * 1024 * 1024;
 /// Deflate cannot expand its input by more than about 1032:1.
 const MAX_DEFLATE_EXPANSION: usize = 1040;
 
+/// The error for a read of a page that is stored encrypted and was not decrypted. `why` ends the
+/// sentence "page N is encrypted, and ...".
+///
+/// Nobody knows the bytes of such a page, so the read must fail: zeros, or the encrypted bytes,
+/// would pass for the content of the disk.
+pub(crate) fn encrypted_page_error(page_index: u64, why: &str) -> io::Error {
+    io::Error::other(format!("page {page_index} is encrypted, and {why}"))
+}
+
 /// Decoded pages, shared between the cache and the reads that use them.
 ///
 /// The cache holds at most the configured number of pages and at most that many standard

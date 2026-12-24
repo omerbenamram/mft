@@ -98,6 +98,13 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         run: cargo test --no-default-features --target-dir target/no-default-features
 
+      # No step above builds `aff` without its `crypto` and `lzma` features. This one fails when a
+      # test that needs one of them is not left out, and it runs the tests of what a build without
+      # `crypto` refuses, which no other build has.
+      - name: Run the tests of aff without crypto and lzma
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo test -p aff --no-default-features --features cli --target-dir target/no-default-features
+
       # `--all-targets` leaves out the doc tests, which include the examples of each README.md.
       - name: Run doc tests
         run: cargo test --workspace --exclude ntfs-explorer-gui --doc ${{ matrix.features }}

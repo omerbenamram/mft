@@ -1,6 +1,8 @@
 use crate::backends::AffOpenOptions;
 use crate::backends::backend::Backend;
-use crate::backends::page::{PageCache, copy_page_bytes, decode_compressed_page};
+use crate::backends::page::{
+    PageCache, copy_page_bytes, decode_compressed_page, encrypted_page_error,
+};
 use crate::crypto::pem;
 use crate::format;
 use crate::format::AF_AFFKEY;
@@ -275,6 +277,18 @@ fn decrypt_segment_data(name: &str, key: &[u8; 32], data: &mut Vec<u8>) -> io::R
 }
 
 impl CryptoBackend {
+    /// Says why this image leaves encrypted segments as they are, or `None` when it decrypts
+    /// them. The text ends the sentence of [`encrypted_page_error`].
+    fn why_not_decrypting(&self) -> Option<&'static str> {
+        if self.state.aes_key.is_none() {
+            Some("the image was opened without its passphrase or an unseal key file")
+        } else if !self.auto_decrypt {
+            Some("`auto_decrypt` is off")
+        } else {
+            None
+        }
+    }
+
     /// Returns the decoded bytes of page `page_index`: what its (possibly decrypted) segment
     /// holds, at most one page; the rest of the page is zeros. Returns `None` for a page the
     /// container does not store, which is all zeros.
@@ -294,17 +308,31 @@ impl CryptoBackend {
     }
 
     /// Decodes page `page_index`, or returns `None` when the container does not store it.
+    ///
+    /// A page that is stored encrypted and that this image does not decrypt is an error.
     fn decode_page(&self, page_index: u64) -> io::Result<Option<Vec<u8>>> {
         let page_size = self.page_size();
 
         // AFFLIB supports both `page<N>` and the deprecated `seg<N>` nomenclature.
-        let mut name = format!("page{page_index}");
-        let mut seg = self.read_segment(&name)?;
-        if seg.is_none() {
-            name = format!("seg{page_index}");
-            seg = self.read_segment(&name)?;
+        let names = [format!("page{page_index}"), format!("seg{page_index}")];
+        let mut seg = None;
+        for name in &names {
+            seg = self.read_segment(name)?;
+            if seg.is_some() {
+                break;
+            }
         }
         let Some(seg) = seg else {
+            // `read_segment` decrypts only with a key and `auto_decrypt`. Without either, a page
+            // that is stored encrypted was not found above. It is not a page of zeros.
+            if let Some(why) = self.why_not_decrypting() {
+                for name in &names {
+                    let encrypted = format!("{name}{}", format::AES256_SUFFIX);
+                    if self.inner.read_segment(&encrypted)?.is_some() {
+                        return Err(encrypted_page_error(page_index, why));
+                    }
+                }
+            }
             return Ok(None);
         };
 

@@ -18,8 +18,7 @@
 //! # Ok::<(), aff::Error>(())
 //! ```
 
-use crate::{AffImage, Error, Result};
-use forensic_image::ReadAt;
+use crate::{AffImage, Result};
 
 /// Signature verification outcome.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -110,11 +109,13 @@ impl<'a> Verifier<'a> {
         #[cfg(not(feature = "crypto"))]
         {
             let _ = segname;
-            return Ok(SignatureStatus::CryptoDisabled);
+            Ok(SignatureStatus::CryptoDisabled)
         }
 
         #[cfg(feature = "crypto")]
         {
+            use crate::Error;
+            use forensic_image::ReadAt as _;
             use sha2::{Digest as _, Sha256};
 
             let sigseg = format!("{segname}{}", crate::format::SIG256_SUFFIX);

@@ -169,7 +169,13 @@ impl AffImage {
         }
         #[cfg(not(feature = "crypto"))]
         {
-            let _ = opts;
+            if opts.passphrase.is_some() || opts.unseal_keyfile.is_some() {
+                return Err(crate::Error::Unsupported {
+                    what: "a passphrase or an unseal key file needs the `crypto` feature, \
+                           which this build of `aff` does not have"
+                        .to_string(),
+                });
+            }
             Ok(Self { inner: data })
         }
     }
