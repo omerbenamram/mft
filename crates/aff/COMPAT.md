@@ -142,7 +142,7 @@ decompression).
 - [x] Public-key sealed key segments: `affkey_evp%d` — used for unsealing (rev-1 only)
 - [x] Signature suffix: `*/sha256` — verified (MODE0 + MODE1)
 - [x] Signing certificate: `cert-sha256` (PEM X.509) — used for signature verification
-- [ ] Chain-of-custody BOM segments: `affbom%d` — not parsed/verified
+- [ ] Chain-of-custody BOM segments: `affbom%d` — not parsed/verified (`aff-verify` lists them as `BillOfMaterials`)
 - [ ] BOM XML schema elements (`affbom`, `date`, `signingcert`, `segmenthash`) — not parsed/verified
 
 ### Acquisition metadata (common AFFLIB segment names)
@@ -226,6 +226,8 @@ decompression).
 - [x] Verify `*/sha256` signature segments (feature `crypto`, default)
   - [x] MODE0: `(segname + NUL + arg_be + segment_data)`
   - [x] MODE1: `(segname + NUL + 0 + uncompressed page bytes)` (no implicit zero-padding)
+  - [x] Pages without a signature in a signed image fail the check, as in `affverify`, and other segments without one do not
+  - [x] Signatures of the encrypted form of a segment (`*/aes256/sha256`) are not checked, as in `affverify`: AFFLIB computes them over freed memory
   - [ ] Signing certificates whose key is not RSA — refused with an error
 - [ ] Write signatures (`af_set_sign_files`, `af_sign_seg*`, `af_sign_all_unsigned_segments`)
 - [ ] Chain-of-custody / BOM segments (`affbom%d`) generation/verification

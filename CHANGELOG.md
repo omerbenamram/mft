@@ -81,6 +81,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   correctly. The 16th byte of such a segment was wrong: `acquisition_date` and
   `acquisition_commandline` had one wrong character, and `aff-verify` said `Bad` for their
   signatures.
+- `aff-verify` fails when a page of a signed AFF image has no signature, as AFFLIB's `affverify` does.
+  It checked only the signatures that were there, so an image passed after someone changed a page
+  and removed its signature. It lists every other segment without a signature too, and accepts them.
+- `aff-verify` no longer says `Bad` for signatures that AFFLIB gets wrong itself, those of the encrypted
+  form of a segment (`cert-sha256/aes256`). `affverify` does not check them either. It lists the bill
+  of materials of a signed image (`affbom0`) as `BillOfMaterials`: its signature is not checked.
 - EWF reads past `u64::MAX` return `UnexpectedEof`. EWF readers reject oversized stored
   chunks before allocating buffers for them and avoid wrapping the limit for large sectors.
 - The `ntfs` crate reads fragmented `$MFT` data across extension records. If later

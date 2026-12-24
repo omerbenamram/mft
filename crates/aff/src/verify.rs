@@ -18,7 +18,8 @@
 //! # Ok::<(), aff::Error>(())
 //! ```
 
-use crate::{AffImage, Result};
+use crate::{AffImage, Result, format};
+use std::collections::BTreeSet;
 
 /// Signature verification outcome.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,6 +28,9 @@ pub enum SignatureStatus {
     Good,
     /// The signature segment is missing.
     MissingSignature,
+    /// The segment is a chain-of-custody bill of materials (`affbom<N>`). It has no signature
+    /// segment: its signature is part of its content, and this crate does not check it.
+    BillOfMaterials,
     /// The signing certificate segment (`cert-sha256`) is missing.
     MissingCertificate,
     /// The segment being verified is missing.
@@ -81,10 +85,17 @@ impl<'a> Verifier<'a> {
         self.verify_segment_impl(segname)
     }
 
-    /// Verifies all signature segments present in the container.
+    /// Verifies the signature of every segment of a signed image, as AFFLIB's `affverify` does.
     ///
-    /// This method iterates `segment_names()`, finds segments ending with `/sha256`, and verifies
-    /// their corresponding base segment.
+    /// Each segment comes once, under the name that it has when it is decrypted. A segment without
+    /// a signature has the status `MissingSignature`: for a page that means that its content is not
+    /// protected, for other segments `affverify` accepts it. A signature without its segment is
+    /// `MissingSegment`. There are no results for an image that is not signed at all.
+    ///
+    /// A signature of the encrypted form of a segment (`cert-sha256/aes256/sha256`) is not checked,
+    /// and nothing says so in the results, because it is no evidence: AFFLIB computes it over
+    /// memory that it has already freed (`af_update_segf`), so it often does not fit, and
+    /// `affverify` does not look at it. The signature of the content (`cert-sha256/sha256`) counts.
     ///
     /// ## Example
     ///
@@ -92,28 +103,51 @@ impl<'a> Verifier<'a> {
     /// use aff::{AffImage, Verifier};
     ///
     /// let img = AffImage::open("image.aff")?;
-    /// let v = Verifier::new(&img);
-    /// for (name, status) in v.verify_all()? {
+    /// for result in Verifier::new(&img).verify_all() {
+    ///     let (name, status) = result?;
     ///     println!("{status:?}\t{name}");
     /// }
     /// # Ok::<(), aff::Error>(())
     /// ```
-    pub fn verify_all(&self) -> Result<Vec<(String, SignatureStatus)>> {
-        let mut out = Vec::new();
-        for name in self.img.segment_names() {
-            if let Some(base) = name.strip_suffix(crate::format::SIG256_SUFFIX) {
-                let status = self.verify_segment(base)?;
-                out.push((base.to_string(), status));
+    pub fn verify_all(&self) -> impl Iterator<Item = Result<(String, SignatureStatus)>> {
+        let mut is_signed = false;
+        let mut names = BTreeSet::new();
+        for stored in self.img.segment_names() {
+            let signed = stored.strip_suffix(format::SIG256_SUFFIX);
+            let name = signed.unwrap_or(&stored);
+            let name = name.strip_suffix(format::AES256_SUFFIX).unwrap_or(name);
+            is_signed |= signed.is_some()
+                || name == format::SIGN256_CERT
+                || format::is_bill_of_materials(name);
+            // AFFLIB leaves segments without a name where it has deleted one.
+            if !name.is_empty() {
+                names.insert(name.to_string());
             }
         }
-        Ok(out)
+
+        let mut raw_pages = 0..self.img.raw_page_count();
+        if !is_signed {
+            names.clear();
+            raw_pages = 0..0;
+        }
+
+        // The page size is a field of the file, so there can be any number of raw pages: they are
+        // not collected.
+        let stored = names.clone();
+        let raw_pages = raw_pages
+            .map(|number| format!("page{number}"))
+            .filter(move |name| !stored.contains(name));
+        names
+            .into_iter()
+            .chain(raw_pages)
+            .map(|name| self.verify_segment(&name).map(|status| (name, status)))
     }
 
     /// The status of a signature when the image has no segment `name` to read: `NotDecrypted`
     /// when it stores the segment encrypted, and else `missing`.
     #[cfg(feature = "crypto")]
     fn status_without(&self, name: &str, missing: SignatureStatus) -> Result<SignatureStatus> {
-        let encrypted = format!("{name}{}", crate::format::AES256_SUFFIX);
+        let encrypted = format!("{name}{}", format::AES256_SUFFIX);
         Ok(if self.img.has_segment(&encrypted)? {
             SignatureStatus::NotDecrypted
         } else {
@@ -131,41 +165,42 @@ impl<'a> Verifier<'a> {
         #[cfg(feature = "crypto")]
         {
             use crate::Error;
-            use crate::backends::page::{EncryptedPage, page_number};
+            use crate::backends::page::EncryptedPage;
             use forensic_image::ReadAt as _;
             use sha2::{Digest as _, Sha256};
 
-            let sigseg = format!("{segname}{}", crate::format::SIG256_SUFFIX);
+            let sigseg = format!("{segname}{}", format::SIG256_SUFFIX);
 
             let Some(sig) = self.img.read_segment(&sigseg)? else {
-                return Ok(SignatureStatus::MissingSignature);
+                return Ok(if format::is_bill_of_materials(segname) {
+                    SignatureStatus::BillOfMaterials
+                } else {
+                    SignatureStatus::MissingSignature
+                });
             };
 
             let sigmode = sig.arg;
-            if sigmode != crate::format::AF_SIGNATURE_MODE0
-                && sigmode != crate::format::AF_SIGNATURE_MODE1
-            {
+            if sigmode != format::AF_SIGNATURE_MODE0 && sigmode != format::AF_SIGNATURE_MODE1 {
                 return Ok(SignatureStatus::UnsupportedMode(sigmode));
             }
 
-            let Some(certseg) = self.img.read_segment(crate::format::SIGN256_CERT)? else {
-                return self.status_without(
-                    crate::format::SIGN256_CERT,
-                    SignatureStatus::MissingCertificate,
-                );
+            let Some(certseg) = self.img.read_segment(format::SIGN256_CERT)? else {
+                return self
+                    .status_without(format::SIGN256_CERT, SignatureStatus::MissingCertificate);
             };
 
             let public_key = crate::crypto::pem::certificate_public_key(&certseg.data)?;
 
-            let (arg_net, bytes) = if sigmode == crate::format::AF_SIGNATURE_MODE1 {
+            let (arg_net, bytes) = if sigmode == format::AF_SIGNATURE_MODE1 {
                 // Mode1: arg=0 and uncompressed page bytes for page segments.
                 //
                 // Important: AFFLIB hashes only the bytes returned by `af_get_page()`, which may be
                 // less than `page_size` for the final (partial) page. Do **not** include any
                 // implicit zero-padding in the hash input.
-                let page_index = page_number(segname).ok_or_else(|| Error::InvalidData {
-                    message: format!("MODE1 signature for non-page segment: {segname}"),
-                })?;
+                let page_index =
+                    format::page_number(segname).ok_or_else(|| Error::InvalidData {
+                        message: format!("MODE1 signature for non-page segment: {segname}"),
+                    })?;
 
                 let page_size = self.img.page_size() as u64;
                 let base = page_index.saturating_mul(page_size);

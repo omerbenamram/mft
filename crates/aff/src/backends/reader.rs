@@ -2,7 +2,7 @@
 
 use super::aff1::{Aff1File, StoredSegment};
 use super::page::{
-    EncryptedPage, PageCache, copy_page_bytes, decode_page, decoded_len, decrypted_len, page_number,
+    EncryptedPage, PageCache, copy_page_bytes, decode_page, decoded_len, decrypted_len,
 };
 use super::segments::{Segments, encrypted, read_segment};
 use crate::format;
@@ -141,7 +141,7 @@ fn index_pages(files: &[Aff1File], decrypts: bool) -> HashMap<u64, PageSegment> 
     for (file, segments) in files.iter().enumerate() {
         for name in segments.names() {
             let plain_name = name.strip_suffix(format::AES256_SUFFIX).unwrap_or(name);
-            let Some(number) = page_number(plain_name) else {
+            let Some(number) = format::page_number(plain_name) else {
                 continue;
             };
             let page = PageSegment {

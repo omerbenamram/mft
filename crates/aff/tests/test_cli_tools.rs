@@ -61,3 +61,27 @@ fn test_aff_verify_exits_nonzero_on_bad_signature() {
         .assert()
         .failure();
 }
+
+#[cfg(feature = "crypto")]
+#[test]
+fn test_aff_verify_exits_nonzero_on_a_page_without_a_signature() {
+    let signed = common::aff_fixture("signed.bin");
+    let without = |signature: &str| {
+        let mut segments = common::aff1_segments(&signed);
+        segments.retain(|(name, ..)| *name != signature);
+        common::temp_file(&common::aff1_file(&segments))
+    };
+    let verify = |file: &tempfile::NamedTempFile| {
+        Command::new(assert_cmd::cargo::cargo_bin!("aff-verify"))
+            .arg(file.path())
+            .assert()
+    };
+
+    verify(&without("page1/sha256"))
+        .failure()
+        .stdout(predicate::str::contains("MissingSignature\tpage1\n"));
+    // Like `affverify`, this accepts other segments without a signature.
+    verify(&without("md5/sha256"))
+        .success()
+        .stdout(predicate::str::contains("MissingSignature\tmd5\n"));
+}
