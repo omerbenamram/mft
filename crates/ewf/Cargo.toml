@@ -24,23 +24,24 @@ bitflags = "2.13.2"
 
 # Only the `ewfinfo` tool uses these.
 clap = { version = "4", features = ["derive"], optional = true }
-miette = { version = "7", features = ["fancy-no-backtrace"], optional = true }
+miette = { version = "7", default-features = false, features = ["fancy-no-backtrace"], optional = true }
 dfxml = { path = "../dfxml", optional = true }
 jiff = { version = "0.2.38", default-features = false, features = ["std", "alloc", "tz-system", "tzdb-zoneinfo"], optional = true }
 textwrap = { version = "0.16.4", optional = true }
 
 [features]
-default = ["ewfinfo"]
-ewfinfo = ["dep:clap", "dep:miette", "dep:dfxml", "dep:jiff", "dep:textwrap"]
+default = ["cli"]
+# The command-line tool `ewfinfo`.
+cli = ["dep:clap", "dep:miette", "dep:dfxml", "dep:jiff", "dep:textwrap"]
 
 [[bin]]
 name = "ewfinfo"
-required-features = ["ewfinfo"]
+required-features = ["cli"]
 
-# Runs `ewfinfo`, which Cargo builds for a test only when its features are on.
+# Runs `ewfinfo`, which Cargo builds for a test only when its feature is on.
 [[test]]
 name = "test_ewfinfo_golden"
-required-features = ["ewfinfo"]
+required-features = ["cli"]
 
 [dev-dependencies]
 tempfile = "3.27"

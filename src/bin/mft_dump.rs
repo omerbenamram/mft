@@ -877,14 +877,12 @@ fn write_json_line(
 struct StderrLogger;
 
 impl log::Log for StderrLogger {
-    fn enabled(&self, metadata: &log::Metadata) -> bool {
-        metadata.level() <= log::max_level()
+    /// The `log` macros compare the level with `log::max_level()` before they call the logger.
+    fn enabled(&self, _: &log::Metadata) -> bool {
+        true
     }
 
     fn log(&self, record: &log::Record) {
-        if !self.enabled(record.metadata()) {
-            return;
-        }
         let time = mft::Timestamp::now().strftime("%H:%M:%S");
         let mut line = format!("{time} [{}] ", record.level());
         if record.level() >= Level::Debug {

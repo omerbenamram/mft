@@ -60,15 +60,16 @@ struct Cli {
 }
 
 /// Writes the log lines of the recovery to stderr: the time (UTC) and the level, then the target
-/// for debug lines. The parsers below it, `evtx` and `mft`, log each damaged structure they meet, so theirs are left out.
+/// for debug lines. The parsers below it, `evtx` and `mft`, log each damaged structure they meet,
+/// so theirs are left out.
 struct StderrLogger;
 
 impl log::Log for StderrLogger {
+    /// The `log` macros compare the level with `log::max_level()` before they call the logger.
     fn enabled(&self, metadata: &log::Metadata) -> bool {
-        metadata.level() <= log::max_level()
-            && !["evtx::", "mft::"]
-                .iter()
-                .any(|parser| metadata.target().starts_with(parser))
+        !["evtx::", "mft::"]
+            .iter()
+            .any(|parser| metadata.target().starts_with(parser))
     }
 
     fn log(&self, record: &log::Record) {

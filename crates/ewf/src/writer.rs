@@ -627,12 +627,7 @@ impl EwfWriter {
         let naming = Ewf1Naming::from_path(path, opts.format)?;
 
         // Segment set identifier (EnCase5+ volume/data sections).
-        let mut set_identifier = [0u8; 16];
-        if let Some(id) = opts.set_identifier {
-            set_identifier = id;
-        } else {
-            getrandom::fill(&mut set_identifier).map_err(io::Error::from)?;
-        }
+        let set_identifier = segment_set_identifier(opts.set_identifier)?;
 
         let mut w = Self {
             opts,
@@ -1379,6 +1374,20 @@ impl Ewf1Naming {
     }
 }
 
+/// The identifier of a segment set: the caller's, or 16 random bytes from the operating system.
+fn segment_set_identifier(chosen: Option<[u8; 16]>) -> Result<[u8; 16]> {
+    if let Some(identifier) = chosen {
+        return Ok(identifier);
+    }
+    let mut identifier = [0u8; 16];
+    getrandom::fill(&mut identifier).map_err(|e| {
+        let e = io::Error::from(e);
+        let message = format!("no random bytes for the segment set identifier: {e}");
+        io::Error::new(e.kind(), message)
+    })?;
+    Ok(identifier)
+}
+
 fn remove_extension(path: &Path) -> PathBuf {
     let mut base = path.to_path_buf();
     base.set_extension("");
@@ -1792,13 +1801,7 @@ impl Ewf2Writer {
         let base_path = remove_extension(path);
         let naming = Ewf2Naming::from_path(path)?;
 
-        // Segment set identifier.
-        let mut set_identifier = [0u8; 16];
-        if let Some(id) = opts.set_identifier {
-            set_identifier = id;
-        } else {
-            getrandom::fill(&mut set_identifier).map_err(io::Error::from)?;
-        }
+        let set_identifier = segment_set_identifier(opts.set_identifier)?;
 
         let mut w = Self {
             opts,

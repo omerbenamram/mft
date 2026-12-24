@@ -12,6 +12,8 @@ rust-version = "1.90"
 
 [dependencies]
 forensic-image = { path = "../forensic-image" }
+# Both without their command-line tools (`cli`), so that a crate that only reads images does not
+# compile `clap` and the like. `aff` keeps its other default features: add a new one here too.
 aff = { path = "../aff", default-features = false, features = ["crypto", "lzma"] }
 ewf = { path = "../ewf", default-features = false }
 vmdk = { path = "../vmdk" }

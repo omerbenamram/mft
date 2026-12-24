@@ -90,6 +90,7 @@ Run `git lfs pull` once in each checkout before you test `crates/`. `.gitattribu
 - To run the tests as CI does, set `NTFS_TESTDATA_REQUIRED=1` and fetch the two AFFLIBv3 fixtures with the `curl` commands in the workflow. Without that variable, a test in `crates/` whose fixture is missing is skipped without a word.
 - When you change dependencies or use a newer language or library feature: `cargo +1.90 check --workspace --exclude ntfs-explorer-gui --all-targets`. 1.90 is the minimum supported Rust version.
 - When you change `CHANGELOG.md` or `version` in `Cargo.toml`: `scripts/release-notes.sh <version in Cargo.toml>`. CI fails a pull request when the current version has no notes in `CHANGELOG.md`.
+- When you change the features or the dependencies of `ewf`, `aff` or the root crate: `cargo check -p ntfs`. The commands above take the whole workspace, which turns the default features of every member on, so they never compile these three without their command-line tools. `ntfs`, `evtx-recover` and the GUI use them that way. In CI only the `gui` job does.
 - When you change `crates/ntfs-explorer-gui`: `cargo clippy -p ntfs-explorer-gui --all-targets -- -D warnings` and `cargo test -p ntfs-explorer-gui`. They need the webview packages that the `gui` job installs.
 - When you change a parsing hot path: `cargo bench --bench benchmark`, before and after.
 
