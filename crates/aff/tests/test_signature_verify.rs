@@ -61,7 +61,7 @@ fn verifies_an_image_signed_by_afflib() {
     ] {
         opts.passphrase = passphrase.map(str::to_string);
         let image = opts.open(common::aff_fixture_path(name)).unwrap();
-        assert_eq!(not_good(&image), [bill.clone()], "{name}");
+        assert_eq!(not_good(&image), std::slice::from_ref(&bill), "{name}");
 
         let all = verify_all(&image);
         for segment in [
