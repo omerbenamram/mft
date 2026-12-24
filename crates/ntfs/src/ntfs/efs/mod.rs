@@ -22,6 +22,7 @@
 pub mod crypto;
 pub mod metadata;
 pub mod pfx;
+mod pkcs12;
 
 pub use crypto::{EfsFek, EfsFekAlgorithm, EfsFekDecryptor};
 pub use metadata::{EfsMetadataV1, KeyListEntry};

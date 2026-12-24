@@ -22,9 +22,20 @@ bitflags = "2"
 aes = "0.9"
 des = "0.9"
 md-5 = "0.11"
-openssl = { version = "0.10", features = ["vendored"] }
+sha1 = "0.11"
+sha2 = "0.11"
+hmac = "0.13"
+cbc = { version = "0.2", features = ["alloc"] }
 clap = { version = "4", features = ["derive"] }
 hex = "0.4"
+
+# EFS keys and the PKCS#12 (`.pfx`) files that hold them.
+der = { version = "0.8", features = ["alloc", "ber", "oid"] }
+pbkdf2 = "0.13"
+pkcs12 = { version = "0.2.0-rc.0", default-features = false, features = ["kdf"] }
+rc2 = "0.9"
+rsa = { version = "0.10", default-features = false, features = ["hazmat"] }
+rsa-keys = { path = "../rsa-keys" }
 
 # Shared random-access trait used by image backends.
 forensic-image = { path = "../forensic-image" }
@@ -36,8 +47,6 @@ disk-image = { path = "../disk-image" }
 mft = { path = "../..", version = "0.11.0" }
 
 [dev-dependencies]
-# Used by regression tests that validate file content hashes against `testdata/ntfs/ntfs1-gen2.xml`.
-sha1 = "0.11"
 assert_cmd = "2.2.2"
 predicates = "3.1"
 tempfile = "3.27"

@@ -1,0 +1,13 @@
+[package]
+name = "rsa-keys"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+license = "MIT/Apache-2.0"
+description = "Reads RSA private keys, and the RSA public key of an X.509 certificate, from evidence"
+repository = "https://github.com/omerbenamram/mft"
+readme = "README.md"
+
+[dependencies]
+rsa = { version = "0.10", default-features = false, features = ["encoding"] }
+thiserror = "2"

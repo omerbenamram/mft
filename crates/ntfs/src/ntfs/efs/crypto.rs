@@ -22,11 +22,17 @@
 
 use crate::ntfs::{Error, Result};
 use crate::parse::Reader;
-use aes::cipher::{BlockCipherDecrypt, BlockCipherEncrypt, KeyInit};
+use aes::Aes256;
+use cbc::cipher::block_padding::NoPadding;
+use cbc::cipher::{
+    Block, BlockCipherDecrypt, BlockCipherEncrypt, BlockModeDecrypt, Key, KeyInit, KeyIvInit,
+};
 use des::{Des, TdesEde3};
 use md5::{Digest as _, Md5};
-use openssl::pkey::Private;
-use openssl::rsa::{Padding, Rsa};
+use rsa::hazmat::rsa_decrypt;
+use rsa::rand_core::CryptoRng;
+use rsa::traits::PublicKeyParts as _;
+use rsa::{BoxedUint, PrivateKey};
 
 use super::metadata::EfsMetadataV1;
 use super::pfx::EfsRsaKeyBag;
@@ -127,57 +133,33 @@ impl EfsFek {
                 sector[0..8].copy_from_slice(&p0.to_le_bytes());
             }
             EfsFek::Tdes { key } => {
-                let tdes = TdesEde3::new_from_slice(key).map_err(|_e| Error::InvalidData {
-                    message: "invalid 3DES key length".to_string(),
-                })?;
-
                 let iv = 0x1691_1962_9891_ad13_u64.wrapping_add(offset).to_le_bytes();
-                let mut prev = iv;
-
-                for k in (0..512).step_by(8) {
-                    let mut block = [0u8; 8];
-                    block.copy_from_slice(&sector[k..k + 8]);
-                    let cipher_block = block;
-
-                    tdes.decrypt_block((&mut block).into());
-                    for i in 0..8 {
-                        block[i] ^= prev[i];
-                    }
-
-                    sector[k..k + 8].copy_from_slice(&block);
-                    prev = cipher_block;
-                }
+                decrypt_cbc::<TdesEde3>(key.into(), &iv.into(), sector)?;
             }
             EfsFek::Aes256 { key } => {
-                let aes = aes::Aes256::new_from_slice(key).map_err(|_e| Error::InvalidData {
-                    message: "invalid AES-256 key length".to_string(),
-                })?;
-
                 // AES uses a 16-byte IV derived from two 64-bit constants plus the sector offset.
-                let iv0 = 0x5816_657b_e916_1312_u64.wrapping_add(offset).to_le_bytes();
-                let iv1 = 0x1989_adbe_4491_8961_u64.wrapping_add(offset).to_le_bytes();
-                let mut prev = [0u8; 16];
-                prev[0..8].copy_from_slice(&iv0);
-                prev[8..16].copy_from_slice(&iv1);
-
-                for k in (0..512).step_by(16) {
-                    let mut block = [0u8; 16];
-                    block.copy_from_slice(&sector[k..k + 16]);
-                    let cipher_block = block;
-
-                    aes.decrypt_block((&mut block).into());
-                    for i in 0..16 {
-                        block[i] ^= prev[i];
-                    }
-
-                    sector[k..k + 16].copy_from_slice(&block);
-                    prev = cipher_block;
-                }
+                let iv0 = 0x5816_657b_e916_1312_u64.wrapping_add(offset);
+                let iv1 = 0x1989_adbe_4491_8961_u64.wrapping_add(offset);
+                let iv = ((u128::from(iv1) << 64) | u128::from(iv0)).to_le_bytes();
+                decrypt_cbc::<Aes256>(key.into(), &iv.into(), sector)?;
             }
         }
 
         Ok(())
     }
+}
+
+/// Decrypts whole blocks in place.
+fn decrypt_cbc<C>(key: &Key<C>, iv: &Block<C>, data: &mut [u8]) -> Result<()>
+where
+    C: BlockCipherDecrypt + KeyInit,
+{
+    cbc::Decryptor::<C>::new(key, iv)
+        .decrypt_padded::<NoPadding>(data)
+        .map_err(|e| Error::InvalidData {
+            message: format!("EFS sector is not a whole number of cipher blocks: {e}"),
+        })?;
+    Ok(())
 }
 
 /// Helper that unwraps an FEK from `$EFS` metadata and decrypts file sectors.
@@ -241,7 +223,7 @@ impl EfsFekDecryptor {
     }
 }
 
-fn try_unwrap_fek_rsa(encrypted_fek: &[u8], rsa: &Rsa<Private>) -> Result<Option<EfsFek>> {
+fn try_unwrap_fek_rsa(encrypted_fek: &[u8], rsa: &PrivateKey) -> Result<Option<EfsFek>> {
     // In on-disk `$EFS` metadata, the RSA ciphertext bytes are stored byte-reversed (little-endian).
     // Try the "Windows" direction first, then fall back to the raw order for robustness.
     let mut ct_rev = encrypted_fek.to_vec();
@@ -257,15 +239,12 @@ fn try_unwrap_fek_rsa(encrypted_fek: &[u8], rsa: &Rsa<Private>) -> Result<Option
     Ok(None)
 }
 
-fn try_unwrap_fek_rsa_inner(ciphertext: &[u8], rsa: &Rsa<Private>) -> Result<Option<EfsFek>> {
+fn try_unwrap_fek_rsa_inner(ciphertext: &[u8], rsa: &PrivateKey) -> Result<Option<EfsFek>> {
     // Use raw RSA (no padding) and strip PKCS#1 v1.5 padding ourselves.
     // This matches the behavior of common reference implementations.
-    let mut out = vec![0u8; rsa.size() as usize];
-    let n = match rsa.private_decrypt(ciphertext, &mut out, Padding::NONE) {
-        Ok(n) => n,
-        Err(_) => return Ok(None),
+    let Some(out) = rsa_decrypt_raw(ciphertext, rsa) else {
+        return Ok(None);
     };
-    out.truncate(n);
 
     if let Some(pt) = strip_pkcs1v15(&out)
         && let Some(fek) = parse_fek_plaintext(pt)?
@@ -281,6 +260,18 @@ fn try_unwrap_fek_rsa_inner(ciphertext: &[u8], rsa: &Rsa<Private>) -> Result<Opt
     }
 
     Ok(None)
+}
+
+/// RSA without any padding. The result is as long as the modulus, leading zeros included.
+///
+/// Returns `None` when `ciphertext` is not a number below the modulus.
+fn rsa_decrypt_raw(ciphertext: &[u8], rsa: &PrivateKey) -> Option<Vec<u8>> {
+    let ciphertext = BoxedUint::from_be_slice(ciphertext, rsa.n_bits_precision()).ok()?;
+    // The random numbers would only hide the key from someone who measures the time.
+    let plaintext = rsa_decrypt(None::<&mut dyn CryptoRng>, rsa, &ciphertext).ok()?;
+    // The number is stored in whole machine words, which can be longer than the modulus.
+    let bytes = plaintext.to_be_bytes();
+    Some(bytes[bytes.len() - rsa.size()..].to_vec())
 }
 
 fn strip_pkcs1v15(buf: &[u8]) -> Option<&[u8]> {
@@ -452,12 +443,41 @@ fn md5_concat(a: &[u8], b: &[u8]) -> [u8; 16] {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use openssl::asn1::Asn1Time;
-    use openssl::hash::MessageDigest;
-    use openssl::nid::Nid;
-    use openssl::pkcs12::Pkcs12;
-    use openssl::pkey::PKey;
-    use openssl::x509::{X509, X509NameBuilder};
+
+    /// Reads a file of `testdata/efs`, which has a `make_fixtures.sh` that says what each one is.
+    fn fixture(name: &str) -> Vec<u8> {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../testdata/efs/");
+        std::fs::read(format!("{dir}{name}")).unwrap()
+    }
+
+    fn keys(name: &str) -> EfsRsaKeyBag {
+        EfsRsaKeyBag::from_pkcs12_der(&fixture(name), Some("password")).unwrap()
+    }
+
+    /// `$EFS` metadata with the FEK of `fek-a.bin`, encrypted for the certificate `thumbprint`.
+    fn metadata(thumbprint: [u8; 20]) -> EfsMetadataV1 {
+        let encrypted_fek = fixture("fek-a.bin");
+        EfsMetadataV1 {
+            length: 0,
+            efs_version: 2,
+            efs_id: [0u8; 16],
+            efs_hash: [0u8; 16],
+            ddf: vec![crate::ntfs::efs::metadata::KeyListEntry {
+                length: 0,
+                public_key_info_offset: 0,
+                encrypted_fek_length: encrypted_fek.len() as u32,
+                encrypted_fek_offset: 0,
+                flags: 0,
+                encrypted_fek,
+                cert_thumbprint_sha1: Some(thumbprint),
+                owner_hint_sid: None,
+                cert_container_name: None,
+                cert_provider_name: None,
+                cert_display_name: None,
+            }],
+            drf: Vec::new(),
+        }
+    }
 
     fn build_fek_plaintext_aes256(key_byte: u8) -> Vec<u8> {
         let mut pt = Vec::new();
@@ -467,45 +487,6 @@ mod tests {
         pt.extend_from_slice(&(0u32).to_le_bytes()); // reserved
         pt.extend([key_byte; 32]);
         pt
-    }
-
-    fn build_pkcs12_with_rsa(password: &str) -> (Vec<u8>, EfsRsaKeyBag, [u8; 20]) {
-        let rsa = Rsa::generate(1024).expect("RSA keygen");
-        let pkey = PKey::from_rsa(rsa).expect("PKey::from_rsa");
-
-        let mut name = X509NameBuilder::new().expect("X509NameBuilder");
-        name.append_entry_by_nid(Nid::COMMONNAME, "ntfs-crypto-test")
-            .unwrap();
-        let name = name.build();
-
-        let mut builder = X509::builder().expect("X509::builder");
-        builder.set_version(2).unwrap();
-        builder.set_subject_name(&name).unwrap();
-        builder.set_issuer_name(&name).unwrap();
-        builder.set_pubkey(&pkey).unwrap();
-        builder
-            .set_not_before(&Asn1Time::days_from_now(0).unwrap())
-            .unwrap();
-        builder
-            .set_not_after(&Asn1Time::days_from_now(1).unwrap())
-            .unwrap();
-        builder.sign(&pkey, MessageDigest::sha256()).unwrap();
-        let cert = builder.build();
-
-        let digest = cert.digest(MessageDigest::sha1()).unwrap();
-        let mut tp = [0u8; 20];
-        tp.copy_from_slice(&digest);
-
-        let p12 = Pkcs12::builder()
-            .name("ntfs-crypto-test")
-            .pkey(&pkey)
-            .cert(&cert)
-            .build2(password)
-            .unwrap();
-        let der = p12.to_der().unwrap();
-
-        let keys = EfsRsaKeyBag::from_pkcs12_der(&der, Some(password)).unwrap();
-        (der, keys, tp)
     }
 
     #[test]
@@ -538,93 +519,87 @@ mod tests {
     }
 
     #[test]
-    fn try_unwrap_fek_rsa_succeeds_for_on_disk_reversed_ciphertext() {
-        let (_der, keys, tp) = build_pkcs12_with_rsa("password");
-        let rsa = keys.iter().next().unwrap();
-
-        let pt = build_fek_plaintext_aes256(0x42);
-        let mut ct = vec![0u8; rsa.size() as usize];
-        let n = rsa
-            .public_encrypt(&pt, &mut ct, Padding::PKCS1)
-            .expect("public_encrypt");
-        ct.truncate(n);
-        assert_eq!(ct.len(), rsa.size() as usize);
-
-        // Simulate on-disk byte-reversed ciphertext.
-        let mut on_disk = ct.clone();
-        on_disk.reverse();
-
-        let fek = try_unwrap_fek_rsa(&on_disk, rsa).unwrap().unwrap();
-        assert_eq!(fek.algorithm(), EfsFekAlgorithm::Aes256);
-
-        // Smoke-check that metadata+thumbprint selection can succeed with this key.
-        let entry = crate::ntfs::efs::metadata::KeyListEntry {
-            length: 0,
-            public_key_info_offset: 0,
-            encrypted_fek_length: on_disk.len() as u32,
-            encrypted_fek_offset: 0,
-            flags: 0,
-            encrypted_fek: on_disk,
-            cert_thumbprint_sha1: Some(tp),
-            owner_hint_sid: None,
-            cert_container_name: None,
-            cert_provider_name: None,
-            cert_display_name: None,
+    fn decrypt_in_place_uses_the_offset_of_the_sector() {
+        let plain: Vec<u8> = (0..512).map(|i| i as u8).collect();
+        let aes256 = EfsFek::Aes256 { key: [0x42; 32] };
+        let tdes = EfsFek::Tdes {
+            key: std::array::from_fn(|i| i as u8 + 1),
         };
-        let meta = crate::ntfs::efs::metadata::EfsMetadataV1 {
-            length: 0,
-            efs_version: 2,
-            efs_id: [0u8; 16],
-            efs_hash: [0u8; 16],
-            ddf: vec![entry],
-            drf: Vec::new(),
-        };
-        let dec = EfsFekDecryptor::from_metadata_v1(&meta, &keys).unwrap();
-        assert_eq!(dec.fek().algorithm(), EfsFekAlgorithm::Aes256);
+        for (fek, name) in [(aes256, "sector-aes256.bin"), (tdes, "sector-3des.bin")] {
+            let mut sector = fixture(name);
+            fek.decrypt_in_place(&mut sector, 512).unwrap();
+            assert_eq!(sector, plain, "{name}");
+
+            let mut elsewhere = fixture(name);
+            fek.decrypt_in_place(&mut elsewhere, 0).unwrap();
+            assert_ne!(elsewhere, plain, "{name}");
+        }
+    }
+
+    /// The FEK was encrypted by OpenSSL. On disk its bytes are in reverse order.
+    #[test]
+    fn try_unwrap_fek_rsa_succeeds_in_both_byte_orders() {
+        for (pfx, fek) in [("pbes2.pfx", "fek-a.bin"), ("rsa512.pfx", "fek-rsa512.bin")] {
+            let bag = keys(pfx);
+            let rsa = bag.iter().next().unwrap();
+            let mut encrypted = fixture(fek);
+            assert_eq!(encrypted.len(), rsa.size());
+            for _ in 0..2 {
+                match try_unwrap_fek_rsa(&encrypted, rsa).unwrap() {
+                    Some(EfsFek::Aes256 { key }) => assert_eq!(key, [0x42; 32]),
+                    other => panic!("{fek}: expected an AES-256 key, got {other:?}"),
+                }
+                encrypted.reverse();
+            }
+        }
+    }
+
+    #[test]
+    fn try_unwrap_fek_rsa_finds_nothing_with_another_key() {
+        let bag = keys("rsa512.pfx");
+        let rsa = bag.iter().next().unwrap();
+        // Too long for this key, and then a number that is not below the modulus.
+        assert!(
+            try_unwrap_fek_rsa(&fixture("fek-a.bin"), rsa)
+                .unwrap()
+                .is_none()
+        );
+        assert!(try_unwrap_fek_rsa(&[0xff; 64], rsa).unwrap().is_none());
+        assert!(try_unwrap_fek_rsa(&[], rsa).unwrap().is_none());
+    }
+
+    #[test]
+    fn rsa_decrypt_raw_keeps_leading_zeros() {
+        let bag = keys("rsa512.pfx");
+        let rsa = bag.iter().next().unwrap();
+        // 1 to any power is 1.
+        let mut one = [0u8; 64];
+        one[63] = 1;
+        assert_eq!(rsa_decrypt_raw(&one, rsa).unwrap(), one);
+        assert_eq!(rsa_decrypt_raw(&[1], rsa).unwrap(), one);
+    }
+
+    #[test]
+    fn from_metadata_v1_selects_the_key_by_thumbprint() {
+        let bag = keys("pbes2.pfx");
+        let thumbprint = bag.thumbprints().next().unwrap().unwrap();
+        let decryptor = EfsFekDecryptor::from_metadata_v1(&metadata(thumbprint), &bag).unwrap();
+        assert_eq!(decryptor.fek().algorithm(), EfsFekAlgorithm::Aes256);
     }
 
     #[test]
     fn from_metadata_v1_errors_on_thumbprint_mismatch_and_includes_diagnostics() {
-        let (_der, keys, tp) = build_pkcs12_with_rsa("password");
-        let rsa = keys.iter().next().unwrap();
+        let bag = keys("pbes2.pfx");
+        let thumbprint = bag.thumbprints().next().unwrap().unwrap();
+        let mut wrong = thumbprint;
+        wrong[0] ^= 0xff;
 
-        let pt = build_fek_plaintext_aes256(0x42);
-        let mut ct = vec![0u8; rsa.size() as usize];
-        let n = rsa.public_encrypt(&pt, &mut ct, Padding::PKCS1).unwrap();
-        ct.truncate(n);
-        let mut on_disk = ct.clone();
-        on_disk.reverse();
-
-        let mut wrong_tp = tp;
-        wrong_tp[0] ^= 0xff;
-
-        let entry = crate::ntfs::efs::metadata::KeyListEntry {
-            length: 0,
-            public_key_info_offset: 0,
-            encrypted_fek_length: on_disk.len() as u32,
-            encrypted_fek_offset: 0,
-            flags: 0,
-            encrypted_fek: on_disk,
-            cert_thumbprint_sha1: Some(wrong_tp),
-            owner_hint_sid: None,
-            cert_container_name: None,
-            cert_provider_name: None,
-            cert_display_name: None,
-        };
-        let meta = crate::ntfs::efs::metadata::EfsMetadataV1 {
-            length: 0,
-            efs_version: 2,
-            efs_id: [0u8; 16],
-            efs_hash: [0u8; 16],
-            ddf: vec![entry],
-            drf: Vec::new(),
-        };
-
-        let err = EfsFekDecryptor::from_metadata_v1(&meta, &keys).unwrap_err();
+        let err = EfsFekDecryptor::from_metadata_v1(&metadata(wrong), &bag).unwrap_err();
         let s = err.to_string();
         assert!(s.contains("no DDF entry could be decrypted"));
         // both thumbprints should appear, hex-encoded.
-        assert!(s.contains(&hex::encode(wrong_tp)));
-        assert!(s.contains(&hex::encode(tp)));
+        assert!(s.contains(&hex::encode(wrong)));
+        assert!(s.contains(&hex::encode(thumbprint)));
+        assert!(s.contains("rsa_size=128 "));
     }
 }

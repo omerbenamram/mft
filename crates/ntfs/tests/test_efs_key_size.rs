@@ -3,6 +3,7 @@ use mft::attribute::header::ResidentialHeader;
 use ntfs::image::EwfImage;
 use ntfs::ntfs::efs::{EfsMetadataV1, EfsRsaKeyBag};
 use ntfs::ntfs::{FileSystem, Volume};
+use rsa::traits::PublicKeyParts;
 use std::sync::Arc;
 
 mod common;
@@ -49,7 +50,7 @@ fn test_efs_rsa_key_size_matches_ddf_ciphertext_size() {
 
     assert_eq!(
         rsa.size(),
-        first.encrypted_fek_length,
+        first.encrypted_fek_length as usize,
         "RSA modulus size should match Encrypted FEK length"
     );
 }
