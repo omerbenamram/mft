@@ -37,8 +37,9 @@ pub enum SignatureStatus {
     UnsupportedMode(u32),
     /// Signature verification requires the `crypto` feature.
     CryptoDisabled,
-    /// The page is stored encrypted and the image does not decrypt it, so there are no bytes to
-    /// check its signature against. Open the image with its passphrase or key.
+    /// The signed page or segment, or the certificate, is stored encrypted and the image does
+    /// not decrypt it, so there is nothing to check the signature against. Open the image with
+    /// its passphrase or key.
     NotDecrypted,
 }
 
@@ -108,6 +109,18 @@ impl<'a> Verifier<'a> {
         Ok(out)
     }
 
+    /// The status of a signature when the image has no segment `name` to read: `NotDecrypted`
+    /// when it stores the segment encrypted, and else `missing`.
+    #[cfg(feature = "crypto")]
+    fn status_without(&self, name: &str, missing: SignatureStatus) -> Result<SignatureStatus> {
+        let encrypted = format!("{name}{}", crate::format::AES256_SUFFIX);
+        Ok(if self.img.has_segment(&encrypted)? {
+            SignatureStatus::NotDecrypted
+        } else {
+            missing
+        })
+    }
+
     fn verify_segment_impl(&self, segname: &str) -> Result<SignatureStatus> {
         #[cfg(not(feature = "crypto"))]
         {
@@ -136,7 +149,10 @@ impl<'a> Verifier<'a> {
             }
 
             let Some(certseg) = self.img.read_segment(crate::format::SIGN256_CERT)? else {
-                return Ok(SignatureStatus::MissingCertificate);
+                return self.status_without(
+                    crate::format::SIGN256_CERT,
+                    SignatureStatus::MissingCertificate,
+                );
             };
 
             let public_key = crate::crypto::pem::certificate_public_key(&certseg.data)?;
@@ -178,7 +194,7 @@ impl<'a> Verifier<'a> {
                 (0u32.to_be_bytes(), buf)
             } else {
                 let Some(seg) = self.img.read_segment(segname)? else {
-                    return Ok(SignatureStatus::MissingSegment);
+                    return self.status_without(segname, SignatureStatus::MissingSegment);
                 };
                 (seg.arg.to_be_bytes(), seg.data)
             };

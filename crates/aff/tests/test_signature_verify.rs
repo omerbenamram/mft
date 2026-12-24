@@ -75,33 +75,45 @@ fn a_mode1_signature_covers_a_partial_page() {
     }
 }
 
-/// Without the key there are no bytes to check the signature of an encrypted page against. That
-/// is a status of the page, and the other signatures are still checked.
+/// Without the key there is nothing to check a signature against when the image stores the page,
+/// the segment or the certificate encrypted. That is a status of its own, and the other
+/// signatures are still checked.
 #[test]
-fn an_encrypted_page_that_is_not_decrypted_has_a_status_of_its_own() {
-    let file = common::temp_file(&common::aff1(&[
-        (SIGN256_CERT, &common::aff_fixture("recipient-2048.crt"), 0),
-        ("hello", b"world", 123),
-        (
-            "hello/sha256",
-            &common::aff_fixture("hello-2048.sig"),
-            AF_SIGNATURE_MODE0,
-        ),
-        ("page0/aes256", &[0xAB; 16], 0),
-        (
-            "page0/sha256",
-            &common::aff_fixture("page0-2048.sig"),
-            AF_SIGNATURE_MODE1,
-        ),
-    ]));
-    let image = AffOpenOptions::new().open(file.path()).unwrap();
+fn what_is_stored_encrypted_and_not_decrypted_has_a_status_of_its_own() {
+    let certificate = common::aff_fixture("recipient-2048.crt");
+    let hello = common::aff_fixture("hello-2048.sig");
+    let page0 = common::aff_fixture("page0-2048.sig");
+    let statuses = |segments: &[(&str, &[u8], u32)]| {
+        let file = common::temp_file(&common::aff1(segments));
+        let image = AffOpenOptions::new().open(file.path()).unwrap();
+        Verifier::new(&image).verify_all().unwrap()
+    };
 
     assert_eq!(
-        Verifier::new(&image).verify_all().unwrap(),
+        statuses(&[
+            (SIGN256_CERT, &certificate, 0),
+            ("hello", b"world", 123),
+            ("hello/sha256", &hello, AF_SIGNATURE_MODE0),
+            ("page0/aes256", &[0xAB; 16], 0),
+            ("page0/sha256", &page0, AF_SIGNATURE_MODE1),
+            ("secret/aes256", &[0xAB; 16], 0),
+            ("secret/sha256", &hello, AF_SIGNATURE_MODE0),
+        ]),
         [
             ("hello".to_string(), SignatureStatus::Good),
             ("page0".to_string(), SignatureStatus::NotDecrypted),
+            ("secret".to_string(), SignatureStatus::NotDecrypted),
         ]
+    );
+
+    // AFFLIB encrypts the certificate of an encrypted image too.
+    assert_eq!(
+        statuses(&[
+            ("cert-sha256/aes256", &[0xAB; 16], 0),
+            ("hello", b"world", 123),
+            ("hello/sha256", &hello, AF_SIGNATURE_MODE0),
+        ]),
+        [("hello".to_string(), SignatureStatus::NotDecrypted)]
     );
 }
 

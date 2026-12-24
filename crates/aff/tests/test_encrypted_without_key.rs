@@ -1,26 +1,20 @@
 //! An encrypted image that is opened without the key to it, or that is not decrypted.
-//!
-//! Nobody knows the bytes of an encrypted page then, so a read of it is an error: zeros, or the
-//! encrypted bytes, would pass for the content of the disk.
 
 use aff::AffOpenOptions;
 use forensic_image::ReadAt;
 
 mod common;
 
-/// The error of a read of the whole image.
-fn read_error(opts: &AffOpenOptions, path: &std::path::Path) -> String {
-    let img = opts.open(path).unwrap();
+/// The error of a read of the whole of `sealed.bin`, which is encrypted.
+fn read_error(opts: &AffOpenOptions) -> String {
+    let img = opts.open(common::aff_fixture_path("sealed.bin")).unwrap();
     let mut out = vec![0u8; img.len() as usize];
     img.read_exact_at(0, &mut out).unwrap_err().to_string()
 }
 
 #[test]
 fn reading_an_encrypted_page_without_the_key_is_an_error() {
-    let error = read_error(
-        &AffOpenOptions::new(),
-        &common::aff_fixture_path("sealed.bin"),
-    );
+    let error = read_error(&AffOpenOptions::new());
     assert!(error.contains("page 0 is encrypted"), "{error}");
 }
 
@@ -48,7 +42,8 @@ fn a_page_that_is_not_stored_still_reads_as_zeros() {
 /// whichever comes first, in one file or in the files of a directory (AFD).
 #[test]
 fn a_plain_copy_of_an_encrypted_page_is_read() {
-    let plain = ("page0", &b"ABCDEFGHIJKLMNOP"[..], 0);
+    let content = b"ABCDEFGHIJKLMNOP";
+    let plain = ("page0", &content[..], 0);
     let encrypted = ("page0/aes256", &[0xAB; 16][..], 0);
     let read = |path: &std::path::Path| {
         let img = AffOpenOptions::new().open(path).unwrap();
@@ -59,13 +54,13 @@ fn a_plain_copy_of_an_encrypted_page_is_read() {
 
     for segments in [[plain, encrypted], [encrypted, plain]] {
         let file = common::temp_file(&common::aff1(&segments));
-        assert_eq!(read(file.path()), *plain.1);
+        assert_eq!(&read(file.path()), content);
     }
 
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("file_000.aff"), common::aff1(&[encrypted])).unwrap();
     std::fs::write(dir.path().join("file_001.aff"), common::aff1(&[plain])).unwrap();
-    assert_eq!(read(dir.path()), *plain.1);
+    assert_eq!(&read(dir.path()), content);
 }
 
 #[cfg(feature = "crypto")]
@@ -75,7 +70,7 @@ fn reading_an_encrypted_page_with_decryption_turned_off_is_an_error() {
     opts.passphrase = Some("password".to_string());
     opts.auto_decrypt = false;
 
-    let error = read_error(&opts, &common::aff_fixture_path("sealed.bin"));
+    let error = read_error(&opts);
     assert!(error.contains("`auto_decrypt` is off"), "{error}");
 }
 

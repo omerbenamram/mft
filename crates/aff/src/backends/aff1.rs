@@ -168,7 +168,8 @@ impl Aff1Image {
             // Page segments: `page<N>` (new) or `seg<N>` (deprecated).
             if let Some(page_index) = parse_page_number(logical_name) {
                 // A file can store a page twice, plain and encrypted. The plain one stays in this
-                // table: it serves the reads without the crypto layer, which can read no other.
+                // table: `read_page_into` can read no other. The size of the image, when the file
+                // does not give it, comes from this table too.
                 let plain_is_known = pages.get(&page_index).is_some_and(|page| !page.is_aes256);
                 if !(is_aes256 && plain_is_known) {
                     pages.insert(
@@ -281,12 +282,11 @@ impl Aff1Image {
         })
     }
 
-    /// The pages that this file stores: plain ones when `plain` is set, and else the ones that
-    /// it stores encrypted only.
-    pub(crate) fn page_indices(&self, plain: bool) -> impl Iterator<Item = u64> + '_ {
+    /// The pages that this file stores encrypted only, or the ones that it stores plain.
+    pub(crate) fn page_indices(&self, encrypted: bool) -> impl Iterator<Item = u64> + '_ {
         self.pages
             .iter()
-            .filter(move |(_, page)| page.is_aes256 != plain)
+            .filter(move |(_, page)| page.is_aes256 == encrypted)
             .map(|(&index, _)| index)
     }
 

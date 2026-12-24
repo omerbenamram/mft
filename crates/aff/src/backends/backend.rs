@@ -39,11 +39,7 @@ pub(crate) trait Backend: ReadAt {
     /// Returns `Ok(None)` if the segment does not exist.
     fn read_segment(&self, name: &str) -> io::Result<Option<Segment>>;
 
-    /// Tells whether [`Backend::read_segment`] would find a segment of this name.
-    ///
-    /// This default reads the segment to find out. A page segment can hold megabytes, so a
-    /// container that keeps a table of its segments answers from the table.
-    fn has_segment(&self, name: &str) -> io::Result<bool> {
-        Ok(self.read_segment(name)?.is_some())
-    }
+    /// Tells whether [`Backend::read_segment`] would find a segment of this name, without
+    /// reading its data: a page segment can hold megabytes.
+    fn has_segment(&self, name: &str) -> io::Result<bool>;
 }

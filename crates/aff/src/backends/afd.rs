@@ -78,12 +78,11 @@ impl AfdImage {
         }
 
         // Build a page -> file mapping: the first file that stores the page plain, or else the
-        // first that stores it encrypted. This map serves the reads without the crypto layer,
-        // which can read only a plain page.
+        // first that stores it encrypted, which `Aff1Image::read_page_into` refuses.
         let mut page_map: HashMap<u64, usize> = HashMap::new();
-        for plain in [true, false] {
+        for encrypted in [false, true] {
             for (file_idx, f) in files.iter().enumerate() {
-                for page in f.page_indices(plain) {
+                for page in f.page_indices(encrypted) {
                     page_map.entry(page).or_insert(file_idx);
                 }
             }
