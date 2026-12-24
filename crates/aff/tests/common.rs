@@ -22,6 +22,68 @@ pub fn afflib_fixture_path(name: &str) -> PathBuf {
         .join(name)
 }
 
+/// Reads a file of `testdata/aff`, which has a `make_fixtures.sh` that says what each one is.
+pub fn aff_fixture(name: &str) -> Vec<u8> {
+    let path = aff_fixture_path(name);
+    std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+}
+
+pub fn aff_fixture_path(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../testdata/aff")
+        .join(name)
+}
+
+/// Writes `content` to a temporary file.
+pub fn temp_file(content: &[u8]) -> tempfile::NamedTempFile {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(file.path(), content).unwrap();
+    file
+}
+
+/// Writes an AFF1 file with segments of `(name, data, arg)`, and a page size of 4096 bytes.
+pub fn aff1(segments: &[(&str, &[u8], u32)]) -> Vec<u8> {
+    let mut out = b"AFF10\r\n\0".to_vec();
+    for &(name, data, arg) in [("pagesize", &[][..], 4096)].iter().chain(segments) {
+        out.extend_from_slice(b"AFF\0");
+        out.extend_from_slice(&(name.len() as u32).to_be_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(&arg.to_be_bytes());
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(data);
+        out.extend_from_slice(b"ATT\0");
+        let seg_len = (16 + name.len() + data.len() + 8) as u32;
+        out.extend_from_slice(&seg_len.to_be_bytes());
+    }
+    out
+}
+
+/// An AFF1 file whose segment `hello` (`world`, with an arg of 123) has a signature by
+/// `recipient-<bits>`.
+pub fn aff1_with_signed_hello(bits: u32) -> Vec<u8> {
+    aff1(&[
+        (
+            aff::format::SIGN256_CERT,
+            &aff_fixture(&format!("recipient-{bits}.crt")),
+            0,
+        ),
+        ("hello", b"world", 123),
+        (
+            "hello/sha256",
+            &aff_fixture(&format!("hello-{bits}.sig")),
+            aff::format::AF_SIGNATURE_MODE0,
+        ),
+    ])
+}
+
+/// Flips a bit in the only occurrence of `part`.
+pub fn damage(bytes: &mut [u8], part: &[u8]) {
+    let mut places = (0..bytes.len()).filter(|&i| bytes[i..].starts_with(part));
+    let at = places.next().expect("the part is in the file");
+    assert_eq!(places.next(), None, "the part is in the file once");
+    bytes[at] ^= 0x01;
+}
+
 fn is_git_lfs_pointer(path: &Path) -> bool {
     let Ok(mut f) = File::open(path) else {
         return false;

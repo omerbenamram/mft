@@ -35,14 +35,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   also decode on its own. The reader shares decoded bytes with its cache and starts
   decompressing with at most 32 KiB per chunk.
 - `Image::open` in the workspace's `ntfs` crate chooses the format by the file's content, and by the extension only when no signature matches. An EWF or AFF image under another name, or a fixed VHD named `.img`, used to be read as raw bytes (the VHD with its 512-byte footer at the end); it is now read as its format.
-- The `ntfs` crate does its cryptography in Rust. `EfsRsaKeyBag` gives keys of the `rsa` crate in
-  place of `openssl` ones.
+- The `ntfs` and `aff` crates do their cryptography in Rust. They no longer compile OpenSSL from its
+  C sources, which took most of the time of a clean build. `EfsRsaKeyBag` in the `ntfs` crate gives
+  keys of the `rsa` crate in place of `openssl` ones.
 - `ntfs-info` and `ntfs-mount` refuse a `--pfx` file that uses RC4 or scrypt, which OpenSSL read, and
   iteration counts over 10,000,000. The error names the reason.
+- `aff-cat`, `aff-info` and `aff-verify` refuse an encrypted `--unseal-keyfile` with an error in place
+  of asking for its passphrase on the terminal.
 
 ### Fixed
 - `ntfs-info` and `ntfs-mount` use every RSA key of a `--pfx` file, each with its own certificate.
   They used only the first key.
+- `aff-cat`, `aff-info` and `aff-verify` open an image that is sealed for several recipients with the
+  key of any of them, also when the keys differ in size, and accept an `--unseal-keyfile` of more
+  than 2048 bits, which made them panic.
 - EWF reads past `u64::MAX` return `UnexpectedEof`. EWF readers reject oversized stored
   chunks before allocating buffers for them and avoid wrapping the limit for large sectors.
 - The `ntfs` crate reads fragmented `$MFT` data across extension records. If later

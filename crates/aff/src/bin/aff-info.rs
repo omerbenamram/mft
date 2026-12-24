@@ -14,7 +14,7 @@ struct Cli {
     #[arg(long)]
     passphrase: Option<String>,
 
-    /// PEM private key used to unseal `affkey_evp%d` segments.
+    /// PEM file with an unencrypted RSA private key, used to unseal `affkey_evp%d` segments.
     #[arg(long)]
     unseal_keyfile: Option<PathBuf>,
 

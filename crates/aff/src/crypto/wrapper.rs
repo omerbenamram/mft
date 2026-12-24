@@ -1,15 +1,17 @@
 use crate::backends::AffOpenOptions;
 use crate::backends::backend::Backend;
 use crate::backends::page::{PageCache, copy_page_bytes, decode_compressed_page};
+use crate::crypto::pem;
 use crate::format;
 use crate::format::AF_AFFKEY;
 use crate::{ContainerKind, Segment};
 use crate::{Error, Result};
+use aes::Aes256;
+use cbc::cipher::block_padding::{NoPadding, Pkcs7};
+use cbc::cipher::{Array, BlockCipherDecrypt, BlockModeDecrypt, KeyInit, KeyIvInit};
 use forensic_image::ReadAt;
-use openssl::hash::{MessageDigest, hash};
-use openssl::pkey::PKey;
-use openssl::rsa::Rsa;
-use openssl::symm::{Cipher, Crypter, Mode};
+use rsa::{Pkcs1v15Encrypt, PrivateKey};
+use sha2::{Digest as _, Sha256};
 use std::io;
 use std::num::NonZeroUsize;
 use std::path::Path;
@@ -51,13 +53,6 @@ impl CryptoState {
     }
 
     fn try_set_passphrase(&mut self, inner: &dyn Backend, passphrase: &str) -> Result<()> {
-        // Derive SHA256(passphrase)
-        let hash = hash(MessageDigest::sha256(), passphrase.as_bytes()).map_err(|e| {
-            Error::InvalidData {
-                message: format!("sha256(passphrase): {e}"),
-            }
-        })?;
-
         let seg = match inner.read_segment(AF_AFFKEY).map_err(Error::Io)? {
             Some(s) => s,
             None => {
@@ -81,53 +76,20 @@ impl CryptoState {
             });
         }
 
-        let mut affkey_enc = [0u8; 32];
-        affkey_enc.copy_from_slice(&seg.data[4..36]);
-        let mut zeros_enc = [0u8; 16];
-        zeros_enc.copy_from_slice(&seg.data[36..52]);
+        // The AFF key and a block of zeros, which tells whether the passphrase is the right one.
+        // Each block is encrypted on its own (ECB) with SHA256(passphrase).
+        let mut plain: [u8; 48] = seg.data[4..52].try_into().expect("len=48");
+        let cipher = Aes256::new(&Sha256::digest(passphrase));
+        let (blocks, _) = Array::slice_as_chunks_mut(&mut plain);
+        cipher.decrypt_blocks(blocks);
 
-        fn aes256_ecb_decrypt_block(key: &[u8], block16: &[u8]) -> Result<[u8; 16]> {
-            let cipher = Cipher::aes_256_ecb();
-            let mut dec =
-                Crypter::new(cipher, Mode::Decrypt, key, None).map_err(|e| Error::InvalidData {
-                    message: format!("aes256-ecb init: {e}"),
-                })?;
-            dec.pad(false);
-
-            let mut out = [0u8; 32];
-            let mut n = dec
-                .update(block16, &mut out)
-                .map_err(|e| Error::InvalidData {
-                    message: format!("aes update: {e}"),
-                })?;
-            n += dec
-                .finalize(&mut out[n..])
-                .map_err(|e| Error::InvalidData {
-                    message: format!("aes finalize: {e}"),
-                })?;
-            if n != 16 {
-                return Err(Error::InvalidData {
-                    message: "aes ecb decrypt produced unexpected length".to_string(),
-                });
-            }
-
-            Ok(out[..16].try_into().expect("len=16"))
-        }
-
-        let block0 = aes256_ecb_decrypt_block(hash.as_ref(), &affkey_enc[0..16])?;
-        let block1 = aes256_ecb_decrypt_block(hash.as_ref(), &affkey_enc[16..32])?;
-        let zeros = aes256_ecb_decrypt_block(hash.as_ref(), &zeros_enc)?;
-
+        let (aes_key, zeros) = plain.split_at(32);
         if zeros.iter().any(|&b| b != 0) {
             return Err(Error::InvalidData {
                 message: "wrong passphrase (zeros check failed)".to_string(),
             });
         }
-
-        let mut aes_key = [0u8; 32];
-        aes_key[0..16].copy_from_slice(&block0);
-        aes_key[16..32].copy_from_slice(&block1);
-        self.aes_key = Some(aes_key);
+        self.aes_key = Some(aes_key.try_into().expect("len=32"));
         Ok(())
     }
 
@@ -138,93 +100,19 @@ impl CryptoState {
     ) -> Result<()> {
         // Port of AFFLIB's `af_get_affkey_using_keyfile` rev-1 only.
         let pem = std::fs::read(private_keyfile)?;
-        let rsa = Rsa::private_key_from_pem(&pem).map_err(|e| Error::InvalidData {
-            message: format!("failed to parse PEM private key: {e}"),
-        })?;
-        let pkey = PKey::from_rsa(rsa).map_err(|e| Error::InvalidData {
-            message: format!("failed to build PKey: {e}"),
-        })?;
+        let key = pem::private_key(&pem)?;
 
+        // An image can be sealed for several recipients, with one segment for each.
         for i in 0..1000u32 {
             let name = format!("affkey_evp{i}");
             let Some(seg) = inner.read_segment(&name).map_err(Error::Io)? else {
                 // AFFLIB treats missing as failure; stop searching.
                 break;
             };
-
-            // Layout:
-            // u32 version (BE) == 1
-            // u32 ek_size (BE)
-            // u32 total_encrypted_bytes (BE)
-            // iv[EVP_MAX_IV_LENGTH==16]
-            // ek[ek_size]
-            // encrypted_affkey[total_encrypted_bytes]
-            if seg.data.len() < 12 + 16 {
-                continue;
+            if let Some(aes_key) = unseal_affkey(&seg.data, &key) {
+                self.aes_key = Some(aes_key);
+                return Ok(());
             }
-            let v = u32::from_be_bytes(seg.data[0..4].try_into().unwrap());
-            if v != 1 {
-                continue;
-            }
-            let ek_size = u32::from_be_bytes(seg.data[4..8].try_into().unwrap()) as usize;
-            let total = u32::from_be_bytes(seg.data[8..12].try_into().unwrap()) as usize;
-            let expected = 12 + 16 + ek_size + total;
-            if seg.data.len() != expected {
-                continue;
-            }
-            let iv = &seg.data[12..12 + 16];
-            let ek = &seg.data[12 + 16..12 + 16 + ek_size];
-            let encrypted = &seg.data[12 + 16 + ek_size..];
-
-            // Use OpenSSL high-level decrypt: EVP_OpenInit/OpenUpdate/OpenFinal.
-            // In Rust bindings we implement the same using `openssl::symm::Crypter` is not suitable here;
-            // use `openssl::pkey` + `openssl::rsa` is not enough. We approximate with `openssl::symm::Crypter`
-            // by decrypting the session key (ek) using RSA, then decrypting encrypted_affkey using AES-256-CBC.
-            //
-            // Note: In AFFLIB, `ek` is produced by EVP_SealInit and encrypted with the cert pubkey. With RSA,
-            // we can recover it with private key decrypt.
-            let rsa = pkey.rsa().map_err(|_| Error::InvalidData {
-                message: "unseal key is not RSA".to_string(),
-            })?;
-            let mut session_key = vec![0u8; 256];
-            let n = rsa
-                .private_decrypt(ek, &mut session_key, openssl::rsa::Padding::PKCS1)
-                .map_err(|e| Error::InvalidData {
-                    message: format!("RSA private_decrypt failed: {e}"),
-                })?;
-            session_key.truncate(n);
-
-            // Decrypt encrypted_affkey with AES-256-CBC using recovered session_key and IV.
-            if session_key.len() != 32 {
-                continue;
-            }
-            let cipher = Cipher::aes_256_cbc();
-            let mut dec =
-                Crypter::new(cipher, Mode::Decrypt, &session_key, Some(iv)).map_err(|e| {
-                    Error::InvalidData {
-                        message: format!("aes-256-cbc init failed: {e}"),
-                    }
-                })?;
-            dec.pad(true);
-            let mut out = vec![0u8; encrypted.len() + cipher.block_size()];
-            let mut count = dec
-                .update(encrypted, &mut out)
-                .map_err(|e| Error::InvalidData {
-                    message: format!("aes update failed: {e}"),
-                })?;
-            count += dec
-                .finalize(&mut out[count..])
-                .map_err(|e| Error::InvalidData {
-                    message: format!("aes finalize failed: {e}"),
-                })?;
-            out.truncate(count);
-            if out.len() < 32 {
-                continue;
-            }
-            let mut aes_key = [0u8; 32];
-            aes_key.copy_from_slice(&out[..32]);
-            self.aes_key = Some(aes_key);
-            return Ok(());
         }
 
         Err(Error::InvalidData {
@@ -233,6 +121,42 @@ impl CryptoState {
     }
 
     // Signature verification lives in `crate::verify`.
+}
+
+/// Opens an `affkey_evp%d` segment, as OpenSSL's `EVP_Open*` functions do for AFFLIB: the RSA key
+/// decrypts a session key, which decrypts the AFF key with AES-256-CBC.
+///
+/// Returns `None` when the segment is malformed or sealed for another key. RSA cannot always tell:
+/// for a wrong key it can return random bytes in place of an error, so the lengths and the padding
+/// have to fit too.
+fn unseal_affkey(segment: &[u8], key: &PrivateKey) -> Option<[u8; 32]> {
+    // Layout:
+    // u32 version (BE) == 1
+    // u32 ek_size (BE)
+    // u32 total_encrypted_bytes (BE)
+    // iv[EVP_MAX_IV_LENGTH==16]
+    // ek[ek_size]
+    // encrypted_affkey[total_encrypted_bytes]
+    fn split_u32(data: &[u8]) -> Option<(u32, &[u8])> {
+        let (value, rest) = data.split_first_chunk()?;
+        Some((u32::from_be_bytes(*value), rest))
+    }
+    let (version, rest) = split_u32(segment)?;
+    let (ek_size, rest) = split_u32(rest)?;
+    let (total, rest) = split_u32(rest)?;
+    let (iv, rest) = rest.split_at_checked(16)?;
+    let (ek, encrypted) = rest.split_at_checked(ek_size as usize)?;
+    if version != 1 || encrypted.len() != total as usize {
+        return None;
+    }
+
+    let session_key = key.decrypt(Pkcs1v15Encrypt, ek).ok()?;
+    cbc::Decryptor::<Aes256>::new_from_slices(&session_key, iv)
+        .ok()?
+        .decrypt_padded_vec::<Pkcs7>(encrypted)
+        .ok()?
+        .try_into()
+        .ok()
 }
 
 /// Crypto wrapper backend.
@@ -310,56 +234,44 @@ impl Backend for CryptoBackend {
         // - otherwise return plain segment.
 
         if self.auto_decrypt
-            && let Some(_key) = self.state.aes_key
+            && let Some(key) = self.state.aes_key
         {
             let enc_name = format!("{name}{}", format::AES256_SUFFIX);
-            if let Some(mut enc) = self.inner.read_segment(&enc_name)? {
-                // Decrypt in-place (CBC with IV derived from segname, padded with zeros).
-                let mut data = enc.data;
-                let mut datalen = data.len();
-                // AFFLIB trims any extra bytes so that datalen is a multiple of 16.
-                let extra = datalen % 16;
-                let pad = (16 - extra) % 16;
-                if extra != 0 && datalen < 16 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "encrypted segment too small",
-                    ));
-                }
-                datalen -= extra;
-                data.truncate(datalen);
-
-                let mut iv = [0u8; 16];
-                let n = name.len().min(16);
-                iv[..n].copy_from_slice(&name.as_bytes()[..n]);
-
-                let cipher = Cipher::aes_256_cbc();
-                let key = self.state.aes_key.expect("checked");
-                let mut dec = Crypter::new(cipher, Mode::Decrypt, &key, Some(&iv))
-                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
-                dec.pad(false);
-                let mut out = vec![0u8; data.len() + 16];
-                let mut count = dec
-                    .update(&data, &mut out)
-                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
-                count += dec
-                    .finalize(&mut out[count..])
-                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
-                out.truncate(count);
-
-                // Remove padding bytes (AFFLIB writes PKCS7-ish pad values into a padded block).
-                if pad > 0 && out.len() >= pad {
-                    out.truncate(out.len() - pad);
-                }
-
-                enc.name = name.to_string();
-                enc.data = out;
-                return Ok(Some(enc));
+            if let Some(mut seg) = self.inner.read_segment(&enc_name)? {
+                decrypt_segment_data(name, &key, &mut seg.data)?;
+                seg.name = name.to_string();
+                return Ok(Some(seg));
             }
         }
 
         self.inner.read_segment(name)
     }
+}
+
+/// Decrypts the data of segment `name` in place: AES-256-CBC with an IV that is the start of the
+/// name, padded with zeros.
+fn decrypt_segment_data(name: &str, key: &[u8; 32], data: &mut Vec<u8>) -> io::Result<()> {
+    // AFFLIB pads the plaintext to whole blocks, and then appends as many bytes as the last block
+    // had before the padding. So the length of the data tells the length of the plaintext.
+    let extra = data.len() % 16;
+    let pad = (16 - extra) % 16;
+    if extra != 0 && data.len() < 16 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "encrypted segment too small",
+        ));
+    }
+    data.truncate(data.len() - extra);
+
+    let mut iv = [0u8; 16];
+    let n = name.len().min(16);
+    iv[..n].copy_from_slice(&name.as_bytes()[..n]);
+
+    cbc::Decryptor::<Aes256>::new(key.into(), &iv.into())
+        .decrypt_padded::<NoPadding>(data)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+    data.truncate(data.len() - pad);
+    Ok(())
 }
 
 impl CryptoBackend {
@@ -450,70 +362,70 @@ mod tests {
         }
     }
 
-    fn aff_encrypt_like_afflib(segname: &str, key: &[u8; 32], plaintext: &[u8]) -> Vec<u8> {
-        // Match `af_update_segf` + `af_aes_decrypt` behavior:
-        // - derive IV from segname
-        // - encrypt plaintext padded to a block boundary (pad bytes are value `pad+extra`)
-        // - append `extra` bytes so ciphertext_len % 16 == plaintext_len % 16
-        let extra = plaintext.len() % 16;
-        let pad = (16 - extra) % 16;
+    /// The ciphertexts come from `openssl enc -aes-256-cbc -nopad`, with the key 32 x 0x11 and
+    /// "hello" and zeros as the IV. The plaintext was padded to a whole block with the byte 16, as
+    /// AFFLIB does, and the zeros at the end are the bytes that AFFLIB appends.
+    const ENCRYPTED: [(&[u8], &[u8]); 4] = [
+        (b"", &[]),
+        (
+            b"hello from aff",
+            &[
+                0xe3, 0x15, 0x04, 0xa9, 0xba, 0x0a, 0x2b, 0xbe, 0x90, 0x01, 0x46, 0x77, 0x12, 0x6a,
+                0x29, 0x5d, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x00,
+            ],
+        ),
+        (
+            b"sixteen bytes !!",
+            &[
+                0x2c, 0x87, 0x9f, 0x75, 0xc5, 0x8d, 0xd8, 0xf9, 0xd6, 0xd6, 0x27, 0xe4, 0xba, 0x4f,
+                0xa5, 0x04,
+            ],
+        ),
+        (
+            b"seventeen bytes !",
+            &[
+                0x2a, 0xae, 0xa0, 0x5a, 0xe9, 0x59, 0x79, 0x03, 0x10, 0xf0, 0x4f, 0x25, 0xf7, 0x82,
+                0x18, 0x94, 0xe7, 0x3e, 0xe9, 0x95, 0x3a, 0x6b, 0x8e, 0xbd, 0xdc, 0x0e, 0x22, 0x6b,
+                0xbc, 0x09, 0x9a, 0xad, 0x00,
+            ],
+        ),
+    ];
 
-        let mut padded = Vec::with_capacity(plaintext.len() + pad);
-        padded.extend_from_slice(plaintext);
-        padded.extend(std::iter::repeat_n((pad + extra) as u8, pad));
-
-        let mut iv = [0u8; 16];
-        let n = segname.len().min(16);
-        iv[..n].copy_from_slice(&segname.as_bytes()[..n]);
-
-        let cipher = Cipher::aes_256_cbc();
-        let mut enc = Crypter::new(cipher, Mode::Encrypt, key, Some(&iv)).unwrap();
-        enc.pad(false);
-
-        let mut out = vec![0u8; padded.len() + 16];
-        let mut count = enc.update(&padded, &mut out).unwrap();
-        count += enc.finalize(&mut out[count..]).unwrap();
-        out.truncate(count);
-
-        if extra != 0 {
-            out.extend(std::iter::repeat_n(0u8, extra));
-        }
-        out
+    fn read_encrypted_hello(data: &[u8]) -> io::Result<Option<Segment>> {
+        let name = format!("hello{}", format::AES256_SUFFIX);
+        let segment = Segment {
+            name: name.clone(),
+            arg: 0,
+            data: data.to_vec(),
+        };
+        let crypto = CryptoBackend {
+            inner: Arc::new(MemBackend {
+                kind: ContainerKind::Aff1,
+                page_size: 4096,
+                segments: HashMap::from([(name, segment)]),
+            }),
+            state: CryptoState {
+                aes_key: Some([0x11; 32]),
+            },
+            auto_decrypt: true,
+            cache: new_page_cache(2),
+        };
+        crypto.read_segment("hello")
     }
 
     #[test]
     fn test_auto_decrypt_aes256_segment_trims_extra_and_padding() {
-        let segname = "hello";
-        let plaintext = b"hello from aff"; // len=14 => extra=14, pad=2
+        for (plaintext, encrypted) in ENCRYPTED {
+            let seg = read_encrypted_hello(encrypted).unwrap().unwrap();
+            assert_eq!(seg.name, "hello");
+            assert_eq!(seg.data, plaintext);
+        }
+    }
 
-        let key = [0x11u8; 32];
-        let enc = aff_encrypt_like_afflib(segname, &key, plaintext);
-
-        let mut segments = HashMap::new();
-        segments.insert(
-            format!("{segname}{}", format::AES256_SUFFIX),
-            Segment {
-                name: format!("{segname}{}", format::AES256_SUFFIX),
-                arg: 0,
-                data: enc,
-            },
-        );
-
-        let inner = Arc::new(MemBackend {
-            kind: ContainerKind::Aff1,
-            page_size: 4096,
-            segments,
-        });
-
-        let crypto = CryptoBackend {
-            inner,
-            state: CryptoState { aes_key: Some(key) },
-            auto_decrypt: true,
-            cache: new_page_cache(2),
-        };
-
-        let seg = crypto.read_segment(segname).unwrap().unwrap();
-        assert_eq!(seg.name, segname);
-        assert_eq!(seg.data, plaintext);
+    #[test]
+    fn test_auto_decrypt_refuses_less_than_a_block() {
+        let error = read_encrypted_hello(&[0; 15]).unwrap_err();
+        assert_eq!(error.to_string(), "encrypted segment too small");
     }
 }
