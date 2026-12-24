@@ -90,6 +90,7 @@ Run `git lfs pull` once in each checkout before you test `crates/`. `.gitattribu
 - To run the tests as CI does, set `NTFS_TESTDATA_REQUIRED=1` and fetch the two AFFLIBv3 fixtures with the `curl` commands in the workflow. Without that variable, a test in `crates/` whose fixture is missing is skipped without a word.
 - When you change dependencies or use a newer language or library feature: `cargo +1.90 check --workspace --exclude ntfs-explorer-gui --all-targets`. 1.90 is the minimum supported Rust version.
 - When you change `CHANGELOG.md` or `version` in `Cargo.toml`: `scripts/release-notes.sh <version in Cargo.toml>`. CI fails a pull request when the current version has no notes in `CHANGELOG.md`.
+- When you add or move a test that runs `mft_dump`: `cargo test --no-default-features --target-dir target/no-default-features`, which is a step of the Linux job. Without the `mft_dump` feature Cargo does not build the tool, so a test file that runs it needs a `[[test]]` entry with `required-features` in `Cargo.toml`. The folder of its own matters: in `target`, such a test finds the tool that an earlier build left there.
 - When you change `crates/ntfs-explorer-gui`: `cargo clippy -p ntfs-explorer-gui --all-targets -- -D warnings` and `cargo test -p ntfs-explorer-gui`. They need the webview packages that the `gui` job installs.
 - When you change a parsing hot path: `cargo bench --bench benchmark`, before and after.
 
