@@ -1,9 +1,10 @@
 //! Reads the private keys and certificates out of a PKCS#12 file (RFC 7292).
 //!
-//! The ciphers, digests and key derivations come from other crates, and `der` reads the ASN.1. The
-//! structure of the file is read here, field by field, because the types of the `pkcs12` and `cms`
-//! crates refuse BER, which Firefox (NSS) writes: they lose track of an octet string that is stored
-//! in pieces. `der` itself reads that form.
+//! The ciphers, digests and PBKDF2 come from other crates, and `der` reads the ASN.1. The structure
+//! of the file is read here, field by field, because the types of the `pkcs12` and `cms` crates
+//! refuse BER, which Firefox (NSS) writes: they lose track of an octet string that is stored in
+//! pieces. `der` itself reads that form. Without those types, [`derive_key`] would be the only use of
+//! `pkcs12`, which brings `cms` and `x509-cert`, so it is here too.
 
 use aes::{Aes128, Aes192, Aes256};
 use cbc::cipher::block_padding::Pkcs7;
@@ -11,12 +12,11 @@ use cbc::cipher::{BlockCipherDecrypt, BlockModeDecrypt, KeyInit, KeyIvInit};
 use der::asn1::{ContextSpecific, ObjectIdentifier, OctetString};
 use der::{Decode, EncodingRules, ErrorKind, Header, Reader, SliceReader, Tag, TagNumber};
 use des::{TdesEde2, TdesEde3};
+use hmac::digest::Digest;
 use hmac::digest::block_api::BlockSizeUser;
-use hmac::digest::{Digest, FixedOutputReset};
 use hmac::{EagerHash, Hmac, Mac as _};
 use log::debug;
 use pbkdf2::pbkdf2_hmac;
-use pkcs12::kdf::{Pkcs12KeyType, derive_key};
 use rc2::Rc2;
 use sha1::Sha1;
 use sha2::{Sha224, Sha256, Sha384, Sha512};
@@ -187,6 +187,60 @@ impl<'a> Decode<'a> for Element<'a> {
     }
 }
 
+/// What a derived key is for. The number goes into the derivation.
+#[derive(Clone, Copy)]
+enum Purpose {
+    Encryption = 1,
+    Iv = 2,
+    Mac = 3,
+}
+
+/// Derives `len` bytes from a password with the key derivation of RFC 7292 Appendix B.2, which names
+/// the variables in the comments.
+fn derive_key<D: Digest + BlockSizeUser>(
+    password: &[u8],
+    salt: &[u8],
+    purpose: Purpose,
+    iterations: u32,
+    len: usize,
+) -> Vec<u8> {
+    let block_len = D::block_size();
+    // I: the salt and then the password, each repeated to fill whole blocks.
+    let mut input = Vec::new();
+    for part in [salt, password] {
+        let filled = part.len().next_multiple_of(block_len);
+        input.extend(part.iter().cycle().take(filled));
+    }
+
+    let mut key = Vec::new();
+    loop {
+        // A_i: the digest of D || I, digested again for each further iteration.
+        let mut digest = D::new()
+            .chain_update(vec![purpose as u8; block_len])
+            .chain_update(&input)
+            .finalize();
+        for _ in 1..iterations {
+            digest = D::digest(&digest);
+        }
+        key.extend_from_slice(&digest);
+        if key.len() >= len {
+            key.truncate(len);
+            return key;
+        }
+
+        // Each block I_j becomes I_j + B + 1, as big-endian numbers that wrap. B is A_i repeated to
+        // fill a block.
+        for block in input.chunks_exact_mut(block_len) {
+            let mut carry = 1;
+            for (at, byte) in block.iter_mut().enumerate().rev() {
+                let sum = u16::from(*byte) + u16::from(digest[at % digest.len()]) + carry;
+                *byte = sum as u8;
+                carry = sum >> 8;
+            }
+        }
+    }
+}
+
 fn ber(bytes: &[u8]) -> der::Result<SliceReader<'_>> {
     SliceReader::new_with_encoding_rules(bytes, EncodingRules::Ber)
 }
@@ -304,20 +358,20 @@ impl MacData {
     }
 
     /// Whether `password` gives the MAC of `content`.
-    fn verify<D>(&self, password: &[u8], iterations: i32, content: &[u8]) -> Result<bool>
+    fn verify<D>(&self, password: &[u8], iterations: u32, content: &[u8]) -> bool
     where
-        D: Digest + EagerHash + FixedOutputReset + BlockSizeUser,
+        D: Digest + EagerHash + BlockSizeUser,
     {
         let key = derive_key::<D>(
             password,
             self.salt.as_bytes(),
-            Pkcs12KeyType::Mac,
+            Purpose::Mac,
             iterations,
             <D as Digest>::output_size(),
-        )?;
+        );
         let mut mac = Hmac::<D>::new_from_slice(&key).expect("HMAC takes a key of any length");
         mac.update(content);
-        Ok(mac.verify_slice(self.digest.as_bytes()).is_ok())
+        mac.verify_slice(self.digest.as_bytes()).is_ok()
     }
 }
 
@@ -332,7 +386,7 @@ struct PfxReader<'p> {
 
 impl PfxReader<'_> {
     /// Checks an iteration count from the file before anything runs with it.
-    fn iterations(&mut self, count: u64) -> Result<i32> {
+    fn iterations(&mut self, count: u64) -> Result<u32> {
         if count == 0 {
             return Err(Pkcs12Error::Invalid("an iteration count is zero"));
         }
@@ -343,7 +397,7 @@ impl PfxReader<'_> {
         if self.total_iterations > MAX_TOTAL_ITERATIONS {
             return Err(Pkcs12Error::TooManyTotalIterations);
         }
-        Ok(i32::try_from(count).expect("MAX_ITERATIONS fits in an i32"))
+        Ok(u32::try_from(count).expect("MAX_ITERATIONS fits in a u32"))
     }
 
     /// Checks the password against the file's MAC.
@@ -365,10 +419,10 @@ impl PfxReader<'_> {
             }
         };
         let iterations = self.iterations(mac.iterations)?;
-        if verify(mac, &self.password_utf16, iterations, content)? {
+        if verify(mac, &self.password_utf16, iterations, content) {
             return Ok(());
         }
-        if self.password_utf8.is_empty() && verify(mac, &[], iterations, content)? {
+        if self.password_utf8.is_empty() && verify(mac, &[], iterations, content) {
             self.password_utf16.clear();
             return Ok(());
         }
@@ -455,17 +509,17 @@ impl PfxReader<'_> {
             .parameters()?
             .sequence(|r| Ok::<_, der::Error>((r.decode::<OctetString>()?, r.decode()?)))?;
         let iterations = self.iterations(iterations)?;
-        let derive = |key_type, len| {
+        let derive = |purpose, len| {
             derive_key::<Sha1>(
                 &self.password_utf16,
                 salt.as_bytes(),
-                key_type,
+                purpose,
                 iterations,
                 len,
             )
         };
-        let key = derive(Pkcs12KeyType::EncryptionKey, key_len)?;
-        let iv = derive(Pkcs12KeyType::Iv, C::block_size())?;
+        let key = derive(Purpose::Encryption, key_len);
+        let iv = derive(Purpose::Iv, C::block_size());
         decrypt_cbc::<C>(&key, &iv, data)
     }
 
@@ -535,7 +589,7 @@ impl PfxReader<'_> {
         derive(
             self.password_utf8.as_bytes(),
             salt.as_bytes(),
-            iterations.unsigned_abs(),
+            iterations,
             &mut key,
         );
         decrypt(&key, iv.as_bytes(), data)
