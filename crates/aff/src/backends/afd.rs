@@ -77,11 +77,14 @@ impl AfdImage {
             image_size = image_size.max(f.len());
         }
 
-        // Build a page -> file mapping (first file wins).
+        // Build a page -> file mapping: the first file that stores the page plain, or else the
+        // first that stores it encrypted, which `Aff1Image::read_page_into` refuses.
         let mut page_map: HashMap<u64, usize> = HashMap::new();
-        for (file_idx, f) in files.iter().enumerate() {
-            for page in f.page_indices() {
-                page_map.entry(page).or_insert(file_idx);
+        for encrypted in [false, true] {
+            for (file_idx, f) in files.iter().enumerate() {
+                for page in f.page_indices(encrypted) {
+                    page_map.entry(page).or_insert(file_idx);
+                }
             }
         }
 
@@ -166,6 +169,15 @@ impl Backend for AfdImage {
             }
         }
         Ok(None)
+    }
+
+    fn has_segment(&self, name: &str) -> io::Result<bool> {
+        for f in &self.files {
+            if f.has_segment(name)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 }
 

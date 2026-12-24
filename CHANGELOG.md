@@ -62,6 +62,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `aff-cat`, `aff-info` and `aff-verify` open an image that is sealed for several recipients with the
   key of any of them, also when the keys differ in size, and accept an `--unseal-keyfile` of more
   than 2048 bits, which made them panic.
+- An encrypted AFF image that is opened without its passphrase or key no longer reads as zeros:
+  a read of an encrypted page is an error that says why. `aff-cat` printed the zeros and exited
+  with 0. `aff-verify` reports a signature that it cannot check without the key as
+  `NotDecrypted`, where it said `MissingCertificate`, `MissingSegment` or `Bad`. A build of the
+  `aff` crate without its `crypto` feature read the encrypted bytes as content and ignored a
+  passphrase or a key file. It now refuses both.
 - EWF reads past `u64::MAX` return `UnexpectedEof`. EWF readers reject oversized stored
   chunks before allocating buffers for them and avoid wrapping the limit for large sectors.
 - The `ntfs` crate reads fragmented `$MFT` data across extension records. If later

@@ -169,7 +169,13 @@ impl AffImage {
         }
         #[cfg(not(feature = "crypto"))]
         {
-            let _ = opts;
+            if opts.passphrase.is_some() || opts.unseal_keyfile.is_some() {
+                return Err(crate::Error::Unsupported {
+                    what: "a passphrase or an unseal key file needs the `crypto` feature, \
+                           which this build of `aff` does not have"
+                        .to_string(),
+                });
+            }
             Ok(Self { inner: data })
         }
     }
@@ -218,7 +224,7 @@ impl AffImage {
     /// # Ok::<(), aff::Error>(())
     /// ```
     pub fn has_segment(&self, name: &str) -> std::io::Result<bool> {
-        Ok(self.inner.read_segment(name)?.is_some())
+        self.inner.has_segment(name)
     }
 
     /// Lists segment names present in this container.

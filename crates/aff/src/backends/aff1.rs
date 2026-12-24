@@ -21,7 +21,8 @@ use std::sync::Arc;
 
 use super::backend::{Backend, ContainerKind, Segment};
 use super::page::{
-    PageCache, copy_page_bytes, decode_compressed_page, decoded_len_of_compressed_page,
+    EncryptedPage, PageCache, copy_page_bytes, decode_compressed_page,
+    decoded_len_of_compressed_page,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -166,15 +167,21 @@ impl Aff1Image {
 
             // Page segments: `page<N>` (new) or `seg<N>` (deprecated).
             if let Some(page_index) = parse_page_number(logical_name) {
-                pages.insert(
-                    page_index,
-                    PageEntry {
-                        data_offset,
-                        data_len,
-                        flags: arg,
-                        is_aes256,
-                    },
-                );
+                // A file can store a page twice, plain and encrypted. The plain one stays in this
+                // table: `read_page_into` can read no other. The size of the image, when the file
+                // does not give it, comes from this table too.
+                let plain_is_known = pages.get(&page_index).is_some_and(|page| !page.is_aes256);
+                if !(is_aes256 && plain_is_known) {
+                    pages.insert(
+                        page_index,
+                        PageEntry {
+                            data_offset,
+                            data_len,
+                            flags: arg,
+                            is_aes256,
+                        },
+                    );
+                }
             }
         }
 
@@ -275,12 +282,20 @@ impl Aff1Image {
         })
     }
 
-    pub(crate) fn page_indices(&self) -> impl Iterator<Item = u64> + '_ {
-        self.pages.keys().copied()
+    /// The pages that this file stores encrypted only, or the ones that it stores plain.
+    pub(crate) fn page_indices(&self, encrypted: bool) -> impl Iterator<Item = u64> + '_ {
+        self.pages
+            .iter()
+            .filter(move |(_, page)| page.is_aes256 == encrypted)
+            .map(|(&index, _)| index)
     }
 
     /// Copies `buf.len()` bytes of page `page_index` into `buf`, starting `within` bytes into
     /// the page. A page that is not stored reads as zeros.
+    ///
+    /// A page that is stored encrypted is an error. The crypto layer does not come here: it
+    /// reads the segments and decrypts them. So this is a read without that layer, which only a
+    /// build without the `crypto` feature makes.
     ///
     /// Stored bytes are copied straight from the file. Only ZLIB and LZMA pages are decoded,
     /// and the decoded page is cached and shared, never copied as a whole.
@@ -294,6 +309,12 @@ impl Aff1Image {
             buf.fill(0);
             return Ok(());
         };
+        if entry.is_aes256 {
+            return Err(EncryptedPage::error(
+                page_index,
+                "this build of `aff` has no `crypto` feature to decrypt it",
+            ));
+        }
 
         let seg = self
             .data
@@ -387,6 +408,10 @@ impl Backend for Aff1Image {
             arg: ent.arg,
             data: data.to_vec(),
         }))
+    }
+
+    fn has_segment(&self, name: &str) -> io::Result<bool> {
+        Ok(self.segments.contains_key(name))
     }
 }
 

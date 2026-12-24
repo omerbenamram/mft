@@ -89,10 +89,7 @@ impl Backend for AfmImage {
         }
 
         // If the caller asks for `page<N>`, read it from the split-raw payload.
-        if let Some(page_index) = name
-            .strip_prefix("page")
-            .and_then(|r| r.parse::<u64>().ok())
-        {
+        if let Some(page_index) = page_of(name) {
             let data = self.read_page_segment(page_index)?;
             return Ok(Some(Segment {
                 name: name.to_string(),
@@ -103,6 +100,15 @@ impl Backend for AfmImage {
 
         Ok(None)
     }
+
+    fn has_segment(&self, name: &str) -> io::Result<bool> {
+        Ok(self.meta.has_segment(name)? || page_of(name).is_some())
+    }
+}
+
+/// The page that the segment name `page<N>` stands for. The raw payload holds every page.
+fn page_of(name: &str) -> Option<u64> {
+    name.strip_prefix("page")?.parse().ok()
 }
 
 fn read_raw_extension(meta: &Aff1Image) -> Result<String> {

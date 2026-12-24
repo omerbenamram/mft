@@ -1,6 +1,6 @@
 use crate::backends::AffOpenOptions;
 use crate::backends::backend::Backend;
-use crate::backends::page::{PageCache, copy_page_bytes, decode_compressed_page};
+use crate::backends::page::{EncryptedPage, PageCache, copy_page_bytes, decode_compressed_page};
 use crate::crypto::pem;
 use crate::format;
 use crate::format::AF_AFFKEY;
@@ -233,9 +233,7 @@ impl Backend for CryptoBackend {
         // - if auto_decrypt and key present: try "<name>/aes256" first; if found, decrypt and return as `name`.
         // - otherwise return plain segment.
 
-        if self.auto_decrypt
-            && let Some(key) = self.state.aes_key
-        {
+        if let Some(key) = self.decryption_key() {
             let enc_name = format!("{name}{}", format::AES256_SUFFIX);
             if let Some(mut seg) = self.inner.read_segment(&enc_name)? {
                 decrypt_segment_data(name, &key, &mut seg.data)?;
@@ -245,6 +243,17 @@ impl Backend for CryptoBackend {
         }
 
         self.inner.read_segment(name)
+    }
+
+    fn has_segment(&self, name: &str) -> io::Result<bool> {
+        // As in `read_segment`, an encrypted segment that this image decrypts has the plain name.
+        if self.decryption_key().is_some() {
+            let enc_name = format!("{name}{}", format::AES256_SUFFIX);
+            if self.inner.has_segment(&enc_name)? {
+                return Ok(true);
+            }
+        }
+        self.inner.has_segment(name)
     }
 }
 
@@ -275,6 +284,12 @@ fn decrypt_segment_data(name: &str, key: &[u8; 32], data: &mut Vec<u8>) -> io::R
 }
 
 impl CryptoBackend {
+    /// The key that this image decrypts segments with, or `None` when it leaves them as they
+    /// are: it has no key, or `auto_decrypt` is off.
+    fn decryption_key(&self) -> Option<[u8; 32]> {
+        self.state.aes_key.filter(|_| self.auto_decrypt)
+    }
+
     /// Returns the decoded bytes of page `page_index`: what its (possibly decrypted) segment
     /// holds, at most one page; the rest of the page is zeros. Returns `None` for a page the
     /// container does not store, which is all zeros.
@@ -294,17 +309,33 @@ impl CryptoBackend {
     }
 
     /// Decodes page `page_index`, or returns `None` when the container does not store it.
+    ///
+    /// A page that is stored encrypted and that this image does not decrypt is an error.
     fn decode_page(&self, page_index: u64) -> io::Result<Option<Vec<u8>>> {
         let page_size = self.page_size();
 
         // AFFLIB supports both `page<N>` and the deprecated `seg<N>` nomenclature.
-        let mut name = format!("page{page_index}");
-        let mut seg = self.read_segment(&name)?;
+        let names = [format!("page{page_index}"), format!("seg{page_index}")];
+        let mut seg = self.read_segment(&names[0])?;
         if seg.is_none() {
-            name = format!("seg{page_index}");
-            seg = self.read_segment(&name)?;
+            seg = self.read_segment(&names[1])?;
         }
         let Some(seg) = seg else {
+            // `read_segment` found no plain page and none that it decrypts. A page that the
+            // container stores encrypted is then not a page of zeros. This asks the container,
+            // and does not conclude it from the key, so that it holds whatever `read_segment`
+            // decides.
+            for name in &names {
+                let enc_name = format!("{name}{}", format::AES256_SUFFIX);
+                if self.inner.has_segment(&enc_name)? {
+                    let why = if self.state.aes_key.is_none() {
+                        "the image was opened without its passphrase or an unseal key file"
+                    } else {
+                        "`auto_decrypt` is off"
+                    };
+                    return Err(EncryptedPage::error(page_index, why));
+                }
+            }
             return Ok(None);
         };
 
@@ -359,6 +390,10 @@ mod tests {
 
         fn read_segment(&self, name: &str) -> io::Result<Option<Segment>> {
             Ok(self.segments.get(name).cloned())
+        }
+
+        fn has_segment(&self, name: &str) -> io::Result<bool> {
+            Ok(self.segments.contains_key(name))
         }
     }
 

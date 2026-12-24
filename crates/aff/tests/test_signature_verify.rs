@@ -5,7 +5,7 @@
 
 #![cfg(feature = "crypto")]
 
-use aff::format::{AF_SIGNATURE_MODE1, SIGN256_CERT};
+use aff::format::{AF_SIGNATURE_MODE0, AF_SIGNATURE_MODE1, SIGN256_CERT};
 use aff::{AffOpenOptions, SignatureStatus, Verifier};
 
 mod common;
@@ -73,6 +73,48 @@ fn a_mode1_signature_covers_a_partial_page() {
         common::damage(&mut image, b"ABCDEFGH");
         assert_eq!(verify(&image, segment), Ok(SignatureStatus::Bad));
     }
+}
+
+/// Without the key there is nothing to check a signature against when the image stores the page,
+/// the segment or the certificate encrypted. That is a status of its own, and the other
+/// signatures are still checked.
+#[test]
+fn what_is_stored_encrypted_and_not_decrypted_has_a_status_of_its_own() {
+    let certificate = common::aff_fixture("recipient-2048.crt");
+    let hello = common::aff_fixture("hello-2048.sig");
+    let page0 = common::aff_fixture("page0-2048.sig");
+    let statuses = |segments: &[(&str, &[u8], u32)]| {
+        let file = common::temp_file(&common::aff1(segments));
+        let image = AffOpenOptions::new().open(file.path()).unwrap();
+        Verifier::new(&image).verify_all().unwrap()
+    };
+
+    assert_eq!(
+        statuses(&[
+            (SIGN256_CERT, &certificate, 0),
+            ("hello", b"world", 123),
+            ("hello/sha256", &hello, AF_SIGNATURE_MODE0),
+            ("page0/aes256", &[0xAB; 16], 0),
+            ("page0/sha256", &page0, AF_SIGNATURE_MODE1),
+            ("secret/aes256", &[0xAB; 16], 0),
+            ("secret/sha256", &hello, AF_SIGNATURE_MODE0),
+        ]),
+        [
+            ("hello".to_string(), SignatureStatus::Good),
+            ("page0".to_string(), SignatureStatus::NotDecrypted),
+            ("secret".to_string(), SignatureStatus::NotDecrypted),
+        ]
+    );
+
+    // AFFLIB encrypts the certificate of an encrypted image too.
+    assert_eq!(
+        statuses(&[
+            ("cert-sha256/aes256", &[0xAB; 16], 0),
+            ("hello", b"world", 123),
+            ("hello/sha256", &hello, AF_SIGNATURE_MODE0),
+        ]),
+        [("hello".to_string(), SignatureStatus::NotDecrypted)]
+    );
 }
 
 #[test]
