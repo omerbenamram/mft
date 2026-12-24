@@ -36,7 +36,6 @@ use crate::util::{adler32_rfc1950, read_exact_at, read_file_range};
 use crate::{Error, Result};
 use flate2::{Compression, write::ZlibEncoder};
 use md5::{Digest as _, Md5};
-use rand::Rng as _;
 use sha1::Sha1;
 use std::fs::File;
 use std::io::{self, Seek, SeekFrom, Write as _};
@@ -632,7 +631,7 @@ impl EwfWriter {
         if let Some(id) = opts.set_identifier {
             set_identifier = id;
         } else {
-            rand::rng().fill_bytes(&mut set_identifier);
+            getrandom::fill(&mut set_identifier).map_err(io::Error::from)?;
         }
 
         let mut w = Self {
@@ -1798,7 +1797,7 @@ impl Ewf2Writer {
         if let Some(id) = opts.set_identifier {
             set_identifier = id;
         } else {
-            rand::rng().fill_bytes(&mut set_identifier);
+            getrandom::fill(&mut set_identifier).map_err(io::Error::from)?;
         }
 
         let mut w = Self {

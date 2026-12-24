@@ -30,6 +30,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `RecordsStream::missing_clusters`. `end_vcn` marks the end of the last known extent.
 
 ### Changed
+- The `mft` library no longer depends on `itertools` and `rand`, and `mft_dump` no longer on
+  `simplelog`, which brought the `time` crate. A clean build of the default features compiles 62
+  crates in place of 82. In the `mft_dump` logs, debug and trace lines (`-vv`, `-vvv`) no longer show
+  the thread's number, which was always `(1)`. `evtx-recover -v` no longer colors the log level.
 - The `ewf` crate decodes E01, S01 and Ex01 chunks in parallel for long reads and
   `EwfReader::verify`. Callers share a limited number of helper threads. Each caller can
   also decode on its own. The reader shares decoded bytes with its cache and starts
