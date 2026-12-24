@@ -212,6 +212,9 @@ decompression).
 - [x] Derive AES-256 key from `affkey_aes256` using passphrase (`SHA256(passphrase)`)
   - [x] Accept legacy AFFLIB packing bug sizes (52/56 bytes)
 - [x] Unseal `affkey_evp%d` using an RSA PEM private key (rev-1 only)
+  - [x] Several recipients: a segment that the key does not open is skipped, up to the first missing number
+  - [x] Keys of 384 to 16384 bits, in PKCS#1 or PKCS#8, with other text or certificates in the same file
+  - [ ] Encrypted private keys — refused with an error (AFFLIB asks for the passphrase on the terminal)
 - [x] AES-256-CBC decrypt semantics incl. AFFLIB “extra bytes” + padding trimming
 - [ ] Auto-encrypt on write (`AF_OPTION_AUTO_ENCRYPT` / `af_update_segf`) — not implemented (read-only)
 - [ ] Passphrase establish/change APIs (`af_establish_aes_passphrase`, `af_change_aes_passphrase`, …)
@@ -221,6 +224,7 @@ decompression).
 - [x] Verify `*/sha256` signature segments (feature `crypto`, default)
   - [x] MODE0: `(segname + NUL + arg_be + segment_data)`
   - [x] MODE1: `(segname + NUL + 0 + uncompressed page bytes)` (no implicit zero-padding)
+  - [ ] Signing certificates whose key is not RSA — refused with an error
 - [ ] Write signatures (`af_set_sign_files`, `af_sign_seg*`, `af_sign_all_unsigned_segments`)
 - [ ] Chain-of-custody / BOM segments (`affbom%d`) generation/verification
 

@@ -26,3 +26,21 @@ fn test_decrypt_afflib_encrypted_fixture_matches_raw() {
         .expect("read decrypted bytes");
     assert_eq!(out, raw, "decrypted content mismatch");
 }
+
+#[cfg(feature = "crypto")]
+#[test]
+fn test_wrong_passphrase_is_an_error() {
+    let open = |passphrase: &str| {
+        let mut opts = AffOpenOptions::new();
+        opts.passphrase = Some(passphrase.to_string());
+        opts.open(common::aff_fixture_path("sealed.bin"))
+    };
+
+    let img = open("password").unwrap();
+    let mut out = vec![0u8; img.len() as usize];
+    img.read_exact_at(0, &mut out).unwrap();
+    assert_eq!(out, common::aff_fixture("content.raw"));
+
+    let error = open("Password").unwrap_err();
+    assert!(error.to_string().contains("wrong passphrase"), "{error}");
+}

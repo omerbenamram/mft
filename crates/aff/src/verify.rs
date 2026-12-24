@@ -115,9 +115,7 @@ impl<'a> Verifier<'a> {
 
         #[cfg(feature = "crypto")]
         {
-            use openssl::hash::MessageDigest;
-            use openssl::sign::Verifier as OpenSslVerifier;
-            use openssl::x509::X509;
+            use sha2::{Digest as _, Sha256};
 
             let sigseg = format!("{segname}{}", crate::format::SIG256_SUFFIX);
 
@@ -136,32 +134,7 @@ impl<'a> Verifier<'a> {
                 return Ok(SignatureStatus::MissingCertificate);
             };
 
-            let cert = X509::from_pem(&certseg.data).map_err(|e| Error::InvalidData {
-                message: format!("failed to parse cert-sha256 PEM: {e}"),
-            })?;
-            let pubkey = cert.public_key().map_err(|e| Error::InvalidData {
-                message: format!("failed to extract public key: {e}"),
-            })?;
-
-            let mut verifier =
-                OpenSslVerifier::new(MessageDigest::sha256(), &pubkey).map_err(|e| {
-                    Error::InvalidData {
-                        message: format!("OpenSSL verifier init failed: {e}"),
-                    }
-                })?;
-
-            // AFFLIB signs/verifies with:
-            // - segname including a terminating NUL byte
-            // - arg in network byte order
-            // - segment bytes
-            verifier
-                .update(segname.as_bytes())
-                .map_err(|e| Error::InvalidData {
-                    message: format!("verifier update(segname) failed: {e}"),
-                })?;
-            verifier.update(&[0]).map_err(|e| Error::InvalidData {
-                message: format!("verifier update(NUL) failed: {e}"),
-            })?;
+            let public_key = crate::crypto::pem::certificate_public_key(&certseg.data)?;
 
             let (arg_net, bytes) = if sigmode == crate::format::AF_SIGNATURE_MODE1 {
                 // Mode1: arg=0 and uncompressed page bytes for page segments.
@@ -199,16 +172,22 @@ impl<'a> Verifier<'a> {
                 (seg.arg.to_be_bytes(), seg.data)
             };
 
-            verifier.update(&arg_net).map_err(|e| Error::InvalidData {
-                message: format!("verifier update(arg) failed: {e}"),
-            })?;
-            verifier.update(&bytes).map_err(|e| Error::InvalidData {
-                message: format!("verifier update(data) failed: {e}"),
-            })?;
+            // AFFLIB signs/verifies with:
+            // - segname including a terminating NUL byte
+            // - arg in network byte order
+            // - segment bytes
+            let digest = Sha256::new()
+                .chain_update(segname)
+                .chain_update([0])
+                .chain_update(arg_net)
+                .chain_update(&bytes)
+                .finalize();
 
-            let ok = verifier.verify(&sig.data).map_err(|e| Error::InvalidData {
-                message: format!("signature verify failed: {e}"),
-            })?;
+            // The only reason to fail is that the signature is not one of this key and digest: it
+            // can have any length and content.
+            let ok = public_key
+                .pkcs1v15_verify_prehash::<Sha256>(&digest, &sig.data)
+                .is_ok();
 
             Ok(if ok {
                 SignatureStatus::Good

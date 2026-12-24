@@ -15,7 +15,12 @@ lru = "0.19.0"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 
 # Optional: decrypt `/aes256` segments + verify `/sha256` signatures (AFFLIB semantics).
-openssl = { version = "0.10", features = ["vendored"], optional = true }
+aes = { version = "0.9", optional = true }
+base64ct = { version = "1.8", features = ["alloc"], optional = true }
+cbc = { version = "0.2", features = ["alloc"], optional = true }
+rsa = { version = "0.10", default-features = false, features = ["pkcs1v15"], optional = true }
+rsa-keys = { path = "../rsa-keys", optional = true }
+sha2 = { version = "0.11", optional = true }
 
 # Optional: LZMA page decompression (AFFLIB uses LZMA-Alone framing).
 lzma-rs = { version = "0.3", optional = true }
@@ -34,7 +39,7 @@ default = ["cli", "crypto", "lzma"]
 
 # The command-line tools.
 cli = ["dep:clap", "dep:anyhow"]
-crypto = ["dep:openssl"]
+crypto = ["dep:aes", "dep:base64ct", "dep:cbc", "dep:rsa", "dep:rsa-keys", "dep:sha2"]
 lzma = ["dep:lzma-rs"]
 
 [[bin]]

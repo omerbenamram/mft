@@ -18,7 +18,8 @@ pub struct AffOpenOptions {
     /// Optional passphrase for decrypting `affkey_aes256` + `/aes256` segments.
     pub passphrase: Option<String>,
 
-    /// Optional PEM private key path used to unseal `affkey_evp%d` segments.
+    /// Optional path of a PEM file with an unencrypted RSA private key, used to unseal
+    /// `affkey_evp%d` segments. The file can hold certificates and other text too.
     pub unseal_keyfile: Option<std::path::PathBuf>,
 
     /// If true, enable auto-decryption of `/aes256` segments (when a key is available).

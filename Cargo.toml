@@ -18,6 +18,7 @@ include = ["/src/", "/samples/", "/README.md", "/CHANGELOG.md", "/LICENSE-*"]
 members = [
     ".",
     "crates/forensic-image",
+    "crates/rsa-keys",
     "crates/aff",
     "crates/ewf",
     "crates/vmdk",

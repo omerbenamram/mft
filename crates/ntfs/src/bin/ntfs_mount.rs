@@ -69,10 +69,11 @@ fn run() -> Result<()> {
 
     let keys = if let Some(pfx_path) = cli.pfx.as_ref() {
         let pfx = std::fs::read(pfx_path)?;
-        Some(EfsRsaKeyBag::from_pkcs12_der(
-            &pfx,
-            cli.pfx_password.as_deref(),
-        )?)
+        let keys = EfsRsaKeyBag::from_pkcs12_der(&pfx, cli.pfx_password.as_deref())?;
+        for reason in keys.skipped() {
+            eprintln!("warning: {}: skipped {reason}", pfx_path.display());
+        }
+        Some(keys)
     } else {
         None
     };

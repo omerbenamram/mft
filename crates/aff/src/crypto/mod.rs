@@ -9,6 +9,7 @@
 //!
 //! The implementation is modeled after AFFLIBv3 (`lib/crypto.cpp` + `lib/afflib.cpp`).
 
+pub(crate) mod pem;
 mod wrapper;
 
 pub(crate) use wrapper::wrap_backend;

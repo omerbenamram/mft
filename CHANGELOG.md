@@ -38,15 +38,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   which was always `(1)`. `evtx-recover -v` no longer colors the log level.
 - The tools of the workspace's `ewf` crate (`ewfinfo`) and `aff` crate (`aff-cat`, `aff-info`,
   `aff-verify`) are behind a new default feature of each, `cli`. `disk-image` turns both off, so a
-  build of `ntfs` or `evtx-recover` alone no longer compiles their command-line crates: the dependency tree
-  of `ntfs` goes from 173 crates to 88. A build of the whole workspace still compiles them.
+  build of `ntfs` or `evtx-recover` alone no longer compiles their command-line crates. A build of
+  the whole workspace still compiles them.
 - The `ewf` crate decodes E01, S01 and Ex01 chunks in parallel for long reads and
   `EwfReader::verify`. Callers share a limited number of helper threads. Each caller can
   also decode on its own. The reader shares decoded bytes with its cache and starts
   decompressing with at most 32 KiB per chunk.
 - `Image::open` in the workspace's `ntfs` crate chooses the format by the file's content, and by the extension only when no signature matches. An EWF or AFF image under another name, or a fixed VHD named `.img`, used to be read as raw bytes (the VHD with its 512-byte footer at the end); it is now read as its format.
+- The `ntfs` and `aff` crates do their cryptography in Rust. They no longer compile OpenSSL from its
+  C sources, which took most of the time of a clean build. `EfsRsaKeyBag` in the `ntfs` crate gives
+  keys of the `rsa` crate in place of `openssl` ones.
+  With this and the `cli` features above, the dependency tree of `ntfs` goes from 173 crates to 98,
+  and a clean debug build of the crate on a 4-core Linux machine from about 110 seconds to about 25.
+- `ntfs-info` and `ntfs-mount` refuse a `--pfx` file that uses RC4 or scrypt, which OpenSSL read, and
+  iteration counts over 10,000,000. The error names the reason.
+- `aff-cat`, `aff-info` and `aff-verify` refuse an encrypted `--unseal-keyfile` with an error in place
+  of asking for its passphrase on the terminal.
 
 ### Fixed
+- `ntfs-info` and `ntfs-mount` use every RSA key of a `--pfx` file, each with its own certificate.
+  They used only the first key. For each key or certificate that they cannot use, they print a
+  warning that says why, and `EfsRsaKeyBag::skipped` lists the reasons.
+- `aff-cat`, `aff-info` and `aff-verify` open an image that is sealed for several recipients with the
+  key of any of them, also when the keys differ in size, and accept an `--unseal-keyfile` of more
+  than 2048 bits, which made them panic.
 - EWF reads past `u64::MAX` return `UnexpectedEof`. EWF readers reject oversized stored
   chunks before allocating buffers for them and avoid wrapping the limit for large sectors.
 - The `ntfs` crate reads fragmented `$MFT` data across extension records. If later
