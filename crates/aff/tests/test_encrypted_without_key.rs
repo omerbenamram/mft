@@ -44,6 +44,30 @@ fn a_page_that_is_not_stored_still_reads_as_zeros() {
     }
 }
 
+/// An image can store a page twice, plain and encrypted. Without the key the plain one is read,
+/// whichever comes first, in one file or in the files of a directory (AFD).
+#[test]
+fn a_plain_copy_of_an_encrypted_page_is_read() {
+    let plain = ("page0", &b"ABCDEFGHIJKLMNOP"[..], 0);
+    let encrypted = ("page0/aes256", &[0xAB; 16][..], 0);
+    let read = |path: &std::path::Path| {
+        let img = AffOpenOptions::new().open(path).unwrap();
+        let mut out = [0; 16];
+        img.read_exact_at(0, &mut out).unwrap();
+        out
+    };
+
+    for segments in [[plain, encrypted], [encrypted, plain]] {
+        let file = common::temp_file(&common::aff1(&segments));
+        assert_eq!(read(file.path()), *plain.1);
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("file_000.aff"), common::aff1(&[encrypted])).unwrap();
+    std::fs::write(dir.path().join("file_001.aff"), common::aff1(&[plain])).unwrap();
+    assert_eq!(read(dir.path()), *plain.1);
+}
+
 #[cfg(feature = "crypto")]
 #[test]
 fn reading_an_encrypted_page_with_decryption_turned_off_is_an_error() {

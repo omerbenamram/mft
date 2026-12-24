@@ -19,13 +19,29 @@ const STANDARD_PAGE_BYTES: usize = 16 * 1024 * 1024;
 /// Deflate cannot expand its input by more than about 1032:1.
 const MAX_DEFLATE_EXPANSION: usize = 1040;
 
-/// The error for a read of a page that is stored encrypted and was not decrypted. `why` ends the
-/// sentence "page N is encrypted, and ...".
+/// The cause of a failed read of a page that is stored encrypted and was not decrypted.
 ///
 /// Nobody knows the bytes of such a page, so the read must fail: zeros, or the encrypted bytes,
 /// would pass for the content of the disk.
-pub(crate) fn encrypted_page_error(page_index: u64, why: &str) -> io::Error {
-    io::Error::other(format!("page {page_index} is encrypted, and {why}"))
+#[derive(Debug, thiserror::Error)]
+#[error("page {page_index} is encrypted, and {why}")]
+pub(crate) struct EncryptedPage {
+    page_index: u64,
+    why: &'static str,
+}
+
+impl EncryptedPage {
+    /// The read error for page `page_index`. `why` ends the sentence "page N is encrypted,
+    /// and ...".
+    pub(crate) fn error(page_index: u64, why: &'static str) -> io::Error {
+        io::Error::other(Self { page_index, why })
+    }
+
+    /// Tells whether a read failed for this reason.
+    #[cfg(feature = "crypto")]
+    pub(crate) fn is_cause_of(error: &io::Error) -> bool {
+        error.get_ref().is_some_and(|cause| cause.is::<Self>())
+    }
 }
 
 /// Decoded pages, shared between the cache and the reads that use them.

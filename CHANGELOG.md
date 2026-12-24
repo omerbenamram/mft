@@ -64,7 +64,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   than 2048 bits, which made them panic.
 - An encrypted AFF image that is opened without its passphrase or key no longer reads as zeros:
   a read of an encrypted page is an error that says why. `aff-cat` printed the zeros and exited
-  with 0. A build of the `aff` crate without its `crypto` feature read the encrypted bytes as
+  with 0. `aff-verify` reports the signature of such a page as `NotDecrypted`, where it said
+  `Bad`. A build of the `aff` crate without its `crypto` feature read the encrypted bytes as
   content and ignored a passphrase or a key file. It now refuses both.
 - EWF reads past `u64::MAX` return `UnexpectedEof`. EWF readers reject oversized stored
   chunks before allocating buffers for them and avoid wrapping the limit for large sectors.

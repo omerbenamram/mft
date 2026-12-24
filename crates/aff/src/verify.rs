@@ -37,6 +37,9 @@ pub enum SignatureStatus {
     UnsupportedMode(u32),
     /// Signature verification requires the `crypto` feature.
     CryptoDisabled,
+    /// The page is stored encrypted and the image does not decrypt it, so there are no bytes to
+    /// check its signature against. Open the image with its passphrase or key.
+    NotDecrypted,
 }
 
 /// Signature verification helper bound to a specific [`AffImage`].
@@ -115,6 +118,7 @@ impl<'a> Verifier<'a> {
         #[cfg(feature = "crypto")]
         {
             use crate::Error;
+            use crate::backends::page::EncryptedPage;
             use forensic_image::ReadAt as _;
             use sha2::{Digest as _, Sha256};
 
@@ -162,7 +166,13 @@ impl<'a> Verifier<'a> {
 
                 let mut buf = vec![0u8; take];
                 if take > 0 {
-                    self.img.read_exact_at(base, &mut buf).map_err(Error::Io)?;
+                    match self.img.read_exact_at(base, &mut buf) {
+                        Ok(()) => {}
+                        Err(e) if EncryptedPage::is_cause_of(&e) => {
+                            return Ok(SignatureStatus::NotDecrypted);
+                        }
+                        Err(e) => return Err(Error::Io(e)),
+                    }
                 }
 
                 (0u32.to_be_bytes(), buf)

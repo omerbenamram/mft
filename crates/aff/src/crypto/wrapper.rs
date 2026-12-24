@@ -1,8 +1,6 @@
 use crate::backends::AffOpenOptions;
 use crate::backends::backend::Backend;
-use crate::backends::page::{
-    PageCache, copy_page_bytes, decode_compressed_page, encrypted_page_error,
-};
+use crate::backends::page::{EncryptedPage, PageCache, copy_page_bytes, decode_compressed_page};
 use crate::crypto::pem;
 use crate::format;
 use crate::format::AF_AFFKEY;
@@ -248,6 +246,12 @@ impl Backend for CryptoBackend {
 
         self.inner.read_segment(name)
     }
+
+    fn has_segment(&self, name: &str) -> io::Result<bool> {
+        let decrypts = self.auto_decrypt && self.state.aes_key.is_some();
+        let encrypted = format!("{name}{}", format::AES256_SUFFIX);
+        Ok((decrypts && self.inner.has_segment(&encrypted)?) || self.inner.has_segment(name)?)
+    }
 }
 
 /// Decrypts the data of segment `name` in place: AES-256-CBC with an IV that is the start of the
@@ -278,7 +282,7 @@ fn decrypt_segment_data(name: &str, key: &[u8; 32], data: &mut Vec<u8>) -> io::R
 
 impl CryptoBackend {
     /// Says why this image leaves encrypted segments as they are, or `None` when it decrypts
-    /// them. The text ends the sentence of [`encrypted_page_error`].
+    /// them. The text ends the sentence of [`EncryptedPage`].
     fn why_not_decrypting(&self) -> Option<&'static str> {
         if self.state.aes_key.is_none() {
             Some("the image was opened without its passphrase or an unseal key file")
@@ -328,8 +332,8 @@ impl CryptoBackend {
             if let Some(why) = self.why_not_decrypting() {
                 for name in &names {
                     let encrypted = format!("{name}{}", format::AES256_SUFFIX);
-                    if self.inner.read_segment(&encrypted)?.is_some() {
-                        return Err(encrypted_page_error(page_index, why));
+                    if self.inner.has_segment(&encrypted)? {
+                        return Err(EncryptedPage::error(page_index, why));
                     }
                 }
             }

@@ -224,7 +224,7 @@ impl AffImage {
     /// # Ok::<(), aff::Error>(())
     /// ```
     pub fn has_segment(&self, name: &str) -> std::io::Result<bool> {
-        Ok(self.inner.read_segment(name)?.is_some())
+        self.inner.has_segment(name)
     }
 
     /// Lists segment names present in this container.
