@@ -108,7 +108,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       # Dioxus's desktop backend links the system's OpenSSL on Linux.
-      - name: Install webview dependencies
+      - name: Install webview and OpenSSL dependencies
         run: sudo apt-get update && sudo apt-get install --no-install-recommends -y libwebkit2gtk-4.1-dev libgtk-3-dev libxdo-dev libssl-dev
 
       - name: Run clippy

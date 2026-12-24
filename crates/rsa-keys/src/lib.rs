@@ -36,9 +36,13 @@ pub enum Error {
         MODULUS_BITS.end()
     )]
     Size {
-        /// The size of the modulus in bits, rounded up to a whole byte.
+        /// The size of the modulus in bits.
         bits: usize,
     },
+
+    /// The key has more than two primes.
+    #[error("unsupported RSA key: it has more than two primes")]
+    MultiPrime,
 
     /// The input does not hold a key or a certificate.
     #[error("malformed: {0}")]
@@ -49,10 +53,24 @@ pub enum Error {
     Invalid(String),
 }
 
+impl Error {
+    /// Whether the input is a well-formed key of a kind that this crate does not read. The other
+    /// errors mean that the input is damaged.
+    pub fn is_unsupported(&self) -> bool {
+        match self {
+            Self::NotRsa { .. } | Self::Size { .. } | Self::MultiPrime => true,
+            Self::Malformed(_) | Self::Invalid(_) => false,
+        }
+    }
+}
+
 /// Reads a private key from DER-encoded PKCS#1 (`RSAPrivateKey`).
 pub fn private_key_from_pkcs1(der: &[u8]) -> Result<PrivateKey, Error> {
     let key = RsaPrivateKeyRef::from_der(der)?;
     check_size(key.modulus.as_bytes())?;
+    if key.version() != pkcs1::Version::TwoPrime {
+        return Err(Error::MultiPrime);
+    }
     PrivateKey::try_from(key).map_err(|e| Error::Invalid(e.to_string()))
 }
 
@@ -117,8 +135,10 @@ fn check_algorithm(algorithm: ObjectIdentifier) -> Result<(), Error> {
     }
 }
 
+/// `modulus` is the number without leading zero bytes, as `der` gives it.
 fn check_size(modulus: &[u8]) -> Result<(), Error> {
-    let bits = modulus.len() * 8;
+    let unused_bits = modulus.first().map_or(0, |byte| byte.leading_zeros());
+    let bits = modulus.len() * 8 - unused_bits as usize;
     if MODULUS_BITS.contains(&bits) {
         Ok(())
     } else {
@@ -159,11 +179,25 @@ mod tests {
         [&header, content].concat()
     }
 
-    /// A PKCS#1 private key that is all zeros but for a modulus of this many bytes.
-    fn key_with_modulus_of(bytes: usize) -> Vec<u8> {
-        let zero = tlv(0x02, &[0]);
-        let modulus = tlv(0x02, &vec![0x7f; bytes]);
-        tlv(0x30, &[&zero, &modulus, &zero.repeat(7)[..]].concat())
+    const ZERO: [u8; 3] = [0x02, 0x01, 0x00];
+
+    /// The INTEGER of a modulus of this many bits, all of them set.
+    fn modulus_of(bits: usize) -> Vec<u8> {
+        let mut number = vec![0xff; bits.div_ceil(8)];
+        number[0] >>= number.len() * 8 - bits;
+        if bits.is_multiple_of(8) {
+            // Without this byte the number would be negative.
+            number.insert(0, 0);
+        }
+        tlv(0x02, &number)
+    }
+
+    /// A PKCS#1 private key that is all zeros but for a modulus of this many bits.
+    fn key_with_modulus_of(bits: usize) -> Vec<u8> {
+        tlv(
+            0x30,
+            &[&ZERO[..], &modulus_of(bits), &ZERO.repeat(7)].concat(),
+        )
     }
 
     #[test]
@@ -208,19 +242,60 @@ mod tests {
 
     #[test]
     fn refuses_sizes_outside_the_limits() {
-        for bytes in [47, 2049] {
-            let error = private_key_from_pkcs1(&key_with_modulus_of(bytes)).unwrap_err();
+        for bits in [383, 16385] {
+            let error = private_key_from_pkcs1(&key_with_modulus_of(bits)).unwrap_err();
             assert_eq!(
                 error.to_string(),
-                format!(
-                    "unsupported RSA key size: {} bits (supported: 384 to 16384)",
-                    bytes * 8
-                )
+                format!("unsupported RSA key size: {bits} bits (supported: 384 to 16384)")
             );
+            assert!(error.is_unsupported());
         }
         // Within the limits, the numbers count.
-        let error = private_key_from_pkcs1(&key_with_modulus_of(48)).unwrap_err();
-        assert!(matches!(error, Error::Invalid(_)), "{error}");
+        for bits in [384, 16384] {
+            let error = private_key_from_pkcs1(&key_with_modulus_of(bits)).unwrap_err();
+            assert!(matches!(error, Error::Invalid(_)), "{error}");
+            assert!(!error.is_unsupported());
+        }
+    }
+
+    /// A certificate and a private key count the bits of a modulus in the same way.
+    #[test]
+    fn refuses_a_certificate_whose_key_is_too_small() {
+        let algorithm = [
+            0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01,
+        ];
+        let public_key = tlv(0x30, &[modulus_of(383), vec![0x02, 0x01, 0x03]].concat());
+        let info = tlv(
+            0x30,
+            &[
+                tlv(0x30, &algorithm),
+                tlv(0x03, &[&[0][..], &public_key].concat()),
+            ]
+            .concat(),
+        );
+        // serialNumber, signature, issuer, validity and subject can be anything.
+        let tbs = tlv(0x30, &[&ZERO.repeat(5)[..], &info].concat());
+        let error = public_key_from_certificate(&tlv(0x30, &tbs)).unwrap_err();
+        assert!(matches!(error, Error::Size { bits: 383 }), "{error}");
+    }
+
+    #[test]
+    fn names_a_key_with_more_than_two_primes() {
+        let other_primes = tlv(0x30, &tlv(0x30, &ZERO.repeat(3)));
+        const MULTI_PRIME: [u8; 3] = [0x02, 0x01, 0x01];
+        let key = tlv(
+            0x30,
+            &[
+                &MULTI_PRIME[..],
+                &modulus_of(1024),
+                &ZERO.repeat(7),
+                &other_primes,
+            ]
+            .concat(),
+        );
+        let error = private_key_from_pkcs1(&key).unwrap_err();
+        assert!(matches!(error, Error::MultiPrime), "{error}");
+        assert!(error.is_unsupported());
     }
 
     #[test]

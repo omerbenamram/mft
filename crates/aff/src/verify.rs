@@ -115,7 +115,6 @@ impl<'a> Verifier<'a> {
 
         #[cfg(feature = "crypto")]
         {
-            use rsa::Pkcs1v15Sign;
             use sha2::{Digest as _, Sha256};
 
             let sigseg = format!("{segname}{}", crate::format::SIG256_SUFFIX);
@@ -187,7 +186,7 @@ impl<'a> Verifier<'a> {
             // The only reason to fail is that the signature is not one of this key and digest: it
             // can have any length and content.
             let ok = public_key
-                .verify(Pkcs1v15Sign::new::<Sha256>(), &digest, &sig.data)
+                .pkcs1v15_verify_prehash::<Sha256>(&digest, &sig.data)
                 .is_ok();
 
             Ok(if ok {

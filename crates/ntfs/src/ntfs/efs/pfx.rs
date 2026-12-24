@@ -23,7 +23,6 @@
 
 use super::pkcs12::{self, Pkcs12Error};
 use crate::ntfs::{Error, Result};
-use log::warn;
 use rsa::PrivateKey;
 use sha1::{Digest as _, Sha1};
 
@@ -35,6 +34,7 @@ use sha1::{Digest as _, Sha1};
 #[derive(Debug, Clone)]
 pub struct EfsRsaKeyBag {
     keys: Vec<EfsRsaKeyEntry>,
+    skipped: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -61,18 +61,19 @@ impl EfsRsaKeyBag {
     ///
     /// The certificate of a key is the one with the same public key.
     ///
-    /// A key that is not RSA, or that cannot be read, is skipped with a warning in the log. When
-    /// no RSA key is left, the first such problem is the error.
+    /// A private key or a certificate that is not RSA, or that cannot be read, is left out, and
+    /// [`Self::skipped`] says why. When no RSA key is left, the first such problem is the error.
     ///
-    /// - `password`: pass `None` for a password-less PFX, or `Some("")` for an empty password.
+    /// - `password`: `None` is the same as an empty password.
     pub fn from_pkcs12_der(pfx: &[u8], password: Option<&str>) -> Result<Self> {
         let contents = pkcs12::read(pfx, password.unwrap_or(""))?;
 
+        let mut skipped = Vec::new();
         let mut certificates = Vec::new();
         for der in &contents.certificates {
             match rsa_keys::public_key_from_certificate(der) {
                 Ok(public_key) => certificates.push((public_key, Sha1::digest(der).into())),
-                Err(e) => warn!("skipping a certificate of the PKCS#12/PFX: {e}"),
+                Err(e) => skipped.push(format!("a certificate: {e}")),
             }
         }
 
@@ -80,8 +81,13 @@ impl EfsRsaKeyBag {
         let mut first_error = None;
         for key in contents.keys {
             let rsa = key.map_err(Error::from).and_then(|pkcs8| {
-                rsa_keys::private_key_from_pkcs8(&pkcs8).map_err(|e| Error::InvalidData {
-                    message: format!("PKCS#12 private key is not usable as RSA: {e}"),
+                rsa_keys::private_key_from_pkcs8(&pkcs8).map_err(|e| {
+                    let message = format!("PKCS#12 private key is not usable as RSA: {e}");
+                    if e.is_unsupported() {
+                        Error::Unsupported { what: message }
+                    } else {
+                        Error::InvalidData { message }
+                    }
                 })
             });
             match rsa {
@@ -96,7 +102,7 @@ impl EfsRsaKeyBag {
                     });
                 }
                 Err(e) => {
-                    warn!("skipping a private key of the PKCS#12/PFX: {e}");
+                    skipped.push(format!("a private key: {e}"));
                     first_error.get_or_insert(e);
                 }
             }
@@ -108,7 +114,15 @@ impl EfsRsaKeyBag {
             }));
         }
 
-        Ok(Self { keys })
+        Ok(Self { keys, skipped })
+    }
+
+    /// Why each private key or certificate of the file was left out.
+    ///
+    /// A key that is left out opens no file. Neither does a key whose certificate is left out: it
+    /// has no thumbprint, and a file names its key by the thumbprint.
+    pub fn skipped(&self) -> &[String] {
+        &self.skipped
     }
 
     /// Iterate all RSA keys stored in this bag.

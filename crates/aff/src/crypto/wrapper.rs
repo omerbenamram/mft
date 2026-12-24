@@ -10,7 +10,7 @@ use aes::Aes256;
 use cbc::cipher::block_padding::{NoPadding, Pkcs7};
 use cbc::cipher::{Array, BlockCipherDecrypt, BlockModeDecrypt, KeyInit, KeyIvInit};
 use forensic_image::ReadAt;
-use rsa::{Pkcs1v15Encrypt, PrivateKey};
+use rsa::PrivateKey;
 use sha2::{Digest as _, Sha256};
 use std::io;
 use std::num::NonZeroUsize;
@@ -150,7 +150,7 @@ fn unseal_affkey(segment: &[u8], key: &PrivateKey) -> Option<[u8; 32]> {
         return None;
     }
 
-    let session_key = key.decrypt(Pkcs1v15Encrypt, ek).ok()?;
+    let session_key = key.pkcs1v15_decrypt(ek).ok()?;
     cbc::Decryptor::<Aes256>::new_from_slices(&session_key, iv)
         .ok()?
         .decrypt_padded_vec::<Pkcs7>(encrypted)

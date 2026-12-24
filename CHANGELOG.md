@@ -45,7 +45,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - `ntfs-info` and `ntfs-mount` use every RSA key of a `--pfx` file, each with its own certificate.
-  They used only the first key.
+  They used only the first key. For each key or certificate that they cannot use, they print a
+  warning that says why, and `EfsRsaKeyBag::skipped` lists the reasons.
 - `aff-cat`, `aff-info` and `aff-verify` open an image that is sealed for several recipients with the
   key of any of them, also when the keys differ in size, and accept an `--unseal-keyfile` of more
   than 2048 bits, which made them panic.

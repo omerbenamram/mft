@@ -58,22 +58,21 @@ pub fn aff1(segments: &[(&str, &[u8], u32)]) -> Vec<u8> {
     out
 }
 
-/// An AFF1 file whose segment `hello` (`world`, with an arg of 123) has a signature by
-/// `recipient-<bits>`.
-pub fn aff1_with_signed_hello(bits: u32) -> Vec<u8> {
+/// An AFF1 file whose segment `hello` (`world`, with an arg of 123) has this signature in mode 0.
+pub fn signed_hello(certificate: &[u8], signature: &[u8]) -> Vec<u8> {
     aff1(&[
-        (
-            aff::format::SIGN256_CERT,
-            &aff_fixture(&format!("recipient-{bits}.crt")),
-            0,
-        ),
+        (aff::format::SIGN256_CERT, certificate, 0),
         ("hello", b"world", 123),
-        (
-            "hello/sha256",
-            &aff_fixture(&format!("hello-{bits}.sig")),
-            aff::format::AF_SIGNATURE_MODE0,
-        ),
+        ("hello/sha256", signature, aff::format::AF_SIGNATURE_MODE0),
     ])
+}
+
+/// [`signed_hello`] with the certificate and the signature of `recipient-<bits>`.
+pub fn aff1_with_signed_hello(bits: u32) -> Vec<u8> {
+    signed_hello(
+        &aff_fixture(&format!("recipient-{bits}.crt")),
+        &aff_fixture(&format!("hello-{bits}.sig")),
+    )
 }
 
 /// Flips a bit in the only occurrence of `part`.

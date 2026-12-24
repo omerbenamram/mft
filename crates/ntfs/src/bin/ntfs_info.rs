@@ -476,8 +476,11 @@ fn cmd_read(
                     .to_string(),
             });
         }
-        let pfx_bytes = fs::read(pfx_path)?;
+        let pfx_bytes = fs::read(&pfx_path)?;
         let bag = EfsRsaKeyBag::from_pkcs12_der(&pfx_bytes, pfx_password.as_deref())?;
+        for reason in bag.skipped() {
+            eprintln!("warning: {}: skipped {reason}", pfx_path.display());
+        }
         fs.read_file_default_stream_decrypted(entry_id, &bag)?
     } else {
         fs.read_file_stream(entry_id, stream_name)?

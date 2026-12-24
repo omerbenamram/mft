@@ -25,7 +25,7 @@ use crate::parse::Reader;
 use aes::Aes256;
 use cbc::cipher::block_padding::NoPadding;
 use cbc::cipher::{
-    Block, BlockCipherDecrypt, BlockCipherEncrypt, BlockModeDecrypt, Key, KeyInit, KeyIvInit,
+    Block, BlockCipherDecrypt, BlockCipherEncrypt, BlockModeDecrypt, InnerIvInit, KeyInit,
 };
 use des::{Des, TdesEde3};
 use md5::{Digest as _, Md5};
@@ -88,10 +88,10 @@ impl EfsFek {
             });
         }
 
-        for i in 0..(buf.len() / 512) {
+        let cipher = SectorCipher::new(self);
+        for (i, sector) in buf.as_chunks_mut::<512>().0.iter_mut().enumerate() {
             let off = start_offset.saturating_add((i as u64).saturating_mul(512));
-            let sector = &mut buf[i * 512..(i + 1) * 512];
-            self.decrypt_sector_in_place(sector, off)?;
+            cipher.decrypt(sector, off)?;
         }
 
         Ok(())
@@ -105,18 +105,49 @@ impl EfsFek {
             });
         }
 
-        match self {
+        SectorCipher::new(self).decrypt(sector, offset)
+    }
+}
+
+/// The cipher of a FEK with its key schedule, which takes about as long to build as a sector of
+/// AES takes to decrypt. A run of sectors shares one.
+enum SectorCipher {
+    Desx {
+        des: Des,
+        out_whitening: u64,
+        in_whitening: u64,
+    },
+    Tdes(TdesEde3),
+    Aes256(Aes256),
+}
+
+impl SectorCipher {
+    fn new(fek: &EfsFek) -> Self {
+        match fek {
             EfsFek::Desx {
                 des_key,
+                out_whitening,
+                in_whitening,
+            } => Self::Desx {
+                des: Des::new(des_key.into()),
+                out_whitening: *out_whitening,
+                in_whitening: *in_whitening,
+            },
+            EfsFek::Tdes { key } => Self::Tdes(TdesEde3::new(key.into())),
+            EfsFek::Aes256 { key } => Self::Aes256(Aes256::new(key.into())),
+        }
+    }
+
+    /// Decrypts one 512-byte sector in place.
+    fn decrypt(&self, sector: &mut [u8], offset: u64) -> Result<()> {
+        match self {
+            Self::Desx {
+                des,
                 out_whitening,
                 in_whitening,
             } => {
                 // CBC-like chaining is handled manually (per 8-byte block) and the EFS per-sector IV
                 // is applied after decryption to the first 8 bytes.
-                let des = Des::new_from_slice(des_key).map_err(|_e| Error::InvalidData {
-                    message: "invalid DES key length".to_string(),
-                })?;
-
                 let mut prev_blk: u64 = 0;
                 for k in (0..512).step_by(8) {
                     let curr_blk = u64::from_le_bytes(sector[k..k + 8].try_into().unwrap());
@@ -132,16 +163,16 @@ impl EfsFek {
                 let p0 = u64::from_le_bytes(sector[0..8].try_into().unwrap()) ^ iv;
                 sector[0..8].copy_from_slice(&p0.to_le_bytes());
             }
-            EfsFek::Tdes { key } => {
+            Self::Tdes(cipher) => {
                 let iv = 0x1691_1962_9891_ad13_u64.wrapping_add(offset).to_le_bytes();
-                decrypt_cbc::<TdesEde3>(key.into(), &iv.into(), sector)?;
+                decrypt_cbc(cipher, &iv.into(), sector)?;
             }
-            EfsFek::Aes256 { key } => {
+            Self::Aes256(cipher) => {
                 // AES uses a 16-byte IV derived from two 64-bit constants plus the sector offset.
                 let iv0 = 0x5816_657b_e916_1312_u64.wrapping_add(offset);
                 let iv1 = 0x1989_adbe_4491_8961_u64.wrapping_add(offset);
                 let iv = ((u128::from(iv1) << 64) | u128::from(iv0)).to_le_bytes();
-                decrypt_cbc::<Aes256>(key.into(), &iv.into(), sector)?;
+                decrypt_cbc(cipher, &iv.into(), sector)?;
             }
         }
 
@@ -150,11 +181,8 @@ impl EfsFek {
 }
 
 /// Decrypts whole blocks in place.
-fn decrypt_cbc<C>(key: &Key<C>, iv: &Block<C>, data: &mut [u8]) -> Result<()>
-where
-    C: BlockCipherDecrypt + KeyInit,
-{
-    cbc::Decryptor::<C>::new(key, iv)
+fn decrypt_cbc<C: BlockCipherDecrypt>(cipher: &C, iv: &Block<C>, data: &mut [u8]) -> Result<()> {
+    cbc::Decryptor::<&C>::inner_iv_init(cipher, iv)
         .decrypt_padded::<NoPadding>(data)
         .map_err(|e| Error::InvalidData {
             message: format!("EFS sector is not a whole number of cipher blocks: {e}"),
@@ -342,6 +370,13 @@ fn format_thumbprint_mismatch(meta: &EfsMetadataV1, keys: &EfsRsaKeyBag) -> Stri
             "- key[{i}]: rsa_size={} cert_thumbprint_sha1={tp}\n",
             rsa.size()
         ));
+    }
+
+    if !keys.skipped().is_empty() {
+        out.push_str("pfx_skipped:\n");
+        for reason in keys.skipped() {
+            out.push_str(&format!("- {reason}\n"));
+        }
     }
 
     out
@@ -533,6 +568,11 @@ mod tests {
             let mut elsewhere = fixture(name);
             fek.decrypt_in_place(&mut elsewhere, 0).unwrap();
             assert_ne!(elsewhere, plain, "{name}");
+
+            // The sectors of one call share a cipher, and each still has its own offset.
+            let mut run = [vec![0; 512], fixture(name)].concat();
+            fek.decrypt_in_place(&mut run, 0).unwrap();
+            assert_eq!(run[512..], plain, "{name}");
         }
     }
 

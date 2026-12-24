@@ -5,7 +5,7 @@
 
 #![cfg(feature = "crypto")]
 
-use aff::format::{AF_SIGNATURE_MODE0, AF_SIGNATURE_MODE1, SIGN256_CERT};
+use aff::format::{AF_SIGNATURE_MODE1, SIGN256_CERT};
 use aff::{AffOpenOptions, SignatureStatus, Verifier};
 
 mod common;
@@ -30,14 +30,6 @@ fn signed_page(segment: &str) -> Vec<u8> {
             &common::aff_fixture(&format!("{segment}-2048.sig")),
             AF_SIGNATURE_MODE1,
         ),
-    ])
-}
-
-fn signed_hello(certificate: &[u8], signature: &[u8]) -> Vec<u8> {
-    common::aff1(&[
-        (SIGN256_CERT, certificate, 0),
-        ("hello", b"world", 123),
-        ("hello/sha256", signature, AF_SIGNATURE_MODE0),
     ])
 }
 
@@ -101,7 +93,7 @@ fn a_signature_of_any_other_length_or_key_is_bad() {
         &common::aff_fixture("page0-2048.sig"),
     ] {
         assert_eq!(
-            verify(&signed_hello(&certificate, signature), "hello"),
+            verify(&common::signed_hello(&certificate, signature), "hello"),
             Ok(SignatureStatus::Bad),
             "{} bytes",
             signature.len()
@@ -122,7 +114,7 @@ fn reads_a_certificate_with_text_around_it() {
         .concat(),
         [certificate.trim_ascii_end(), b"\0"].concat(),
     ] {
-        let image = signed_hello(&certificate, &signature);
+        let image = common::signed_hello(&certificate, &signature);
         assert_eq!(verify(&image, "hello"), Ok(SignatureStatus::Good));
     }
 }
@@ -130,14 +122,14 @@ fn reads_a_certificate_with_text_around_it() {
 #[test]
 fn a_certificate_that_cannot_verify_is_an_error() {
     let signature = common::aff_fixture("hello-2048.sig");
-    let ec = signed_hello(&common::aff_fixture("ec.crt"), &signature);
+    let ec = common::signed_hello(&common::aff_fixture("ec.crt"), &signature);
     assert_eq!(
         verify(&ec, "hello").unwrap_err(),
         "Unsupported: the certificate in cert-sha256 cannot be used: \
          not an RSA key (its algorithm is 1.2.840.10045.2.1)"
     );
 
-    let none = signed_hello(b"not a certificate", &signature);
+    let none = common::signed_hello(b"not a certificate", &signature);
     assert_eq!(
         verify(&none, "hello").unwrap_err(),
         "Invalid AFF data: cert-sha256 has no PEM certificate"

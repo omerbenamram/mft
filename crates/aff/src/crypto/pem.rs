@@ -68,11 +68,11 @@ pub(crate) fn private_key(pem: &[u8]) -> Result<PrivateKey> {
     let mut first_error = None;
     for block in Blocks(text.lines()) {
         match private_key_from_block(&block) {
-            Some(Ok(key)) => return Ok(key),
-            Some(Err(e)) => {
+            Ok(Some(key)) => return Ok(key),
+            Ok(None) => {}
+            Err(e) => {
                 first_error.get_or_insert(e);
             }
-            None => {}
         }
     }
     Err(first_error.unwrap_or_else(|| Error::InvalidData {
@@ -81,26 +81,24 @@ pub(crate) fn private_key(pem: &[u8]) -> Result<PrivateKey> {
 }
 
 /// Returns `None` for a block that is not a private key.
-fn private_key_from_block(block: &Block) -> Option<Result<PrivateKey>> {
+fn private_key_from_block(block: &Block) -> Result<Option<PrivateKey>> {
     let read = match block.label.as_str() {
         "RSA PRIVATE KEY" => rsa_keys::private_key_from_pkcs1,
         "PRIVATE KEY" => rsa_keys::private_key_from_pkcs8,
-        "ENCRYPTED PRIVATE KEY" => return Some(Err(encrypted_key())),
+        "ENCRYPTED PRIVATE KEY" => return Err(encrypted_key()),
         label if label.ends_with("PRIVATE KEY") => {
-            return Some(Err(Error::Unsupported {
+            return Err(Error::Unsupported {
                 what: format!("the private key is not an RSA key, but \"{label}\""),
-            }));
+            });
         }
-        _ => return None,
+        _ => return Ok(None),
     };
     if block.headers.contains("ENCRYPTED") {
-        return Some(Err(encrypted_key()));
+        return Err(encrypted_key());
     }
-    Some(
-        block
-            .decode()
-            .and_then(|der| read(&der).map_err(|e| key_error("the private key", e))),
-    )
+    read(&block.decode()?)
+        .map(Some)
+        .map_err(|e| key_error("the private key", e))
 }
 
 fn encrypted_key() -> Error {
@@ -125,12 +123,9 @@ pub(crate) fn certificate_public_key(pem: &[u8]) -> Result<PublicKey> {
 
 fn key_error(what: &str, error: rsa_keys::Error) -> Error {
     let message = format!("{what} cannot be used: {error}");
-    match error {
-        rsa_keys::Error::NotRsa { .. } | rsa_keys::Error::Size { .. } => {
-            Error::Unsupported { what: message }
-        }
-        rsa_keys::Error::Malformed(_) | rsa_keys::Error::Invalid(_) => {
-            Error::InvalidData { message }
-        }
+    if error.is_unsupported() {
+        Error::Unsupported { what: message }
+    } else {
+        Error::InvalidData { message }
     }
 }

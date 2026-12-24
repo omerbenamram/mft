@@ -358,10 +358,7 @@ impl MacData {
     }
 
     /// Whether `password` gives the MAC of `content`.
-    fn verify<D>(&self, password: &[u8], iterations: u32, content: &[u8]) -> bool
-    where
-        D: Digest + EagerHash + BlockSizeUser,
-    {
+    fn verify<D: EagerHash>(&self, password: &[u8], iterations: u32, content: &[u8]) -> bool {
         let key = derive_key::<D>(
             password,
             self.salt.as_bytes(),

@@ -5,7 +5,7 @@
 //! from the same keys and certificates, by hand, so that nothing under test makes its own input.
 
 use ntfs::image::EwfImage;
-use ntfs::ntfs::efs::EfsRsaKeyBag;
+use ntfs::ntfs::efs::{EfsFekDecryptor, EfsMetadataV1, EfsRsaKeyBag, KeyListEntry};
 use ntfs::ntfs::{FileSystem, Volume};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -299,6 +299,65 @@ fn a_key_that_is_not_rsa_does_not_hide_an_rsa_key() {
     );
     let pfx = plain_pfx(&[&key_bag("ec"), &key_bag("a"), &cert_bag("a")]);
     assert_eq!(load(&pfx, ""), Ok(vec![(128, Some(thumbprint("a")))]));
+}
+
+/// A tool shows these to its user: without them, a key that was left out only looks absent.
+#[test]
+fn says_what_it_left_out_and_why() {
+    const EC: &str = "not an RSA key (its algorithm is 1.2.840.10045.2.1)";
+    let all_usable = plain_pfx(&[&key_bag("a"), &cert_bag("a")]);
+    let keys = EfsRsaKeyBag::from_pkcs12_der(&all_usable, None).unwrap();
+    assert!(keys.skipped().is_empty());
+
+    let rc4 = seq(&[&octets(b"saltsalt"), &int(1)]);
+    let rc4_key = seq(&[
+        &algorithm("1.2.840.113549.1.12.1.1", &rc4),
+        &octets(&[0; 64]),
+    ]);
+    let pfx = plain_pfx(&[
+        &key_bag("ec"),
+        &bag(SHROUDED_KEY_BAG, &rc4_key),
+        &key_bag("a"),
+        &cert_bag("ec"),
+    ]);
+    let keys = EfsRsaKeyBag::from_pkcs12_der(&pfx, None).unwrap();
+    assert_eq!(
+        keys.skipped(),
+        [
+            format!("a certificate: {EC}"),
+            format!("a private key: Unsupported: PKCS#12 private key is not usable as RSA: {EC}"),
+            "a private key: Unsupported: PKCS#12/PFX with RC4 encryption".to_string(),
+        ]
+    );
+
+    // The one key that loaded has no certificate, so no file names it. The error says what else
+    // the file held.
+    let metadata = EfsMetadataV1 {
+        length: 0,
+        efs_version: 2,
+        efs_id: [0; 16],
+        efs_hash: [0; 16],
+        ddf: vec![KeyListEntry {
+            length: 0,
+            public_key_info_offset: 0,
+            encrypted_fek_length: 128,
+            encrypted_fek_offset: 0,
+            flags: 0,
+            encrypted_fek: vec![0; 128],
+            cert_thumbprint_sha1: Some(thumbprint("a")),
+            owner_hint_sid: None,
+            cert_container_name: None,
+            cert_provider_name: None,
+            cert_display_name: None,
+        }],
+        drf: Vec::new(),
+    };
+    let error = EfsFekDecryptor::from_metadata_v1(&metadata, &keys).unwrap_err();
+    let expected = format!(
+        "pfx_keys:\n- key[0]: rsa_size=128 cert_thumbprint_sha1=<missing>\n\
+         pfx_skipped:\n- a certificate: {EC}\n- a private key: "
+    );
+    assert!(error.to_string().contains(&expected), "{error}");
 }
 
 #[test]
