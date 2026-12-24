@@ -30,6 +30,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `RecordsStream::missing_clusters`. `end_vcn` marks the end of the last known extent.
 
 ### Changed
+- The `mft` library no longer depends on `itertools`, `rand`, `serde_json` and `csv`, and `mft_dump`
+  no longer on `simplelog`, which brought the `time` crate. A clean build on Linux compiles 61
+  crates in place of 82 with the default features, and 22 in place of 38 with
+  `default-features = false`.
+  In the `mft_dump` logs, debug and trace lines (`-vv`, `-vvv`) no longer show the thread's number,
+  which was always `(1)`. `evtx-recover -v` no longer colors the log level.
+- The tools of the workspace's `ewf` crate (`ewfinfo`) and `aff` crate (`aff-cat`, `aff-info`,
+  `aff-verify`) are behind a new default feature of each, `cli`. `disk-image` turns both off, so a
+  build of `ntfs` or `evtx-recover` alone no longer compiles their command-line crates. A build of
+  the whole workspace still compiles them.
 - The `ewf` crate decodes E01, S01 and Ex01 chunks in parallel for long reads and
   `EwfReader::verify`. Callers share a limited number of helper threads. Each caller can
   also decode on its own. The reader shares decoded bytes with its cache and starts
@@ -38,6 +48,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The `ntfs` and `aff` crates do their cryptography in Rust. They no longer compile OpenSSL from its
   C sources, which took most of the time of a clean build. `EfsRsaKeyBag` in the `ntfs` crate gives
   keys of the `rsa` crate in place of `openssl` ones.
+  With this and the `cli` features above, the dependency tree of `ntfs` goes from 173 crates to 98,
+  and a clean debug build of the crate on a 4-core Linux machine from about 110 seconds to about 25.
 - `ntfs-info` and `ntfs-mount` refuse a `--pfx` file that uses RC4 or scrypt, which OpenSSL read, and
   iteration counts over 10,000,000. The error names the reason.
 - `aff-cat`, `aff-info` and `aff-verify` refuse an encrypted `--unseal-keyfile` with an error in place

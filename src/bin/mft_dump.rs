@@ -20,8 +20,9 @@ use anyhow::anyhow;
 use anyhow::{Context, Error, Result};
 use sonic_rs as sonic_json;
 use std::backtrace::Backtrace;
-use std::fmt::{self, Write as FmtWrite};
+use std::fmt;
 use std::fs::File;
+use std::hash::{BuildHasher as _, RandomState};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
@@ -499,14 +500,8 @@ impl MftDump {
                     })
                     .enumerate()
                 {
-                    // Add some random bits to prevent collisions
-                    let random: [u8; 6] = rand::random();
-                    let file_name = stream_file_name(
-                        &sanitized_path,
-                        &to_hex_string(&random),
-                        i,
-                        &name.to_utf8_string(),
-                    );
+                    let file_name =
+                        stream_file_name(&sanitized_path, random_bits(), i, &name.to_utf8_string());
                     let data_stream_path = data_streams_dir.join(file_name);
 
                     // One stream that can't be written doesn't end the dump: the run goes on
@@ -759,14 +754,10 @@ impl MftDump {
 
     fn try_to_initialize_logging(&self) {
         if let Some(level) = self.verbosity_level {
-            match simplelog::WriteLogger::init(
-                level.to_level_filter(),
-                simplelog::Config::default(),
-                io::stderr(),
-            ) {
-                Ok(_) => {}
+            match log::set_logger(&StderrLogger) {
+                Ok(()) => log::set_max_level(level.to_level_filter()),
                 Err(e) => eprintln!("Failed to initialize logging: {e}"),
-            };
+            }
         }
     }
 
@@ -881,16 +872,37 @@ fn write_json_line(
     Ok(())
 }
 
-fn to_hex_string(bytes: &[u8]) -> String {
-    let len = bytes.len();
-    // Each byte is represented by 2 ascii bytes.
-    let mut s = String::with_capacity(len * 2);
+/// Writes each log line to stderr: the time (UTC) and the level, then the target for debug and
+/// trace lines, and the source line for trace lines.
+struct StderrLogger;
 
-    for byte in bytes {
-        write!(s, "{byte:02X}").expect("Writing to an allocated string cannot fail");
+impl log::Log for StderrLogger {
+    /// The `log` macros compare the level with `log::max_level()` before they call the logger.
+    fn enabled(&self, _: &log::Metadata) -> bool {
+        true
     }
 
-    s
+    fn log(&self, record: &log::Record) {
+        let time = mft::Timestamp::now().strftime("%H:%M:%S");
+        let mut line = format!("{time} [{}] ", record.level());
+        if record.level() >= Level::Debug {
+            line += &format!("{}: ", record.target());
+        }
+        if let (Level::Trace, Some(file), Some(at)) = (record.level(), record.file(), record.line())
+        {
+            line += &format!("[{file}:{at}] ");
+        }
+        line += &format!("{}\n", record.args());
+        let _ = io::stderr().write_all(line.as_bytes());
+    }
+
+    fn flush(&self) {}
+}
+
+/// 48 random bits, which keep the names of exported streams apart. The standard library has no
+/// other source of random numbers than the keys of its hash maps.
+fn random_bits() -> u64 {
+    RandomState::new().hash_one(()) >> 16
 }
 
 /// Replaces what can't be part of a file name on some platform: path separators and the other
@@ -924,17 +936,17 @@ fn truncated(s: &str, max_len: usize) -> &str {
 }
 
 /// The file name an exported stream is written to:
-/// `{path}__{random}_{stream_number}_{stream_name}.dontrun`. The path and the stream's name are
-/// cut so that the whole name fits in [`MAX_FILE_NAME_LEN`].
+/// `{path}__{random}_{stream_number}_{stream_name}.dontrun`, with `random` as 12 hex digits. The
+/// path and the stream's name are cut so that the whole name fits in [`MAX_FILE_NAME_LEN`].
 fn stream_file_name(
     sanitized_path: &str,
-    random: &str,
+    random: u64,
     stream_number: usize,
     stream_name: &str,
 ) -> String {
     let stream_name = sanitized(stream_name);
     let stream_name = truncated(&stream_name, MAX_STREAM_NAME_LEN);
-    let suffix = format!("__{random}_{stream_number}_{stream_name}.dontrun");
+    let suffix = format!("__{random:012X}_{stream_number}_{stream_name}.dontrun");
     let path = truncated(
         sanitized_path,
         MAX_FILE_NAME_LEN.saturating_sub(suffix.len()),
@@ -1087,18 +1099,18 @@ mod tests {
     fn stream_file_names_fit_and_have_no_separators() {
         // 150 three-byte characters of path, and a stream name with separators.
         let path = "\u{65E5}".repeat(150);
-        let name = stream_file_name(&path, "0123456789AB", 3, "a/b\\c\u{0}d:e?");
+        let name = stream_file_name(&path, 0x0123_4567_89AB, 3, "a/b\\c\u{0}d:e?");
         assert!(name.len() <= MAX_FILE_NAME_LEN, "{} bytes", name.len());
         assert!(name.ends_with("__0123456789AB_3_a_b_c_d_e_.dontrun"));
         assert!(!name.contains(['/', '\\']));
 
         // A stream name as long as NTFS allows still leaves room for some of the path.
-        let name = stream_file_name("dir_file.txt", "0123456789AB", 0, &"\u{65E5}".repeat(255));
+        let name = stream_file_name("dir_file.txt", 0x0123_4567_89AB, 0, &"\u{65E5}".repeat(255));
         assert!(name.len() <= MAX_FILE_NAME_LEN);
         assert!(name.starts_with("dir_file.txt__0123456789AB_0_\u{65E5}"));
 
         assert_eq!(
-            stream_file_name("a_b.txt", "0123456789AB", 0, ""),
+            stream_file_name("a_b.txt", 0x0123_4567_89AB, 0, ""),
             "a_b.txt__0123456789AB_0_.dontrun"
         );
     }

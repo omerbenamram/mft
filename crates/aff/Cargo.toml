@@ -11,7 +11,6 @@ readme = "README.md"
 [dependencies]
 forensic-image = { path = "../forensic-image" }
 thiserror = "2"
-log = { version = "0.4", features = ["release_max_level_debug"] }
 lru = "0.19.0"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 
@@ -27,8 +26,8 @@ sha2 = { version = "0.11", optional = true }
 lzma-rs = { version = "0.3", optional = true }
 
 # CLI tools
-clap = { version = "4", features = ["derive"] }
-anyhow = "1"
+clap = { version = "4", features = ["derive"], optional = true }
+anyhow = { version = "1", optional = true }
 
 [dev-dependencies]
 tempfile = "3.27"
@@ -36,9 +35,26 @@ assert_cmd = "2.2.2"
 predicates = "3.1"
 
 [features]
-default = ["crypto", "lzma"]
+default = ["cli", "crypto", "lzma"]
 
+# The command-line tools.
+cli = ["dep:clap", "dep:anyhow"]
 crypto = ["dep:aes", "dep:base64ct", "dep:cbc", "dep:rsa", "dep:rsa-keys", "dep:sha2"]
 lzma = ["dep:lzma-rs"]
 
+[[bin]]
+name = "aff-cat"
+required-features = ["cli"]
 
+[[bin]]
+name = "aff-info"
+required-features = ["cli"]
+
+[[bin]]
+name = "aff-verify"
+required-features = ["cli"]
+
+# Runs the three tools, which Cargo builds for a test only when their feature is on.
+[[test]]
+name = "test_cli_tools"
+required-features = ["cli"]
