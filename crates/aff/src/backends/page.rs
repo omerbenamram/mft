@@ -49,12 +49,6 @@ impl EncryptedPage {
     pub(crate) fn error(page_index: u64, why: &'static str) -> io::Error {
         io::Error::other(Self { page_index, why })
     }
-
-    /// Tells whether a read failed for this reason.
-    #[cfg(feature = "crypto")]
-    pub(crate) fn is_cause_of(error: &io::Error) -> bool {
-        error.get_ref().is_some_and(|cause| cause.is::<Self>())
-    }
 }
 
 /// Decoded pages, shared between the cache and the reads that use them.

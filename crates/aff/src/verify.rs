@@ -164,8 +164,6 @@ impl<'a> Verifier<'a> {
 
         #[cfg(feature = "crypto")]
         {
-            use crate::Error;
-            use crate::backends::page::EncryptedPage;
             use forensic_image::ReadAt as _;
             use sha2::{Digest as _, Sha256};
 
@@ -191,60 +189,43 @@ impl<'a> Verifier<'a> {
 
             let public_key = crate::crypto::pem::certificate_public_key(&certseg.data)?;
 
-            let (arg_net, bytes) = if sigmode == format::AF_SIGNATURE_MODE1 {
-                // Mode1: arg=0 and uncompressed page bytes for page segments.
-                //
-                // Important: AFFLIB hashes only the bytes returned by `af_get_page()`, which may be
-                // less than `page_size` for the final (partial) page. Do **not** include any
-                // implicit zero-padding in the hash input.
-                let page_index =
-                    format::page_number(segname).ok_or_else(|| Error::InvalidData {
-                        message: format!("MODE1 signature for non-page segment: {segname}"),
-                    })?;
+            let missing = || self.status_without(segname, SignatureStatus::MissingSegment);
+            let page =
+                format::page_number(segname).filter(|_| sigmode == format::AF_SIGNATURE_MODE1);
 
-                let page_size = self.img.page_size() as u64;
-                let base = page_index.saturating_mul(page_size);
-                let len = self.img.len();
-                let take = if base < len {
-                    (len - base).min(page_size) as usize
-                } else {
-                    0
-                };
-
-                let mut buf = vec![0u8; take];
-                if take > 0 {
-                    match self.img.read_exact_at(base, &mut buf) {
-                        Ok(()) => {}
-                        Err(e) if EncryptedPage::is_cause_of(&e) => {
-                            return Ok(SignatureStatus::NotDecrypted);
-                        }
-                        Err(e) => return Err(Error::Io(e)),
-                    }
+            // AFFLIB signs the name with the zero that ends it, the arg in network byte order, and
+            // the data.
+            let mut digest = Sha256::new().chain_update(segname).chain_update([0]);
+            if let Some(number) = page {
+                if !self.img.has_segment(segname)? {
+                    return missing();
                 }
+                // Mode 1: the arg is 0, and the data is the content of the page. The last page ends
+                // with the image: the zeros after it are not signed.
+                let page_size = self.img.page_size() as u64;
+                let start = number.saturating_mul(page_size);
+                let end = start.saturating_add(page_size).min(self.img.len());
 
-                (0u32.to_be_bytes(), buf)
+                // In parts, because the page size is a field of the file and can be 4 GiB.
+                digest.update([0; 4]);
+                let mut part = vec![0; 1024 * 1024];
+                for start in (start..end).step_by(part.len()) {
+                    let len = (end - start).min(part.len() as u64) as usize;
+                    self.img.read_exact_at(start, &mut part[..len])?;
+                    digest.update(&part[..len]);
+                }
             } else {
-                let Some(seg) = self.img.read_segment(segname)? else {
-                    return self.status_without(segname, SignatureStatus::MissingSegment);
+                let Some(segment) = self.img.read_segment(segname)? else {
+                    return missing();
                 };
-                (seg.arg.to_be_bytes(), seg.data)
-            };
-
-            // AFFLIB signs/verifies with:
-            // - segname including a terminating NUL byte
-            // - arg in network byte order
-            // - segment bytes
-            let digest = Sha256::new()
-                .chain_update(segname)
-                .chain_update([0])
-                .chain_update(arg_net)
-                .chain_update(&bytes)
-                .finalize();
+                digest.update(segment.arg.to_be_bytes());
+                digest.update(&segment.data);
+            }
 
             // The only reason to fail is that the signature is not one of this key and digest: it
             // can have any length and content.
             let ok = public_key
-                .pkcs1v15_verify_prehash::<Sha256>(&digest, &sig.data)
+                .pkcs1v15_verify_prehash::<Sha256>(&digest.finalize(), &sig.data)
                 .is_ok();
 
             Ok(if ok {

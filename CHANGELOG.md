@@ -87,6 +87,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `aff-verify` no longer says `Bad` for signatures that AFFLIB gets wrong itself, those of the encrypted
   form of a segment (`cert-sha256/aes256`). `affverify` does not check them either. It lists the bill
   of materials of a signed image (`affbom0`) as `BillOfMaterials`: its signature is not checked.
+- `aff-verify` no longer holds a whole page in memory to check its signature. The page size is a field
+  of the file, so a file of 2 KB could take 4 GiB. The signature of a page that the image does not
+  store is `MissingSegment`, where it was `Bad` after a check against zeros. A page-style signature
+  (mode 1) of a segment that is not a page is checked like any other, where it stopped the tool.
 - EWF reads past `u64::MAX` return `UnexpectedEof`. EWF readers reject oversized stored
   chunks before allocating buffers for them and avoid wrapping the limit for large sectors.
 - The `ntfs` crate reads fragmented `$MFT` data across extension records. If later

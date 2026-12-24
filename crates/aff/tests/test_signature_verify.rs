@@ -5,7 +5,7 @@
 
 #![cfg(feature = "crypto")]
 
-use aff::format::{AF_SIGNATURE_MODE0, AF_SIGNATURE_MODE1, SIGN256_CERT};
+use aff::format::{self, AF_SIGNATURE_MODE0, AF_SIGNATURE_MODE1, SIGN256_CERT};
 use aff::{AffImage, AffOpenOptions, SignatureStatus, Verifier};
 
 mod common;
@@ -131,7 +131,7 @@ fn a_raw_page_without_a_signature_is_reported() {
             .open(dir.path().join("image.afm"))
             .unwrap();
         let mut all = verify_all(&image);
-        all.retain(|(name, _)| name.starts_with("page") && name != "pagesize");
+        all.retain(|(name, _)| format::page_number(name).is_some());
         all
     };
 
@@ -286,4 +286,47 @@ fn a_certificate_that_cannot_verify_is_an_error() {
         verify(&none, "hello").unwrap_err(),
         "Invalid AFF data: cert-sha256 has no PEM certificate"
     );
+}
+
+/// The size of a page is a field of the file. A signature must not make the parser hold a page of
+/// that size, or go over the zeros of a page that is not stored.
+#[test]
+fn a_mode1_signature_of_a_page_that_is_not_stored_has_no_segment() {
+    let certificate = common::aff_fixture("recipient-2048.crt");
+    let names: Vec<_> = (0..1000).map(|n| format!("page{n}/sha256")).collect();
+    let image_size = common::aff_quad(u64::MAX);
+    let mut segments: Vec<common::Segment> = vec![
+        ("pagesize", b"", u32::MAX),
+        ("imagesize", &image_size, 2),
+        (SIGN256_CERT, &certificate, 0),
+    ];
+    segments.extend(
+        names
+            .iter()
+            .map(|name| (name.as_str(), &[0; 256][..], AF_SIGNATURE_MODE1)),
+    );
+
+    let file = common::temp_file(&common::aff1_file(&segments));
+    let image = AffOpenOptions::new().open(file.path()).unwrap();
+    let mut pages = verify_all(&image);
+    pages.retain(|(name, _)| format::page_number(name).is_some());
+    assert_eq!(pages.len(), 1000);
+    for (name, status) in pages {
+        assert_eq!(status, SignatureStatus::MissingSegment, "{name}");
+    }
+}
+
+/// AFFLIB reads mode 1 as mode 0 when the segment is not a page.
+#[test]
+fn a_mode1_signature_of_another_segment_covers_the_data_and_the_arg() {
+    let image = common::aff1(&[
+        (SIGN256_CERT, &common::aff_fixture("recipient-2048.crt"), 0),
+        ("hello", b"world", 123),
+        (
+            "hello/sha256",
+            &common::aff_fixture("hello-2048.sig"),
+            AF_SIGNATURE_MODE1,
+        ),
+    ]);
+    assert_eq!(verify(&image, "hello"), Ok(SignatureStatus::Good));
 }
