@@ -80,6 +80,15 @@ rexpect = "0.7"
 name = "mft_dump"
 required-features = ["mft_dump"]
 
+# Every test in these two files runs `mft_dump`, which Cargo builds only when its feature is on.
+[[test]]
+name = "test_cli"
+required-features = ["mft_dump"]
+
+[[test]]
+name = "test_cli_interactive"
+required-features = ["mft_dump"]
+
 [[bench]]
 name = "benchmark"
 path = "./src/benches/benchmark.rs"
