@@ -6,6 +6,7 @@ mod fixtures;
 
 use fixtures::*;
 use mft::mft::MftParser;
+#[cfg(feature = "mft_dump")]
 use std::collections::BTreeSet;
 
 /// Entries chosen to cover different record shapes in `samples/MFT`.
@@ -33,6 +34,7 @@ fn test_json_output_snapshots() {
 }
 
 /// Formats an entry list as an `mft_dump --ranges` argument.
+#[cfg(feature = "mft_dump")]
 fn ranges_arg(ids: impl IntoIterator<Item = u64>) -> String {
     ids.into_iter()
         .map(|id| id.to_string())
