@@ -697,7 +697,6 @@ mod tests {
     use crate::entry::tests::mft_reference_bytes;
     use crate::tests::fixtures::mft_sample;
     use crate::{MftEntry, MftParser};
-    use itertools::Itertools;
     use std::io::{self, Cursor, Read, Seek, SeekFrom};
     use std::path::PathBuf;
 
@@ -818,14 +817,31 @@ mod tests {
         paths
     }
 
+    /// `ids` in every order.
+    fn permutations(ids: &[u64]) -> Vec<Vec<u64>> {
+        let Some((&first, rest)) = ids.split_first() else {
+            return vec![Vec::new()];
+        };
+        permutations(rest)
+            .iter()
+            .flat_map(|order| {
+                (0..=order.len()).map(|at| {
+                    let mut order = order.clone();
+                    order.insert(at, first);
+                    order
+                })
+            })
+            .collect()
+    }
+
     /// Checks that each of `expected`'s entries gets its `/`-separated path, in every order.
     fn assert_paths_in_any_order(mft: &[u8], expected: &[(u64, &str)]) {
         let expected: Vec<(u64, PathBuf)> = expected
             .iter()
             .map(|&(id, path)| (id, path.split('/').collect()))
             .collect();
-        let ids = expected.iter().map(|&(id, _)| id);
-        for order in ids.permutations(expected.len()) {
+        let ids: Vec<u64> = expected.iter().map(|&(id, _)| id).collect();
+        for order in permutations(&ids) {
             assert_eq!(resolve_in_order(mft, &order), expected, "order {order:?}");
         }
     }

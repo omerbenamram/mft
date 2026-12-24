@@ -17,7 +17,6 @@ thiserror = "2"
 byteorder = "1"
 jiff = { version = "0.2.38", default-features = false, features = ["std", "alloc", "serde", "perf-inline"] }
 lru = "0.19.0"
-flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 bitflags = "2"
 aes = "0.9"
 des = "0.9"
@@ -26,26 +25,25 @@ openssl = { version = "0.10", features = ["vendored"] }
 clap = { version = "4", features = ["derive"] }
 hex = "0.4"
 
-# Shared random-access trait used by image backends.
-forensic-image = { path = "../forensic-image" }
-
 # Opens images of every format; re-exported as `ntfs::image`.
 disk-image = { path = "../disk-image" }
 
 # Reuse the existing MFT parser for record decoding (MIT/Apache).
-mft = { path = "../..", version = "0.11.0" }
+mft = { path = "../..", version = "0.11.0", default-features = false }
 
 [dev-dependencies]
 # Used by regression tests that validate file content hashes against `testdata/ntfs/ntfs1-gen2.xml`.
 sha1 = "0.11"
 assert_cmd = "2.2.2"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+# For `testdata/vm/fixtures.rs`, which several crates share.
+forensic-image = { path = "../forensic-image" }
 predicates = "3.1"
 tempfile = "3.27"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # Optional mount frontend: FUSE (Linux-only; `fuser` requires libfuse on non-Linux platforms).
 fuser = { version = "0.18.0", optional = true }
-libc = { version = "0.2", optional = true }
 
 [target.'cfg(windows)'.dependencies]
 # Optional mount frontend: Dokan
@@ -58,7 +56,7 @@ windows = { version = ">=0.59, <=0.62", optional = true, features = ["Win32_Foun
 [features]
 default = []
 
-fuse = ["dep:fuser", "dep:libc"]
+fuse = ["dep:fuser"]
 dokan = ["dep:dokan", "dep:windows", "dep:widestring"]
 
 [[bin]]

@@ -15,7 +15,7 @@ use evtx_recover::{
     FileRead, FileState, MAX_FILES, OnExisting, RECOVER_REPORT, RecoverOptions, Report,
     VolumeLocation, VolumeStatus,
 };
-use simplelog::{ColorChoice, ConfigBuilder, LevelFilter, TermLogger, TerminalMode};
+use log::{Level, LevelFilter};
 
 /// Recover Windows event logs from a disk image into .evtx files and recover-report.json.
 ///
@@ -59,6 +59,35 @@ struct Cli {
     verbose: u8,
 }
 
+/// Writes the log lines of the recovery to stderr: the time (UTC) and the level, then the target
+/// for debug lines. The parsers below it, `evtx` and `mft`, log each damaged structure they meet,
+/// so theirs are left out.
+struct StderrLogger;
+
+impl log::Log for StderrLogger {
+    /// The `log` macros compare the level with `log::max_level()` before they call the logger.
+    fn enabled(&self, metadata: &log::Metadata) -> bool {
+        !["evtx::", "mft::"]
+            .iter()
+            .any(|parser| metadata.target().starts_with(parser))
+    }
+
+    fn log(&self, record: &log::Record) {
+        if self.enabled(record.metadata()) {
+            let time = mft::Timestamp::now().strftime("%H:%M:%S");
+            let mut line = format!("{time} [{}] ", record.level());
+            if record.level() >= Level::Debug {
+                line += &format!("{}: ", record.target());
+            }
+            line += &format!("{}\n", record.args());
+            // One write for each line, so that the lines of several threads don't mix.
+            let _ = io::stderr().write_all(line.as_bytes());
+        }
+    }
+
+    fn flush(&self) {}
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let level = match cli.verbose {
@@ -66,16 +95,8 @@ fn main() -> ExitCode {
         1 => LevelFilter::Info,
         _ => LevelFilter::Debug,
     };
-    // Logging is diagnostics only; a terminal that can't take it changes nothing else.
-    let _ = TermLogger::init(
-        level,
-        ConfigBuilder::new()
-            .add_filter_ignore_str("evtx::")
-            .add_filter_ignore_str("mft::")
-            .build(),
-        TerminalMode::Stderr,
-        ColorChoice::Auto,
-    );
+    log::set_logger(&StderrLogger).expect("no other logger is set");
+    log::set_max_level(level);
     match run(&cli) {
         Ok(status) => status,
         Err(err) => {

@@ -51,6 +51,11 @@ implementation used for behavior parity and test vectors).
 
 For a human-maintained parity checklist against libewf, see [`COMPAT.md`](./COMPAT.md).
 
+## Cargo features
+
+- **`cli`** (default): the command-line tool `ewfinfo`; a crate that only reads or writes images
+  can leave it out
+
 ## Usage
 
 ### Read bytes from an image set
