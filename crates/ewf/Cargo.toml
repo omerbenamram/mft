@@ -18,14 +18,24 @@ lru = "0.19.0"
 md-5 = "0.11"
 sha1 = "0.11"
 getrandom = { version = "0.4", features = ["std"] }
-clap = { version = "4", features = ["derive"] }
-miette = { version = "7", features = ["fancy"] }
-dfxml = { path = "../dfxml" }
-jiff = { version = "0.2.38", default-features = false, features = ["std", "alloc", "tz-system", "tzdb-zoneinfo"] }
-textwrap = "0.16.4"
 quick-xml = "0.42.0"
 binrw = "0.15.2"
 bitflags = "2.13.2"
+
+# Only the `ewfinfo` tool uses these.
+clap = { version = "4", features = ["derive"], optional = true }
+miette = { version = "7", features = ["fancy-no-backtrace"], optional = true }
+dfxml = { path = "../dfxml", optional = true }
+jiff = { version = "0.2.38", default-features = false, features = ["std", "alloc", "tz-system", "tzdb-zoneinfo"], optional = true }
+textwrap = { version = "0.16.4", optional = true }
+
+[features]
+default = ["ewfinfo"]
+ewfinfo = ["dep:clap", "dep:miette", "dep:dfxml", "dep:jiff", "dep:textwrap"]
+
+[[bin]]
+name = "ewfinfo"
+required-features = ["ewfinfo"]
 
 [dev-dependencies]
 tempfile = "3.27"

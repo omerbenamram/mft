@@ -23,6 +23,7 @@ img.read_exact_at(0, &mut buf)?;
 
 ## Features
 
+- **`cli`** (default): the command-line tools; a crate that only reads images can leave it out
 - **`crypto`** (default): decrypt `/aes256` segments (read-side) + verify `/sha256` signatures (read-side)
 - **`lzma`** (default): LZMA page decompression (`AF_PAGE_COMP_ALG_LZMA`)
 

@@ -12,8 +12,8 @@ rust-version = "1.90"
 
 [dependencies]
 forensic-image = { path = "../forensic-image" }
-aff = { path = "../aff" }
-ewf = { path = "../ewf" }
+aff = { path = "../aff", default-features = false, features = ["crypto", "lzma"] }
+ewf = { path = "../ewf", default-features = false }
 vmdk = { path = "../vmdk" }
 vhdx = { path = "../vhdx" }
 
