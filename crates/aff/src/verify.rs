@@ -4,7 +4,10 @@
 //! named `"{segname}/sha256"`. The signing certificate is stored in the segment `cert-sha256` as
 //! a PEM-encoded X.509 certificate.
 //!
-//! This module provides read-side signature verification matching AFFLIB semantics.
+//! These signatures say nothing about a segment that was deleted together with its signature. The
+//! bill of materials does: `affsign` also stores a signed list of all segments and their hashes, in
+//! the segment `affbom<N>`. [`Verifier::verify_all`] checks the image against it. AFFLIB's
+//! `affverify` checks only the signature of the list, and accepts an image that lacks a listed page.
 //!
 //! ## Example
 //!
@@ -12,16 +15,22 @@
 //! use aff::{AffOpenOptions, Verifier};
 //!
 //! let img = AffOpenOptions::new().open("image.aff")?;
-//! let v = Verifier::new(&img);
-//! let status = v.verify_segment("pagesize")?;
-//! println!("{status:?}");
+//! for result in Verifier::new(&img).verify_all()? {
+//!     let check = result?;
+//!     if check.status.fails(&check.segment) {
+//!         println!("{:?}\t{}", check.status, check.segment);
+//!     }
+//! }
 //! # Ok::<(), aff::Error>(())
 //! ```
 
+use crate::backends::PageCopy;
+use crate::crypto::bill::{Bill, Entry};
 use crate::crypto::pem::certificate_public_key;
 use crate::{AffImage, Result, format};
+use rsa::PublicKey;
 use sha2::{Digest as _, Sha256};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// The segments that AFFLIB writes into each file that it creates, and whose copies in the files of
 /// an AFD directory it does not keep alike: the version of AFFLIB that created the file, its type
@@ -31,21 +40,36 @@ use std::collections::BTreeSet;
 /// AFFLIB signs the copy of one file, the one that the file system lists first.
 const DIFFERS_BETWEEN_FILES: [&str; 3] = ["afflib_version", "aff_file_type", "badsectors"];
 
-/// Signature verification outcome.
+/// The args that AFFLIB gives to a compressed page: each algorithm, without and with the flag that
+/// says that it compressed as well as it can.
+const COMPRESSED_PAGE_ARGS: [u32; 6] = {
+    const ZLIB: u32 = format::AF_PAGE_COMPRESSED | format::AF_PAGE_COMP_ALG_ZLIB;
+    const LZMA: u32 = format::AF_PAGE_COMPRESSED | format::AF_PAGE_COMP_ALG_LZMA;
+    const ZERO: u32 = format::AF_PAGE_COMPRESSED | format::AF_PAGE_COMP_ALG_ZERO;
+    const MAX: u32 = format::AF_PAGE_COMP_MAX;
+    [ZLIB, ZLIB | MAX, LZMA, LZMA | MAX, ZERO, ZERO | MAX]
+};
+
+/// The outcome of the check of a segment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SignatureStatus {
     /// The segment verified successfully.
     Good,
     /// The signature segment is missing.
     MissingSignature,
-    /// The segment is a chain-of-custody bill of materials (`affbom<N>`). It has no signature
-    /// segment: its signature is part of its content, and this crate does not check it.
-    BillOfMaterials,
+    /// The segment is a bill of materials with a good signature, by another certificate than the
+    /// `cert-sha256` of the image. `affcopy -k` adds one when another person copies a signed image.
+    OtherSigner,
+    /// The image has no bill of materials with the signature of its own certificate, so nothing
+    /// shows whether segments were removed from it. [`Verifier::verify_all`] gives this status to
+    /// the segment `cert-sha256`.
+    NoBillOfMaterials,
     /// The signing certificate segment (`cert-sha256`) is missing.
     MissingCertificate,
     /// The segment being verified is missing.
     MissingSegment,
-    /// The signature did not verify.
+    /// The signature did not verify, the segment is not the one that a bill of materials lists, or
+    /// the page is damaged and does not decode.
     Bad,
     /// Unsupported signature mode (unknown arg in the `*/sha256` segment).
     UnsupportedMode(u32),
@@ -58,14 +82,14 @@ pub enum SignatureStatus {
 impl SignatureStatus {
     /// Tells whether this status of the segment `name` means that the image does not verify.
     ///
-    /// Every status but `Good` and `BillOfMaterials` does, with one exception. Of the segments
+    /// Every status but `Good` and `OtherSigner` does, with one exception. Of the segments
     /// without a signature, only those that decide the content of the image count: the pages, the
     /// page size and the image size. AFFLIB's `affverify` rejects only the pages. A size that
     /// someone changed, and whose signature they removed, changes the content too, and would show
     /// nowhere else.
     pub fn fails(self, name: &str) -> bool {
         match self {
-            Self::Good | Self::BillOfMaterials => false,
+            Self::Good | Self::OtherSigner => false,
             Self::MissingSignature => {
                 let sizes = [
                     format::SEG_PAGESIZE,
@@ -77,6 +101,18 @@ impl SignatureStatus {
             _ => true,
         }
     }
+}
+
+/// The result of one check of [`Verifier::verify_all`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Verification {
+    /// The segment, under the name that it has when it is decrypted.
+    pub segment: String,
+    /// The bill of materials (`affbom<N>`) that lists the segment, when the check was against its
+    /// hash there, and `None` when it was against the signature of the segment itself.
+    pub bill: Option<String>,
+    /// The outcome.
+    pub status: SignatureStatus,
 }
 
 /// Signature verification helper bound to a specific [`AffImage`].
@@ -106,6 +142,10 @@ impl<'a> Verifier<'a> {
     /// Of `afflib_version`, `aff_file_type` and `badsectors` one is enough: AFFLIB writes them into
     /// each file, does not keep the copies alike, and signs only one of them.
     ///
+    /// A bill of materials (`affbom<N>`) has its signature in its content, with the certificate that
+    /// it was made with, and that is what counts for it. This does not check the segments that it
+    /// lists: [`Verifier::verify_all`] does.
+    ///
     /// ## Example
     ///
     /// ```no_run
@@ -118,64 +158,36 @@ impl<'a> Verifier<'a> {
     /// # Ok::<(), aff::Error>(())
     /// ```
     pub fn verify_segment(&self, segname: &str) -> Result<SignatureStatus> {
-        let sigseg = format!("{segname}{}", format::SIG256_SUFFIX);
-
-        let Some(sig) = self.img.read_segment(&sigseg)? else {
-            return Ok(if format::is_bill_of_materials(segname) {
-                SignatureStatus::BillOfMaterials
-            } else {
-                SignatureStatus::MissingSignature
-            });
-        };
-
-        let sigmode = sig.arg;
-        if sigmode != format::AF_SIGNATURE_MODE0 && sigmode != format::AF_SIGNATURE_MODE1 {
-            return Ok(SignatureStatus::UnsupportedMode(sigmode));
-        }
-
-        let Some(certseg) = self.img.read_segment(format::SIGN256_CERT)? else {
-            return self.status_without(format::SIGN256_CERT, SignatureStatus::MissingCertificate);
-        };
-
-        let public_key = certificate_public_key(&certseg.data)?;
-
-        let digests = self.digests(segname, sigmode)?;
-        if digests.is_empty() {
-            return self.status_without(segname, SignatureStatus::MissingSegment);
-        }
-
-        // The only reason to fail is that the signature is not one of this key and digest: it
-        // can have any length and content.
-        let fits = |digest: &[u8; 32]| {
-            let verified = public_key.pkcs1v15_verify_prehash::<Sha256>(digest, &sig.data);
-            verified.is_ok()
-        };
-        // Every copy must fit. The image has the largest `imagesize` of its files, and another
-        // program can read another copy than this crate does.
-        let ok = if DIFFERS_BETWEEN_FILES.contains(&segname) {
-            digests.iter().any(fits)
-        } else {
-            digests.iter().all(fits)
-        };
-
-        Ok(if ok {
-            SignatureStatus::Good
-        } else {
-            SignatureStatus::Bad
-        })
+        let signer = self.signer()?;
+        let bills = self.bills(segname, signer.as_ref())?;
+        self.signature_status(signer.as_ref(), &bills, &mut Hashes::new(self.img, segname))
     }
 
-    /// Verifies the signature of every segment of a signed image, as AFFLIB's `affverify` does.
+    /// Verifies a signed image: the signature of every segment, as AFFLIB's `affverify` does, and
+    /// every segment that a bill of materials lists.
     ///
-    /// Each segment comes once, under the name that it has when it is decrypted. A segment without
-    /// a signature has the status `MissingSignature`, and [`SignatureStatus::fails`] tells whether
-    /// that leaves the content of the image without protection. A signature without its segment
-    /// is `MissingSegment`. There are no results for an image that is not signed at all.
+    /// Each segment comes once with the check of its signature, under the name that it has when it
+    /// is decrypted. A segment without a signature has the status `MissingSignature`, and
+    /// [`SignatureStatus::fails`] tells whether that leaves the content of the image without
+    /// protection. A signature without its segment is `MissingSegment`. There are no results for
+    /// an image that is not signed at all.
+    ///
+    /// A segment that is not as a bill of materials lists it comes once more for each such bill,
+    /// which [`Verification::bill`] names. It is `MissingSegment` when it was deleted, and `Bad` when
+    /// it was changed. The segments that are as listed do not come again: the status of the bill
+    /// itself, `Good` or `OtherSigner`, stands for them. The list of a bill whose own signature is
+    /// `Bad` is not used. An image without a bill of its own signer has the status
+    /// `NoBillOfMaterials`, because `affsign` always adds one.
     ///
     /// A signature of the encrypted form of a segment (`cert-sha256/aes256/sha256`) is not checked,
     /// and nothing says so in the results, because it is no evidence: AFFLIB computes it over
     /// memory that it has already freed (`af_update_segf`), so it often does not fit, and
     /// `affverify` does not look at it. The signature of the content (`cert-sha256/sha256`) counts.
+    ///
+    /// ## Errors
+    ///
+    /// Fails when the certificate of the image cannot be used, or when a bill of materials has a
+    /// good signature and a list that is not in the form that AFFLIB writes.
     ///
     /// ## Example
     ///
@@ -183,15 +195,15 @@ impl<'a> Verifier<'a> {
     /// use aff::{AffImage, Verifier};
     ///
     /// let img = AffImage::open("image.aff")?;
-    /// for result in Verifier::new(&img).verify_all() {
-    ///     let (name, status) = result?;
-    ///     println!("{status:?}\t{name}");
+    /// for result in Verifier::new(&img).verify_all()? {
+    ///     let check = result?;
+    ///     println!("{:?}\t{}", check.status, check.segment);
     /// }
     /// # Ok::<(), aff::Error>(())
     /// ```
-    pub fn verify_all(&self) -> impl Iterator<Item = Result<(String, SignatureStatus)>> {
+    pub fn verify_all(&self) -> Result<impl Iterator<Item = Result<Verification>>> {
         let mut is_signed = false;
-        let mut names = BTreeSet::new();
+        let mut subjects = BTreeMap::<String, Subject>::new();
         for stored in self.img.segment_names() {
             let signed = stored.strip_suffix(format::SIG256_SUFFIX);
             let name = signed.unwrap_or(&stored);
@@ -201,30 +213,195 @@ impl<'a> Verifier<'a> {
                 || format::is_bill_of_materials(name);
             // AFFLIB leaves segments without a name where it has deleted one.
             if !name.is_empty() {
-                names.insert(name.to_string());
+                subjects.entry(name.to_string()).or_default().is_stored = true;
             }
         }
 
+        let signer = self.signer()?;
         let mut raw_pages = 0..self.img.raw_page_count();
-        if !is_signed {
-            names.clear();
+        let mut bills = Vec::new();
+        if is_signed {
+            for name in subjects.keys() {
+                bills.extend(self.bills(name, signer.as_ref())?);
+            }
+        } else {
+            subjects.clear();
             raw_pages = 0..0;
         }
+        for (index, bill) in bills.iter_mut().enumerate() {
+            for entry in std::mem::take(&mut bill.entries) {
+                let subject = subjects.entry(entry.segment).or_default();
+                subject.listed.insert((index, entry.mode, entry.sha256));
+            }
+        }
+
+        let has_own_bill = bills
+            .iter()
+            .any(|bill| bill.status != SignatureStatus::OtherSigner);
+        let no_bill = (is_signed && !has_own_bill).then(|| Verification {
+            segment: format::SIGN256_CERT.to_string(),
+            bill: None,
+            status: SignatureStatus::NoBillOfMaterials,
+        });
 
         // The page size is a field of the file, so there can be any number of raw pages: they are
-        // not collected. Some are among the names already, through their signatures.
-        let listed = if raw_pages.is_empty() {
-            BTreeSet::new()
-        } else {
-            names.clone()
-        };
+        // not collected. Some are among the subjects already, through their signatures or a bill.
+        let mut known = BTreeSet::new();
+        for (name, subject) in &mut subjects {
+            if let Some((_, number)) = self.img.raw_page(name) {
+                subject.is_stored |= raw_pages.contains(&number);
+                known.insert(number);
+            }
+        }
         let raw_pages = raw_pages
-            .map(|number| format!("page{number}"))
-            .filter(move |name| !listed.contains(name));
-        names
+            .filter(move |number| !known.contains(number))
+            .map(|number| {
+                let subject = Subject {
+                    is_stored: true,
+                    ..Subject::default()
+                };
+                (format!("page{number}"), subject)
+            });
+        let checks = subjects
             .into_iter()
             .chain(raw_pages)
-            .map(|name| self.verify_segment(&name).map(|status| (name, status)))
+            .flat_map(move |(name, subject)| {
+                let mut checks = Vec::new();
+                let done = self.check(&name, &subject, signer.as_ref(), &bills, &mut checks);
+                checks.into_iter().map(Ok).chain(done.err().map(Err))
+            });
+        Ok(no_bill.map(Ok).into_iter().chain(checks))
+    }
+
+    /// Adds the results for one segment to `checks`.
+    fn check(
+        &self,
+        name: &str,
+        subject: &Subject,
+        signer: Option<&PublicKey>,
+        bills: &[SignedBill],
+        checks: &mut Vec<Verification>,
+    ) -> Result<()> {
+        let mut hashes = Hashes::new(self.img, name);
+        if subject.is_stored {
+            checks.push(Verification {
+                segment: name.to_string(),
+                bill: None,
+                status: self.signature_status(signer, bills, &mut hashes)?,
+            });
+        }
+        for (bill, mode, sha256) in &subject.listed {
+            let status = self.listed_status(*mode, sha256, &mut hashes)?;
+            if status != SignatureStatus::Good {
+                checks.push(Verification {
+                    segment: name.to_string(),
+                    bill: Some(bills[*bill].name.clone()),
+                    status,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// The status of a segment by its own signature.
+    fn signature_status(
+        &self,
+        signer: Option<&PublicKey>,
+        bills: &[SignedBill],
+        hashes: &mut Hashes,
+    ) -> Result<SignatureStatus> {
+        let segment = self.signature_segment_status(signer, hashes)?;
+        // A bill has its signature in its content. It has a signature segment too when someone
+        // removed all signatures (`affsign -Z`) and signed the image again.
+        let own = bills.iter().filter(|bill| bill.name == hashes.name);
+        let worst =
+            own.map(|bill| bill.status)
+                .chain([segment])
+                .max_by_key(|status| match status {
+                    SignatureStatus::MissingSignature => 0,
+                    SignatureStatus::Good => 1,
+                    SignatureStatus::OtherSigner => 2,
+                    _ => 3,
+                });
+        Ok(worst.unwrap_or(segment))
+    }
+
+    /// The status of a segment by the segment with its signature.
+    fn signature_segment_status(
+        &self,
+        signer: Option<&PublicKey>,
+        hashes: &mut Hashes,
+    ) -> Result<SignatureStatus> {
+        let sigseg = format!("{}{}", hashes.name, format::SIG256_SUFFIX);
+        let Some(sig) = self.img.read_segment(&sigseg)? else {
+            return Ok(SignatureStatus::MissingSignature);
+        };
+        let Some(form) = hashes.form(sig.arg) else {
+            return Ok(SignatureStatus::UnsupportedMode(sig.arg));
+        };
+        let Some(signer) = signer else {
+            return self.status_without(format::SIGN256_CERT, SignatureStatus::MissingCertificate);
+        };
+        // The only reason to fail is that the signature is not one of this key and hash: it can
+        // have any length and content.
+        self.status(hashes, form, |hash| {
+            let verified = signer.pkcs1v15_verify_prehash::<Sha256>(hash, &sig.data);
+            verified.is_ok()
+        })
+    }
+
+    /// The status of a segment by its hash in a bill of materials.
+    fn listed_status(
+        &self,
+        mode: u32,
+        sha256: &[u8; 32],
+        hashes: &mut Hashes,
+    ) -> Result<SignatureStatus> {
+        let Some(form) = hashes.form(mode) else {
+            return Ok(SignatureStatus::UnsupportedMode(mode));
+        };
+        let status = self.status(hashes, form, |hash| hash == sha256)?;
+        if status != SignatureStatus::Bad || form == Form::Stored {
+            return Ok(status);
+        }
+        // `affcopy -k` signs a page with an arg of 0, and lists it with the arg that the page has in
+        // the image that it copies. The copy can be compressed in another way. The hash covers the
+        // content of the page with any of these args, so to accept them all hides no change.
+        let stored_arg = hashes.page_arg;
+        for arg in stored_arg.into_iter().chain(COMPRESSED_PAGE_ARGS) {
+            let status = self.status(hashes, Form::Page { arg }, |hash| hash == sha256)?;
+            if status == SignatureStatus::Good {
+                return Ok(status);
+            }
+        }
+        Ok(SignatureStatus::Bad)
+    }
+
+    /// The status of a segment whose copies have to fit what `fits` accepts.
+    ///
+    /// Every copy must fit. The image has the largest `imagesize` of its files, and another program
+    /// can read another copy than this crate does.
+    fn status(
+        &self,
+        hashes: &mut Hashes,
+        form: Form,
+        fits: impl Fn(&[u8; 32]) -> bool,
+    ) -> Result<SignatureStatus> {
+        let name = hashes.name;
+        let copies = hashes.of(form)?;
+        if copies.is_empty() {
+            return self.status_without(name, SignatureStatus::MissingSegment);
+        }
+        let good = if DIFFERS_BETWEEN_FILES.contains(&name) {
+            copies.iter().flatten().any(fits)
+        } else {
+            copies.iter().all(|hash| hash.as_ref().is_some_and(&fits))
+        };
+        Ok(if good {
+            SignatureStatus::Good
+        } else {
+            SignatureStatus::Bad
+        })
     }
 
     /// The status of a signature when the image has no segment `name` to read: `NotDecrypted`
@@ -238,33 +415,140 @@ impl<'a> Verifier<'a> {
         })
     }
 
-    /// The SHA-256 hashes that a signature of the segment `name` can cover, one for each different
-    /// copy that the files of the image have.
-    ///
-    /// AFFLIB signs the name with the zero that ends it, the arg in network byte order, and the
-    /// data. In mode 1 the arg of a page is 0, and the data is the page as AFFLIB's `af_get_page`
-    /// gives it. That is what the page segment holds: it has no zeros up to the page size.
-    fn digests(&self, name: &str, mode: u32) -> Result<BTreeSet<[u8; 32]>> {
-        let named = Sha256::new().chain_update(name).chain_update([0]);
-        let is_page = mode == format::AF_SIGNATURE_MODE1 && format::page_number(name).is_some();
-        let mut digests = BTreeSet::new();
-        for file in 0..self.img.file_count() {
-            let mut digest = named.clone();
-            let found = if is_page {
-                digest.update([0; 4]);
-                let mut hash = |part: &[u8]| digest.update(part);
-                self.img.visit_page_copy(file, name, &mut hash)?
-            } else if let Some(segment) = self.img.read_copy(file, name)? {
-                digest.update(segment.arg.to_be_bytes());
-                digest.update(&segment.data);
-                true
-            } else {
-                false
-            };
-            if found {
-                digests.insert(digest.finalize().into());
-            }
+    /// The key of the certificate in `cert-sha256`, when the image has one that it can read.
+    fn signer(&self) -> Result<Option<PublicKey>> {
+        let certificate = self.img.read_segment(format::SIGN256_CERT)?;
+        certificate
+            .map(|segment| certificate_public_key(&segment.data))
+            .transpose()
+    }
+
+    /// Reads the bill of materials `name`: each different copy that the files of the image have.
+    /// There is none when the segment is not a bill of materials.
+    fn bills(&self, name: &str, signer: Option<&PublicKey>) -> Result<Vec<SignedBill>> {
+        if !format::is_bill_of_materials(name) {
+            return Ok(Vec::new());
         }
-        Ok(digests)
+        let mut copies = BTreeSet::new();
+        for file in 0..self.img.file_count() {
+            copies.extend(self.img.read_copy(file, name)?.map(|segment| segment.data));
+        }
+        let bill = |status, entries| SignedBill {
+            name: name.to_string(),
+            status,
+            entries,
+        };
+        if copies.is_empty() {
+            let status = self.status_without(name, SignatureStatus::MissingSegment)?;
+            return Ok(vec![bill(status, Vec::new())]);
+        }
+        let read = |data: Vec<u8>| {
+            Ok(match Bill::read(name, &data)? {
+                None => bill(SignatureStatus::Bad, Vec::new()),
+                Some(read) if Some(&read.signer) == signer => {
+                    bill(SignatureStatus::Good, read.entries)
+                }
+                Some(read) => bill(SignatureStatus::OtherSigner, read.entries),
+            })
+        };
+        copies.into_iter().map(read).collect()
+    }
+}
+
+/// What there is to check of the segments with one name.
+#[derive(Default)]
+struct Subject {
+    /// Whether the image stores the segment, or a signature of it.
+    is_stored: bool,
+    /// The bills of materials that list the segment, by their index, with the mode and the hash
+    /// that they give for it.
+    listed: BTreeSet<(usize, u32, [u8; 32])>,
+}
+
+/// A bill of materials of the image.
+struct SignedBill {
+    name: String,
+    status: SignatureStatus,
+    /// What it lists, when its signature is good.
+    entries: Vec<Entry>,
+}
+
+/// What the hash of a segment covers, besides its name.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Form {
+    /// The arg and the data of the segment.
+    Stored,
+    /// This arg, and the page as AFFLIB's `af_get_page` gives it. That is what the page segment
+    /// holds: it has no zeros up to the page size.
+    Page { arg: u32 },
+}
+
+/// The SHA-256 hashes of a segment, one for each different copy that the files of the image have, and
+/// `None` for a page that is damaged and does not decode. Each form is computed once, when it is
+/// needed.
+struct Hashes<'a> {
+    img: &'a AffImage,
+    name: &'a str,
+    known: BTreeMap<Form, BTreeSet<Option<[u8; 32]>>>,
+    /// The arg of the page segment, once a hash of [`Form::Page`] was computed.
+    page_arg: Option<u32>,
+}
+
+impl<'a> Hashes<'a> {
+    fn new(img: &'a AffImage, name: &'a str) -> Self {
+        Self {
+            img,
+            name,
+            known: BTreeMap::new(),
+            page_arg: None,
+        }
+    }
+
+    /// What a signature of this mode covers, or `None` when the mode is unknown. In mode 1 the arg
+    /// of a page is 0. AFFLIB reads mode 1 as mode 0 for a segment that is not a page.
+    fn form(&self, mode: u32) -> Option<Form> {
+        match mode {
+            format::AF_SIGNATURE_MODE1 if format::page_number(self.name).is_some() => {
+                Some(Form::Page { arg: 0 })
+            }
+            format::AF_SIGNATURE_MODE0 | format::AF_SIGNATURE_MODE1 => Some(Form::Stored),
+            _ => None,
+        }
+    }
+
+    /// AFFLIB hashes the name with the zero that ends it, the arg in network byte order, and the
+    /// data.
+    fn of(&mut self, form: Form) -> Result<&BTreeSet<Option<[u8; 32]>>> {
+        if !self.known.contains_key(&form) {
+            let named = Sha256::new().chain_update(self.name).chain_update([0]);
+            let mut hashes = BTreeSet::new();
+            for file in 0..self.img.file_count() {
+                let mut hash = named.clone();
+                match form {
+                    Form::Stored => {
+                        let Some(segment) = self.img.read_copy(file, self.name)? else {
+                            continue;
+                        };
+                        hash.update(segment.arg.to_be_bytes());
+                        hash.update(&segment.data);
+                    }
+                    Form::Page { arg } => {
+                        hash.update(arg.to_be_bytes());
+                        let mut visit = |part: &[u8]| hash.update(part);
+                        match self.img.visit_page_copy(file, self.name, &mut visit)? {
+                            PageCopy::Missing => continue,
+                            PageCopy::Damaged => {
+                                hashes.insert(None);
+                                continue;
+                            }
+                            PageCopy::Visited { arg } => self.page_arg = Some(arg),
+                        }
+                    }
+                }
+                hashes.insert(Some(hash.finalize().into()));
+            }
+            self.known.insert(form, hashes);
+        }
+        Ok(&self.known[&form])
     }
 }

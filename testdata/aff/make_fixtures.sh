@@ -9,12 +9,14 @@
 #
 #   sealed.bin       an encrypted AFF1 image (passphrase `password`), sealed for the keys
 #                    `recipient-1024`, `recipient-2048` and `recipient-4096`, in that order
-#   signed.bin       an AFF1 image, signed with `recipient-2048`: metadata segments in mode 0, and
-#                    pages in mode 1
+#   signed.bin       an AFF1 image, signed with `recipient-2048`: every segment in mode 0, and the
+#                    pages in mode 1 in the bill of materials (`affbom0`)
 #   encrypted-signed.bin  an AFF1 image that is encrypted with AFFLIB's defaults (passphrase
 #                    `password`), which compress the pages, and then signed with `recipient-2048`.
 #                    AFFLIB encrypts the size of the image too
-#   content.raw      the content of all three: two pages of 4096 bytes and a last one of 8 bytes
+#   copied.bin       a copy of `signed.bin` that `affcopy` signed with `recipient-4096`: it has the
+#                    signatures and the bill of materials of `signed.bin`, and a second bill
+#   content.raw      the content of all four: two pages of 4096 bytes and a last one of 8 bytes
 #   recipient-*.key  the private keys (PKCS#8, PEM), and *.crt their certificates
 #   *-pkcs1.key      the same key as PKCS#1, and *-encrypted*.key both forms with a passphrase
 #   ec.crt           a certificate whose key is not RSA
@@ -52,7 +54,10 @@ mv sealed.aff sealed.bin
 
 affconvert -q -s4k -o signed.aff content.raw
 affsign -k $key.key -c $key.crt signed.aff
+printf 'Copied by a second person <for a test>' |
+  affcopy -n -k recipient-4096.key -c recipient-4096.crt signed.aff copied.aff
 mv signed.aff signed.bin
+mv copied.aff copied.bin
 
 export AFFLIB_PASSPHRASE=password
 affconvert -q -s4k -o encrypted-signed.aff content.raw

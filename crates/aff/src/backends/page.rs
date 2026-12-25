@@ -153,7 +153,7 @@ pub(crate) fn decode_page(
             #[cfg(not(feature = "lzma"))]
             {
                 Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
+                    io::ErrorKind::Unsupported,
                     "AFF page uses LZMA compression but feature `lzma` is disabled",
                 ))
             }

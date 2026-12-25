@@ -1,13 +1,17 @@
 //! Verifying the signatures of segments.
 //!
-//! `signed.bin` was signed by AFFLIB. The signatures in the other tests were made with `openssl`,
-//! and the tests put the segments together.
+//! `signed.bin`, `encrypted-signed.bin` and `copied.bin` were signed by AFFLIB. The signatures in the
+//! other tests were made with `openssl`, and the tests put the segments together. The tests also sign
+//! bills of materials, the lists of segments that AFFLIB adds.
 
 #![cfg(feature = "crypto")]
 
 use aff::format::{self, AF_SIGNATURE_MODE0, AF_SIGNATURE_MODE1, SIGN256_CERT};
 use aff::{AffImage, AffOpenOptions, SignatureStatus, Verifier};
+use base64ct::{Base64, Encoding as _};
 use forensic_image::ReadAt as _;
+use rsa::pkcs8::DecodePrivateKey as _;
+use sha2::{Digest as _, Sha256};
 
 mod common;
 
@@ -18,18 +22,84 @@ fn verify(image: &[u8], segment: &str) -> Result<SignatureStatus, String> {
         .map_err(|e| e.to_string())
 }
 
-/// The status of every segment of an image that is not `Good`.
+/// The results of an image that are not `Good`.
 fn not_good(image: &AffImage) -> Vec<(String, SignatureStatus)> {
     let mut all = verify_all(image);
     all.retain(|(_, status)| *status != SignatureStatus::Good);
     all
 }
 
+/// The status of every segment of an image. A check of `page1` against the bill of materials
+/// `affbom0` has the name `page1 in affbom0`.
 fn verify_all(image: &AffImage) -> Vec<(String, SignatureStatus)> {
-    Verifier::new(image)
-        .verify_all()
-        .collect::<Result<_, _>>()
-        .unwrap()
+    let verifier = Verifier::new(image);
+    let named = verifier.verify_all().unwrap().map(|result| {
+        let check = result.unwrap();
+        let name = match check.bill {
+            Some(bill) => format!("{} in {bill}", check.segment),
+            None => check.segment,
+        };
+        (name, check.status)
+    });
+    named.collect()
+}
+
+/// Expected results.
+fn results(expected: &[(&str, SignatureStatus)]) -> Vec<(String, SignatureStatus)> {
+    let owned = expected
+        .iter()
+        .map(|(name, status)| (name.to_string(), *status));
+    owned.collect()
+}
+
+/// The hash of a segment in a bill of materials.
+fn sha256(name: &str, arg: u32, data: &[u8]) -> [u8; 32] {
+    let hash = Sha256::new()
+        .chain_update(name)
+        .chain_update([0])
+        .chain_update(arg.to_be_bytes());
+    hash.chain_update(data).finalize().into()
+}
+
+/// A bill of materials as AFFLIB writes it, with these lines for its list, signed by
+/// `recipient-<bits>`.
+fn bill_with_list(bits: u32, list: &str) -> Vec<u8> {
+    let certificate = common::aff_fixture(&format!("recipient-{bits}.crt"));
+    let certificate = String::from_utf8(certificate).unwrap();
+    let text = format!(
+        "<affbom version=\"1\">\n  <date type='ISO 8601'>2026-12-25T05:42:53</date>\n  \
+         <program>afcopy</program>\n  <signingcertificate>\n{certificate}  </signingcertificate>\n  \
+         <affsegments>\n{list}</affsegments>\n</affbom>\n"
+    );
+    let key = common::aff_fixture(&format!("recipient-{bits}.key"));
+    let key = rsa::PrivateKey::from_pkcs8_pem(std::str::from_utf8(&key).unwrap()).unwrap();
+    let signature = key.pkcs1v15_sign::<Sha256>(text.as_bytes()).unwrap();
+
+    let mut bill = text.into_bytes();
+    for line in Base64::encode_string(&signature).as_bytes().chunks(64) {
+        bill.extend_from_slice(line);
+        bill.push(b'\n');
+    }
+    bill
+}
+
+/// A bill of materials that lists segments: the name, the mode, and the hash of each.
+fn bill(bits: u32, entries: &[(&str, u32, [u8; 32])]) -> Vec<u8> {
+    let line = |(name, mode, hash): &(&str, u32, [u8; 32])| {
+        let hash = Base64::encode_string(hash);
+        format!(
+            "<segmenthash segname='{name}' sigmode='{mode}' alg='sha256'>\n{hash}\n</segmenthash>\n"
+        )
+    };
+    bill_with_list(bits, &entries.iter().map(line).collect::<String>())
+}
+
+/// The results that are not `Good` of `signed.bin` without some segments and with others.
+fn not_good_in_signed(
+    removed: &[&str],
+    added: &[common::Segment],
+) -> Vec<(String, SignatureStatus)> {
+    not_good(&common::open(&common::signed_with(removed, added)).unwrap())
 }
 
 /// An image whose only page has 8 bytes, with a mode 1 signature.
@@ -47,13 +117,12 @@ fn signed_page(segment: &str) -> Vec<u8> {
     ])
 }
 
-/// `affverify` accepts both images. Its bill of materials has no signature segment.
+/// `affverify` accepts both images.
 ///
 /// In the encrypted image AFFLIB also signed the encrypted form of some segments, over memory that
 /// it had already freed. Those signatures do not fit, and `affverify` does not look at them.
 #[test]
 fn verifies_an_image_signed_by_afflib() {
-    let bill = ("affbom0".to_string(), SignatureStatus::BillOfMaterials);
     let mut opts = AffOpenOptions::new();
     for (name, passphrase) in [
         ("signed.bin", None),
@@ -61,7 +130,7 @@ fn verifies_an_image_signed_by_afflib() {
     ] {
         opts.passphrase = passphrase.map(str::to_string);
         let image = opts.open(common::aff_fixture_path(name)).unwrap();
-        assert_eq!(not_good(&image), std::slice::from_ref(&bill), "{name}");
+        assert_eq!(not_good(&image), [], "{name}");
 
         let all = verify_all(&image);
         for segment in [
@@ -71,6 +140,7 @@ fn verifies_an_image_signed_by_afflib() {
             "imagesize",
             "cert-sha256",
             "parity0",
+            "affbom0",
         ] {
             let good = (segment.to_string(), SignatureStatus::Good);
             assert_eq!(all.iter().filter(|&s| *s == good).count(), 1, "{segment}");
@@ -113,9 +183,7 @@ fn signed_afd(added: &[common::Segment]) -> tempfile::TempDir {
 
 fn not_good_in_afd(added: &[common::Segment]) -> Vec<(String, SignatureStatus)> {
     let dir = signed_afd(added);
-    let mut all = not_good(&AffImage::open(dir.path()).unwrap());
-    all.retain(|(_, status)| *status != SignatureStatus::BillOfMaterials);
-    all
+    not_good(&AffImage::open(dir.path()).unwrap())
 }
 
 /// `affverify` accepts such an image. The signature of `aff_file_type` is the one of `AFF`, because
@@ -145,8 +213,205 @@ fn a_changed_copy_in_another_file_of_an_afd_is_reported() {
         // Neither copy is the signed one then.
         ("aff_file_type", b"AFM", 0),
     ] {
-        let bad = (changed.0.to_string(), SignatureStatus::Bad);
-        assert_eq!(not_good_in_afd(&[changed]), [bad]);
+        let mut bad = vec![(changed.0, SignatureStatus::Bad)];
+        let listed = format!("{} in affbom0", changed.0);
+        // AFFLIB does not list the certificate in the first bill of materials.
+        if changed.0 != SIGN256_CERT {
+            bad.push((&listed, SignatureStatus::Bad));
+        }
+        assert_eq!(not_good_in_afd(&[changed]), results(&bad));
+    }
+}
+
+/// `affverify` accepts an image that lost a page and its signature: no signature that is left says
+/// anything about the page. The signed list of segments does.
+#[test]
+fn a_segment_deleted_with_its_signature_is_reported() {
+    for deleted in ["page1", "page2", "imagesize", "md5"] {
+        assert_eq!(
+            not_good_in_signed(&[deleted, &format!("{deleted}/sha256")], &[]),
+            results(&[(
+                &format!("{deleted} in affbom0"),
+                SignatureStatus::MissingSegment
+            )])
+        );
+    }
+
+    let dir = signed_afd(&[]);
+    for file in ["file_000.aff", "file_001.aff"] {
+        let path = dir.path().join(file);
+        let file = std::fs::read(&path).unwrap();
+        let mut segments = common::aff1_segments(&file);
+        segments.retain(|(name, ..)| !name.starts_with("page1"));
+        std::fs::write(&path, common::aff1_file(&segments)).unwrap();
+    }
+    assert_eq!(
+        not_good(&AffImage::open(dir.path()).unwrap()),
+        results(&[("page1 in affbom0", SignatureStatus::MissingSegment)])
+    );
+}
+
+/// The list must not go unnoticed itself, and another person's list does not replace it: whoever
+/// deletes a page can make one.
+#[test]
+fn an_image_without_a_bill_of_materials_by_its_own_signer_is_reported() {
+    let no_bill = (SIGN256_CERT, SignatureStatus::NoBillOfMaterials);
+    assert_eq!(not_good_in_signed(&["affbom0"], &[]), results(&[no_bill]));
+
+    let other = bill(4096, &[]);
+    assert_eq!(
+        not_good_in_signed(&["affbom0"], &[("affbom0", &other, 0)]),
+        results(&[no_bill, ("affbom0", SignatureStatus::OtherSigner)])
+    );
+
+    // Each file of an AFD directory can have its own `affbom0`.
+    let dir = signed_afd(&[]);
+    let another = common::aff1(&[("affbom0", &other, 0)]);
+    std::fs::write(dir.path().join("file_002.aff"), another).unwrap();
+    assert_eq!(
+        not_good(&AffImage::open(dir.path()).unwrap()),
+        results(&[("affbom0", SignatureStatus::OtherSigner)])
+    );
+}
+
+/// `affcopy -k` adds a second bill of materials, by the person who copies. It gives the hash of a
+/// compressed page with the arg of its segment, where `affsign` and the signature have 0.
+#[test]
+fn verifies_a_copy_that_another_person_signed() {
+    let copied = common::aff_fixture("copied.bin");
+    let other = ("affbom1", SignatureStatus::OtherSigner);
+    assert_eq!(not_good(&common::open(&copied).unwrap()), results(&[other]));
+
+    let mut segments = common::aff1_segments(&copied);
+    segments.retain(|(name, ..)| !name.starts_with("page1"));
+    assert_eq!(
+        not_good(&common::open(&common::aff1_file(&segments)).unwrap()),
+        results(&[
+            other,
+            ("page1 in affbom0", SignatureStatus::MissingSegment),
+            ("page1 in affbom1", SignatureStatus::MissingSegment),
+            ("page1/sha256 in affbom1", SignatureStatus::MissingSegment),
+        ])
+    );
+}
+
+/// The copy can be compressed in another way than the image it was made from.
+#[test]
+fn a_listed_page_can_have_the_arg_of_any_compression() {
+    let certificate = common::aff_fixture("recipient-2048.crt");
+    let signature = common::aff_fixture("page0-2048.sig");
+    let page = common::zlib(b"ABCDEFGH");
+    let check = |mode, hash| {
+        let bill = bill(2048, &[("page0", mode, hash)]);
+        let image = common::aff1(&[
+            (SIGN256_CERT, &certificate, 0),
+            ("affbom0", &bill, 0),
+            ("page0", &page, format::AF_PAGE_COMPRESSED),
+            ("page0/sha256", &signature, AF_SIGNATURE_MODE1),
+        ]);
+        let mut all = not_good(&common::open(&image).unwrap());
+        all.retain(|(name, _)| name.starts_with("page0"));
+        all
+    };
+    for arg in [0, 0x01, 0x03, 0x21, 0x23, 0x31, 0x33] {
+        let hash = sha256("page0", arg, b"ABCDEFGH");
+        assert_eq!(check(AF_SIGNATURE_MODE1, hash), [], "{arg:#x}");
+    }
+
+    let bad = results(&[("page0 in affbom0", SignatureStatus::Bad)]);
+    for hash in [
+        sha256("page0", 0x01, b"ABCDEFGX"),
+        sha256("page0", 0x41, b"ABCDEFGH"),
+        sha256("page1", 0x01, b"ABCDEFGH"),
+    ] {
+        assert_eq!(check(AF_SIGNATURE_MODE1, hash), bad);
+    }
+
+    // In mode 0 the hash covers the segment as it is stored, and its own arg.
+    assert_eq!(check(AF_SIGNATURE_MODE0, sha256("page0", 1, &page)), []);
+    assert_eq!(check(AF_SIGNATURE_MODE0, sha256("page0", 3, &page)), bad);
+    assert_eq!(
+        check(2, sha256("page0", 0, b"ABCDEFGH")),
+        results(&[("page0 in affbom0", SignatureStatus::UnsupportedMode(2))])
+    );
+}
+
+/// The list of a bill of materials counts only when its signature is good.
+#[test]
+fn a_changed_bill_of_materials_is_bad() {
+    let signed = common::aff_fixture("signed.bin");
+    let segments = common::aff1_segments(&signed);
+    let good = segments.iter().find(|s| s.0 == "affbom0").unwrap().1;
+    let end = b"</affbom>\n";
+    let text = good.windows(end.len()).position(|w| w == end).unwrap() + end.len();
+
+    let changed = |part: &[u8]| {
+        let mut bill = good.to_vec();
+        common::damage(&mut bill, part);
+        bill
+    };
+    let other_certificate = bill(4096, &[]);
+    let other_text = other_certificate.len() - 684 - 11;
+    for bad in [
+        changed(b"affbom version"),
+        changed(b"BEGIN CERTIFICATE"),
+        changed(b"<signingcertificate>"),
+        changed(b"page1' sigmode"),
+        changed(b"</affbom>"),
+        good[..text].to_vec(),
+        good[..good.len() - 10].to_vec(),
+        [good, b"AAAA"].concat(),
+        // The signature of another text.
+        [&other_certificate[..other_text], &good[text..]].concat(),
+        Vec::new(),
+    ] {
+        assert_eq!(
+            not_good_in_signed(&["affbom0", "page1"], &[("affbom0", &bad, 0)]),
+            results(&[
+                ("affbom0", SignatureStatus::Bad),
+                ("page1", SignatureStatus::MissingSegment)
+            ])
+        );
+    }
+
+    // After `affsign -Z`, which removes the signatures only, `affsign` also signs the old bill.
+    let signature = ("affbom0/sha256", &[0; 256][..], AF_SIGNATURE_MODE0);
+    assert_eq!(
+        not_good_in_signed(&[], &[signature]),
+        results(&[("affbom0", SignatureStatus::Bad)])
+    );
+}
+
+/// Whatever is in the list then was signed, so it may not be skipped.
+#[test]
+fn a_signed_list_in_another_form_is_an_error() {
+    let entry = |line: &str, hash: &str, end: &str| format!("{line}\n{hash}\n{end}\n");
+    let line = "<segmenthash segname='md5' sigmode='0' alg='sha256'>";
+    let hash = Base64::encode_string(&[7; 32]);
+    let end = "</segmenthash>";
+    let check = |list: &str| {
+        let bill = bill_with_list(2048, list);
+        let image = common::signed_with(&[], &[("affbom1", &bill, 0)]);
+        let image = common::open(&image).unwrap();
+        let result = Verifier::new(&image).verify_all().map(|_| ());
+        result.map_err(|e| e.to_string())
+    };
+
+    assert_eq!(check(&entry(line, &hash, end)), Ok(()));
+    let error =
+        "Invalid AFF data: affbom1 does not list its segments in the form that AFFLIB writes";
+    for list in [
+        entry(&line.replace("sha256", "sha1"), &hash, end),
+        entry(&line.replace("'0'", "'x'"), &hash, end),
+        entry(&line.replace(" sigmode='0'", ""), &hash, end),
+        entry(line, &hash[1..], end),
+        entry(line, &Base64::encode_string(&[7; 31]), end),
+        entry(line, &hash, "</segment>"),
+        entry(line, &hash, "</segmenthash>\n"),
+        format!("{line}\n{hash}\n"),
+        "</affsegments>\n".to_string(),
+    ] {
+        assert_eq!(check(&list), Err(error.to_string()), "{list}");
     }
 }
 
@@ -166,10 +431,10 @@ fn a_page_without_a_signature_is_reported() {
     let image = common::open(&common::aff1_file(&segments)).unwrap();
     assert_eq!(
         not_good(&image),
-        [
-            ("affbom0".to_string(), SignatureStatus::BillOfMaterials),
-            ("page1".to_string(), SignatureStatus::MissingSignature),
-        ]
+        results(&[
+            ("page1", SignatureStatus::MissingSignature),
+            ("page1 in affbom0", SignatureStatus::Bad),
+        ])
     );
 
     // Nor does it help to remove all signatures: the certificate tells that the image was signed.
@@ -183,10 +448,19 @@ fn a_page_without_a_signature_is_reported() {
 
 /// The pages of an AFM image are in its raw files, and only their signatures are in the `.afm` file.
 #[test]
-fn a_raw_page_without_a_signature_is_reported() {
+fn a_raw_page_without_a_signature_or_past_the_end_is_reported() {
+    let full = [b'A'; 4096];
+    let list = bill(
+        2048,
+        &[
+            ("page0", AF_SIGNATURE_MODE1, sha256("page0", 0, b"ABCDEFGH")),
+            ("page1", AF_SIGNATURE_MODE1, sha256("page1", 0, &full)),
+        ],
+    );
     let afm = common::aff1(&[
         (format::AF_RAW_IMAGE_FILE_EXTENSION, b"000", 0),
         (SIGN256_CERT, &common::aff_fixture("recipient-2048.crt"), 0),
+        ("affbom0", &list, 0),
         (
             "page0/sha256",
             &common::aff_fixture("page0-2048.sig"),
@@ -197,19 +471,25 @@ fn a_raw_page_without_a_signature_is_reported() {
         let dir = common::afm(&afm, raw);
         let image = AffImage::open(dir.path().join("image.afm")).unwrap();
         let mut all = verify_all(&image);
-        all.retain(|(name, _)| format::page_number(name).is_some());
+        all.retain(|(name, _)| name.starts_with("page") && name != "pagesize");
         all
     };
 
-    let page = |name: &str, status| (name.to_string(), status);
-    assert_eq!(pages(b"ABCDEFGH"), [page("page0", SignatureStatus::Good)]);
+    assert_eq!(
+        pages(b"ABCDEFGH"),
+        results(&[
+            ("page0", SignatureStatus::Good),
+            ("page1 in affbom0", SignatureStatus::MissingSegment),
+        ])
+    );
     assert_eq!(
         pages(&[b'A'; 2 * 4096 + 1]),
-        [
-            page("page0", SignatureStatus::Bad),
-            page("page1", SignatureStatus::MissingSignature),
-            page("page2", SignatureStatus::MissingSignature),
-        ]
+        results(&[
+            ("page0", SignatureStatus::Bad),
+            ("page0 in affbom0", SignatureStatus::Bad),
+            ("page1", SignatureStatus::MissingSignature),
+            ("page2", SignatureStatus::MissingSignature),
+        ])
     );
 }
 
@@ -224,7 +504,8 @@ fn a_missing_signature_fails_the_image_for_what_decides_its_content() {
         assert!(!missing.fails(name), "{name}");
     }
     assert!(!SignatureStatus::Good.fails("page0"));
-    assert!(!SignatureStatus::BillOfMaterials.fails("affbom0"));
+    assert!(!SignatureStatus::OtherSigner.fails("affbom1"));
+    assert!(SignatureStatus::NoBillOfMaterials.fails(SIGN256_CERT));
     assert!(SignatureStatus::Bad.fails("md5"));
     assert!(SignatureStatus::NotDecrypted.fails("md5"));
 }
@@ -233,6 +514,31 @@ fn a_missing_signature_fails_the_image_for_what_decides_its_content() {
 fn an_image_that_is_not_signed_has_no_results() {
     let image = common::open(&common::aff1(&[("page0", b"ABCDEFGH", 0)])).unwrap();
     assert_eq!(verify_all(&image), []);
+}
+
+/// A damaged page is a result like any other: the check of the other segments goes on.
+#[test]
+fn a_page_that_does_not_decode_is_bad() {
+    let signature = common::aff_fixture("page0-2048.sig");
+    let zlib = format::AF_PAGE_COMPRESSED;
+    for (page, arg) in [
+        (&b"not a zlib stream"[..], zlib),
+        (b"", zlib),
+        (b"\0\0", zlib | format::AF_PAGE_COMP_ALG_ZERO),
+        (b"ABCDEFGH", zlib | format::AF_PAGE_COMP_ALG_MASK),
+    ] {
+        let signature = ("page0/sha256", &signature[..], AF_SIGNATURE_MODE1);
+        assert_eq!(
+            not_good_in_signed(
+                &["page0", "page0/sha256"],
+                &[("page0", page, arg), signature]
+            ),
+            results(&[
+                ("page0", SignatureStatus::Bad),
+                ("page0 in affbom0", SignatureStatus::Bad),
+            ])
+        );
+    }
 }
 
 #[test]
@@ -300,10 +606,14 @@ fn what_is_stored_encrypted_and_not_decrypted_has_a_status_of_its_own() {
     assert_eq!(
         statuses(&[
             ("cert-sha256/aes256", &[0xAB; 16], 0),
+            ("affbom0/aes256", &[0xAB; 16], 0),
             ("hello", b"world", 123),
             ("hello/sha256", &hello, AF_SIGNATURE_MODE0),
         ]),
-        [("hello".to_string(), SignatureStatus::NotDecrypted)]
+        results(&[
+            ("affbom0", SignatureStatus::NotDecrypted),
+            ("hello", SignatureStatus::NotDecrypted),
+        ])
     );
 }
 

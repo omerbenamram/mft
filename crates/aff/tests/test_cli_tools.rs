@@ -68,24 +68,38 @@ fn test_aff_verify_exits_nonzero_on_bad_signature() {
 
 #[cfg(feature = "crypto")]
 #[test]
-fn test_aff_verify_exits_nonzero_on_a_page_or_a_size_without_a_signature() {
-    let signed = common::aff_fixture("signed.bin");
-    let without = |signature: &str| {
-        let mut segments = common::aff1_segments(&signed);
-        segments.retain(|(name, ..)| *name != signature);
-        common::aff1_file(&segments)
-    };
+fn test_aff_verify_exits_nonzero_on_a_page_deleted_with_its_signature() {
+    let page = ["page1", "page1/sha256"];
+    aff_verify(&common::signed_with(&page, &[]))
+        .failure()
+        .stdout(predicate::str::contains(
+            "MissingSegment\tpage1\tlisted in affbom0\n",
+        ));
 
+    let page_and_bill = ["page1", "page1/sha256", "affbom0"];
+    aff_verify(&common::signed_with(&page_and_bill, &[]))
+        .failure()
+        .stdout(predicate::str::contains("NoBillOfMaterials\tcert-sha256\n"));
+
+    // The bill of materials of the person who copied the image is no reason to fail.
+    aff_verify(&common::aff_fixture("copied.bin"))
+        .success()
+        .stdout(predicate::str::contains("OtherSigner\taffbom1\n"));
+}
+
+#[cfg(feature = "crypto")]
+#[test]
+fn test_aff_verify_exits_nonzero_on_a_page_or_a_size_without_a_signature() {
     // `affverify` accepts the sizes without a signature. A changed size changes the content.
     for name in ["page1", "pagesize", "imagesize"] {
-        aff_verify(&without(&format!("{name}/sha256")))
+        aff_verify(&common::signed_with(&[&format!("{name}/sha256")], &[]))
             .failure()
             .stdout(predicate::str::contains(format!(
                 "MissingSignature\t{name}\n"
             )));
     }
     // Like `affverify`, this accepts other segments without a signature.
-    aff_verify(&without("md5/sha256"))
+    aff_verify(&common::signed_with(&["md5/sha256"], &[]))
         .success()
         .stdout(predicate::str::contains("MissingSignature\tmd5\n"));
 }

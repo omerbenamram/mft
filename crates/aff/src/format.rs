@@ -65,6 +65,9 @@ pub const AF_SIGNATURE_MODE1: u32 = 0x0001;
 /// Page segment is compressed.
 pub const AF_PAGE_COMPRESSED: u32 = 0x0001;
 
+/// The writer compressed the page as well as its algorithm can.
+pub const AF_PAGE_COMP_MAX: u32 = 0x0002;
+
 /// Mask for the compression algorithm bits.
 pub const AF_PAGE_COMP_ALG_MASK: u32 = 0x00F0;
 
