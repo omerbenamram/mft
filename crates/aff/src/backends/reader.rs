@@ -2,7 +2,7 @@
 
 use super::aff1::{Aff1File, SegmentEntry, StoredSegment};
 use super::page::{
-    PageCache, compression, copy_page_bytes, decode_page, decoded_len, decrypted_len, visit_page,
+    PageCache, compression, copy_page_bytes, decode_page, decoded_len, decrypted_len,
 };
 use super::segments::Segments;
 use crate::format;
@@ -81,27 +81,6 @@ impl PageReader {
             Cow::Owned(bytes) => copy_page_bytes(&self.cache.insert(number, bytes), within, buf),
         }
         Ok(())
-    }
-
-    /// Gives `visit` the bytes that the segment of page `number` decodes to, in parts. The bytes can
-    /// be fewer than a page anywhere in the image, and they do not end with the image.
-    ///
-    /// Returns `false` when the image has no segment that it can read for the page: none at all,
-    /// or an encrypted one that it does not decrypt.
-    pub(crate) fn visit_page(&self, number: u64, visit: &mut dyn FnMut(&[u8])) -> io::Result<bool> {
-        let key = self.segments.decryption_key();
-        let readable = |page: &&PageSegment| !page.encrypted || key.is_ok();
-        let Some(page) = self.pages.get(&number).filter(readable) else {
-            return Ok(false);
-        };
-        let stored = self.segments.files[page.file].stored(page.entry);
-        visit_page(
-            stored.arg,
-            &page.data(number, stored, key)?,
-            self.page_size,
-            visit,
-        )?;
-        Ok(true)
     }
 }
 

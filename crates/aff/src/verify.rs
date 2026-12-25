@@ -18,8 +18,22 @@
 //! # Ok::<(), aff::Error>(())
 //! ```
 
+use crate::backends::SegmentCopy;
+use crate::crypto::pem::certificate_public_key;
 use crate::{AffImage, Result, format};
+use sha2::{Digest as _, Sha256};
 use std::collections::BTreeSet;
+
+/// The segments that AFFLIB writes into each file that it creates, and whose copies in the files of
+/// an AFD directory it does not keep alike: the version of AFFLIB that created the file, its type
+/// (`AFD` in one file and `AFF` in the others), and the number of bad sectors (an imaging program
+/// updates one copy, and the others stay 0).
+///
+/// AFFLIB signs the copy of one file, the one that the file system lists first.
+///
+/// `imagesize` is in every file too, and is not one of these: when AFFLIB closes the directory, it
+/// writes the size of the image into each file whose `imagesize` differs (`afd_close`).
+const DIFFERS_BETWEEN_FILES: [&str; 3] = ["afflib_version", "aff_file_type", "badsectors"];
 
 /// Signature verification outcome.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,8 +53,6 @@ pub enum SignatureStatus {
     Bad,
     /// Unsupported signature mode (unknown arg in the `*/sha256` segment).
     UnsupportedMode(u32),
-    /// Signature verification requires the `crypto` feature.
-    CryptoDisabled,
     /// The signed page or segment, or the certificate, is stored encrypted and the image does
     /// not decrypt it, so there is nothing to check the signature against. Open the image with
     /// its passphrase or key.
@@ -94,6 +106,10 @@ impl<'a> Verifier<'a> {
 
     /// Verifies a single segment against its companion `"{segname}/sha256"` signature segment.
     ///
+    /// When several files of an AFD directory store the segment, every copy must fit the signature.
+    /// Of `afflib_version`, `aff_file_type` and `badsectors` one is enough: AFFLIB writes them into
+    /// each file, does not keep the copies alike, and signs only one of them.
+    ///
     /// ## Example
     ///
     /// ```no_run
@@ -106,7 +122,58 @@ impl<'a> Verifier<'a> {
     /// # Ok::<(), aff::Error>(())
     /// ```
     pub fn verify_segment(&self, segname: &str) -> Result<SignatureStatus> {
-        self.verify_segment_impl(segname)
+        let sigseg = format!("{segname}{}", format::SIG256_SUFFIX);
+
+        let Some(sig) = self.img.read_segment(&sigseg)? else {
+            return Ok(if format::is_bill_of_materials(segname) {
+                SignatureStatus::BillOfMaterials
+            } else {
+                SignatureStatus::MissingSignature
+            });
+        };
+
+        let sigmode = sig.arg;
+        if sigmode != format::AF_SIGNATURE_MODE0 && sigmode != format::AF_SIGNATURE_MODE1 {
+            return Ok(SignatureStatus::UnsupportedMode(sigmode));
+        }
+
+        let Some(certseg) = self.img.read_segment(format::SIGN256_CERT)? else {
+            // AFFLIB encrypts the certificate of an encrypted image too.
+            let encrypted = format!("{}{}", format::SIGN256_CERT, format::AES256_SUFFIX);
+            return Ok(if self.img.has_segment(&encrypted)? {
+                SignatureStatus::NotDecrypted
+            } else {
+                SignatureStatus::MissingCertificate
+            });
+        };
+        let public_key = certificate_public_key(&certseg.data)?;
+
+        let copies = self.digests(segname, sigmode)?;
+        let statuses = copies.into_iter().map(|copy| match copy {
+            // The only reason to fail is that the signature is not one of this key and digest: it
+            // can have any length and content.
+            SegmentCopy::Read(digest) => {
+                match public_key.pkcs1v15_verify_prehash::<Sha256>(&digest, &sig.data) {
+                    Ok(()) => SignatureStatus::Good,
+                    Err(_) => SignatureStatus::Bad,
+                }
+            }
+            _ => SignatureStatus::NotDecrypted,
+        });
+        let severity = |status: &SignatureStatus| match status {
+            SignatureStatus::Good => 0,
+            SignatureStatus::Bad => 1,
+            _ => 2,
+        };
+        // Every copy must fit. The image has the largest size that any of its files gives, and
+        // another program can read another copy than this crate does. That goes for a copy that the
+        // image cannot decrypt too: a file without `imagesize` gives the end of its last page.
+        let status = if DIFFERS_BETWEEN_FILES.contains(&segname) {
+            statuses.min_by_key(severity)
+        } else {
+            statuses.max_by_key(severity)
+        };
+        Ok(status.unwrap_or(SignatureStatus::MissingSegment))
     }
 
     /// Verifies the signature of every segment of a signed image, as AFFLIB's `affverify` does.
@@ -171,85 +238,32 @@ impl<'a> Verifier<'a> {
             .map(|name| self.verify_segment(&name).map(|status| (name, status)))
     }
 
-    /// The status of a signature when the image has no segment `name` to read: `NotDecrypted`
-    /// when it stores the segment encrypted, and else `missing`.
-    #[cfg(feature = "crypto")]
-    fn status_without(&self, name: &str, missing: SignatureStatus) -> Result<SignatureStatus> {
-        let encrypted = format!("{name}{}", format::AES256_SUFFIX);
-        Ok(if self.img.has_segment(&encrypted)? {
-            SignatureStatus::NotDecrypted
-        } else {
-            missing
-        })
-    }
-
-    fn verify_segment_impl(&self, segname: &str) -> Result<SignatureStatus> {
-        #[cfg(not(feature = "crypto"))]
-        {
-            let _ = segname;
-            Ok(SignatureStatus::CryptoDisabled)
-        }
-
-        #[cfg(feature = "crypto")]
-        {
-            use sha2::{Digest as _, Sha256};
-
-            let sigseg = format!("{segname}{}", format::SIG256_SUFFIX);
-
-            let Some(sig) = self.img.read_segment(&sigseg)? else {
-                return Ok(if format::is_bill_of_materials(segname) {
-                    SignatureStatus::BillOfMaterials
-                } else {
-                    SignatureStatus::MissingSignature
-                });
-            };
-
-            let sigmode = sig.arg;
-            if sigmode != format::AF_SIGNATURE_MODE0 && sigmode != format::AF_SIGNATURE_MODE1 {
-                return Ok(SignatureStatus::UnsupportedMode(sigmode));
-            }
-
-            let Some(certseg) = self.img.read_segment(format::SIGN256_CERT)? else {
-                return self
-                    .status_without(format::SIGN256_CERT, SignatureStatus::MissingCertificate);
-            };
-
-            let public_key = crate::crypto::pem::certificate_public_key(&certseg.data)?;
-
-            let missing = || self.status_without(segname, SignatureStatus::MissingSegment);
-            let page =
-                format::page_number(segname).filter(|_| sigmode == format::AF_SIGNATURE_MODE1);
-
-            // AFFLIB signs the name with the zero that ends it, the arg in network byte order, and
-            // the data.
-            let mut digest = Sha256::new().chain_update(segname).chain_update([0]);
-            if let Some(number) = page {
-                // Mode 1: the arg is 0, and the data is the page as AFFLIB's `af_get_page` gives
-                // it. That is what the page segment holds: it has no zeros up to the page size.
+    /// What a signature of the segment `name` can cover: for each different copy that the files of
+    /// the image have, its SHA-256 hash, or that the image does not decrypt it.
+    ///
+    /// AFFLIB signs the name with the zero that ends it, the arg in network byte order, and the
+    /// data. In mode 1 the arg of a page is 0, and the data is the page as AFFLIB's `af_get_page`
+    /// gives it. That is what the page segment holds: it has no zeros up to the page size.
+    fn digests(&self, name: &str, mode: u32) -> Result<BTreeSet<SegmentCopy<[u8; 32]>>> {
+        let named = Sha256::new().chain_update(name).chain_update([0]);
+        let is_page = mode == format::AF_SIGNATURE_MODE1 && format::page_number(name).is_some();
+        let mut digests = BTreeSet::new();
+        for file in 0..self.img.file_count() {
+            let mut digest = named.clone();
+            let copy = if is_page {
                 digest.update([0; 4]);
                 let mut hash = |part: &[u8]| digest.update(part);
-                if !self.img.visit_page(number, &mut hash)? {
-                    return missing();
-                }
+                self.img.visit_page_copy(file, name, &mut hash)?
             } else {
-                let Some(segment) = self.img.read_segment(segname)? else {
-                    return missing();
-                };
-                digest.update(segment.arg.to_be_bytes());
-                digest.update(&segment.data);
+                self.img.read_copy(file, name)?.map(|(arg, data)| {
+                    digest.update(arg.to_be_bytes());
+                    digest.update(&data);
+                })
+            };
+            if copy != SegmentCopy::Absent {
+                digests.insert(copy.map(|()| digest.finalize().into()));
             }
-
-            // The only reason to fail is that the signature is not one of this key and digest: it
-            // can have any length and content.
-            let ok = public_key
-                .pkcs1v15_verify_prehash::<Sha256>(&digest.finalize(), &sig.data)
-                .is_ok();
-
-            Ok(if ok {
-                SignatureStatus::Good
-            } else {
-                SignatureStatus::Bad
-            })
         }
+        Ok(digests)
     }
 }
