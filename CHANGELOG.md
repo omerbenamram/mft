@@ -6,6 +6,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Other tools and crates of the repository
+
+The release has no binaries of these tools, and these crates are not on crates.io. To use one, build it from the repository. The crates named `ntfs`, `ewf`, `vmdk` and `vhdx` on crates.io are other projects.
+
+- `ntfs-info` exits with 1 and says why when its last write fails, for example on a full disk. It exited with 0 and the output was cut: up to 8 KiB at the end of the bodyfile of `-B` or `hierarchy --bodyfile`, and all of a stream under 1 KiB that `read` writes to standard output.
+
 ## [0.12.0] - 2026-12-25
 
 `mft_dump` reads more of an `$MFT`. Its new option `--slack-names` lists the file names that are left in the slack of the records: names of deleted, renamed and moved files, and old copies of names that still exist. An `$MFT` whose start is wiped or damaged is read when an intact record is in its first 4 MiB.

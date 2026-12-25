@@ -67,6 +67,56 @@ fn ntfsinfo_c_style_bodyfile_writes_file() {
     assert_bodyfile_is_written(&img_path, &tmp.path().join("bodyfile.txt"));
 }
 
+/// `$Bitmap` of this volume is 752 bytes without a line break, so standard output still holds all
+/// of it when the command ends.
+#[cfg(target_os = "linux")]
+#[test]
+fn ntfsinfo_read_reports_a_last_write_to_standard_output_that_fails() {
+    let img_path = common::undelete7_fixture_path("7-ntfs-undel.dd");
+    if !common::ensure_fixture(&img_path) {
+        return;
+    }
+    // Not `assert_cmd`, which gives the command a pipe as its standard output.
+    let run = std::process::Command::new(env!("CARGO_BIN_EXE_ntfs-info"))
+        .arg(&img_path)
+        .args(["read", "6"])
+        .stdout(std::fs::File::create("/dev/full").unwrap())
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert_eq!(run.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("error: No space left on device"),
+        "{stderr}"
+    );
+}
+
+/// The bodyfile of this small volume fits in the tool's buffer, so its only write is the last one.
+/// A file size limit of zero makes that write fail, like a full disk.
+#[cfg(unix)]
+#[test]
+fn ntfsinfo_bodyfile_reports_a_last_write_that_fails() {
+    let img_path = common::undelete7_fixture_path("7-ntfs-undel.dd");
+    if !common::ensure_fixture(&img_path) {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let output = tmp.path().join("bodyfile.txt");
+    assert_bodyfile_is_written(&img_path, &output);
+    assert!(std::fs::metadata(&output).unwrap().len() < 8192);
+    std::fs::remove_file(&output).unwrap();
+
+    // Without the `trap`, the signal for a file that is too large would end the tool.
+    let limited = "trap '' XFSZ; ulimit -f 0; exec \"$0\" \"$@\"";
+    assert_cmd::Command::new("sh")
+        .args(["-c", limited, env!("CARGO_BIN_EXE_ntfs-info"), "-B"])
+        .arg(&output)
+        .arg(&img_path)
+        .assert()
+        .code(1)
+        .stderr(contains("error: File too large"));
+}
+
 #[test]
 fn ntfsinfo_c_style_f_strict_fails_for_deleted_paths() {
     // On the undelete fixture, these files are deleted and typically not present in directory indexes,

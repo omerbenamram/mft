@@ -138,7 +138,9 @@ enum Command {
 }
 
 fn main() {
-    match run() {
+    // Standard output keeps what follows the last line break, and the flush at exit ignores an
+    // error.
+    match run().and_then(|()| Ok(io::stdout().flush()?)) {
         Ok(()) => {}
         Err(Error::Io(e)) if e.kind() == io::ErrorKind::BrokenPipe => {
             // Common when piping to `head`, etc. Treat as success.
@@ -370,6 +372,10 @@ fn cmd_hierarchy(fs: &FileSystem, bodyfile: Option<PathBuf>, calculate_md5: bool
         }
     }
 
+    // Dropping the `BufWriter` would write what is left in it, and ignore an error.
+    if let Sink::Bodyfile { out, .. } = &mut sink {
+        out.flush()?;
+    }
     Ok(())
 }
 
