@@ -33,11 +33,11 @@ fn read_u64_le(buf: &[u8], offset: usize) -> io::Result<u64> {
     Ok(LittleEndian::read_u64(get_slice(buf, offset, 8)?))
 }
 
-/// Represents the union defined in
-/// <https://docs.microsoft.com/en-us/windows/desktop/devnotes/attribute-record-header>
 /// Ends the attributes of a record, in place of the type code of another one.
 pub(crate) const END_MARKER: u32 = 0xFFFF_FFFF;
 
+/// Represents the union defined in
+/// <https://docs.microsoft.com/en-us/windows/desktop/devnotes/attribute-record-header>
 #[derive(Serialize, Clone, Debug)]
 pub struct MftAttributeHeader<'a> {
     pub type_code: MftAttributeType,
