@@ -111,14 +111,27 @@ pub struct PlaceCounts {
     /// None of their bytes are: in free clusters (deleted files among them), in other files,
     /// in file slack, or outside any volume that was read.
     pub outside_allocated_evtx_files: u64,
+    /// Chunks that NTFS compressed, read from a range that is partly in the clusters of
+    /// allocated `.evtx` files. Such a range ([`evtx::carve::CarvedChunk::extents`]) can include
+    /// clusters that are not the chunk's: Windows can leave clusters free between the
+    /// compressed pieces of a file. So the range does not show whether all, some or none of the chunk's own bytes
+    /// are in those files. Many chunks of a compressed log on a volume that Windows wrote are
+    /// counted here, the chunks of the allocated logs among them. Always 0 for lone records.
+    // TODO: count these in the three fields above when `evtx` gives the ranges of a compressed
+    // chunk's own bytes.
+    pub compressed_unknown: u64,
 }
 
 impl PlaceCounts {
-    fn add(&mut self, inside: u64, total: u64) {
+    /// Counts a chunk or a lone record with `inside` of the `total` bytes of its ranges in the
+    /// files. `compressed` is true for a chunk whose ranges can hold bytes that are not its own.
+    fn add(&mut self, inside: u64, total: u64, compressed: bool) {
         if inside == 0 {
             self.outside_allocated_evtx_files += 1;
         } else if inside >= total {
             self.inside_allocated_evtx_files += 1;
+        } else if compressed {
+            self.compressed_unknown += 1;
         } else {
             self.partly_inside += 1;
         }
@@ -157,14 +170,14 @@ pub(crate) fn carve_report(
         counts.reassembled_chunks += u64::from(chunk.is_reassembled());
         if let (Some(map), Some(places)) = (&allocated, &mut counts.chunks_by_place) {
             let (inside, total) = map.overlap(chunk.extents.iter().cloned());
-            places.add(inside, total);
+            places.add(inside, total, chunk.compression.is_some());
         }
     }
     if let (Some(map), Some(places)) = (&allocated, &mut counts.lone_records_by_place) {
         for record in carve.lone_records() {
             let range = record.offset..record.offset.saturating_add(u64::from(record.size));
             let (inside, total) = map.overlap(std::iter::once(range));
-            places.add(inside, total);
+            places.add(inside, total, false);
         }
     }
     counts
@@ -244,15 +257,19 @@ mod tests {
         assert_eq!(files.overlap(std::iter::once(12..18)), (6, 6));
         assert_eq!(files.overlap([15..35, 39..50].into_iter()), (11, 31));
         let mut places = PlaceCounts::default();
-        places.add(0, 5);
-        places.add(6, 6);
-        places.add(11, 31);
+        for compressed in [false, true] {
+            places.add(0, 5, compressed);
+            places.add(6, 6, compressed);
+            places.add(11, 31, compressed);
+        }
+        // Only a range that is partly in the files leaves open where a compressed chunk is.
         assert_eq!(
             places,
             PlaceCounts {
-                inside_allocated_evtx_files: 1,
+                inside_allocated_evtx_files: 2,
                 partly_inside: 1,
-                outside_allocated_evtx_files: 1
+                outside_allocated_evtx_files: 2,
+                compressed_unknown: 1
             }
         );
     }
