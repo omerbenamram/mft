@@ -59,8 +59,21 @@ impl Segments {
             || self.decryption_key().is_ok() && find(&self.files, &encrypted(name)).is_some()
     }
 
+    /// Reads segment `name` as AFFLIB's `af_get_seg` does: an image that decrypts takes an encrypted
+    /// segment of any file before a plain one.
     pub(crate) fn read(&self, name: &str) -> io::Result<Option<Segment>> {
-        read_segment(&self.files, name, self.decryption_key().ok())
+        let segment = |arg, data| Segment {
+            name: name.to_string(),
+            arg,
+            data,
+        };
+        if let Ok(key) = self.decryption_key()
+            && let Some(stored) = find(&self.files, &encrypted(name))
+        {
+            let data = key.decrypt(name, stored.data)?;
+            return Ok(Some(segment(stored.arg, data)));
+        }
+        Ok(find(&self.files, name).map(|stored| segment(stored.arg, stored.data.to_vec())))
     }
 }
 
@@ -72,25 +85,4 @@ pub(crate) fn encrypted(name: &str) -> String {
 /// Finds a segment by the name that it is stored under. The first file that has it counts.
 pub(crate) fn find<'a>(files: &'a [Aff1File], name: &str) -> Option<StoredSegment<'a>> {
     files.iter().find_map(|file| file.get(name))
-}
-
-/// Reads segment `name` as AFFLIB's `af_get_seg` does: with a key, an encrypted segment of any file
-/// comes before a plain one.
-pub(crate) fn read_segment(
-    files: &[Aff1File],
-    name: &str,
-    key: Option<&AffKey>,
-) -> io::Result<Option<Segment>> {
-    let segment = |arg, data| Segment {
-        name: name.to_string(),
-        arg,
-        data,
-    };
-    if let Some(key) = key
-        && let Some(stored) = find(files, &encrypted(name))
-    {
-        let data = key.decrypt(name, stored.data)?;
-        return Ok(Some(segment(stored.arg, data)));
-    }
-    Ok(find(files, name).map(|stored| segment(stored.arg, stored.data.to_vec())))
 }

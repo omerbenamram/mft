@@ -150,7 +150,7 @@ impl AffImage {
         };
         // The key comes first: AFFLIB encrypts what the size of the image is read from too.
         let segments = Arc::new(Segments::new(files, opts)?);
-        let page_size = page_size(&segments.files)?;
+        let page_size = page_size(&segments.files, segments.decryption_key().is_ok())?;
         let cache_pages =
             NonZeroUsize::new(opts.page_cache_pages).ok_or_else(|| Error::InvalidData {
                 message: "page_cache_pages cannot be 0".to_string(),
