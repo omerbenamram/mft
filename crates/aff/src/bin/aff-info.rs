@@ -39,8 +39,9 @@ fn main() -> anyhow::Result<()> {
     let names = img.segment_names();
     println!("segments: {}", names.len());
     if cli.segments {
+        // A name is text from the image. It is escaped, so that it cannot add a line.
         for n in names {
-            println!("{n}");
+            println!("{}", n.escape_default());
         }
     }
 
