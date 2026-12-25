@@ -58,6 +58,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   could only say `CryptoDisabled` for each segment there.
 - `aff-cat`, `aff-info` and `aff-verify` refuse an encrypted `--unseal-keyfile` with an error in place
   of asking for its passphrase on the terminal.
+- `build_pgo.sh` keeps its profile in `target/<target>/pgo-data`, where it used `/tmp/mft-pgo-data`,
+  so two checkouts on one machine no longer share it. It no longer reads `PGO_DATA_DIR`, and it
+  uses the `llvm-profdata` of rustup's `llvm-tools` component when that is installed.
 
 ### Fixed
 - `ntfs-info` and `ntfs-mount` use every RSA key of a `--pfx` file, each with its own certificate.
