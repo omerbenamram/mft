@@ -6,6 +6,12 @@ on:
       - "v[0-9]+.[0-9]+.[0-9]+"
   # auto-tag.yml dispatches this on the tag it pushes (its tag push doesn't trigger workflows).
   workflow_dispatch:
+  # A dry run for a change that could break a release: it builds everything and publishes nothing.
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - build_pgo.sh
+      - Cargo.toml
 
 jobs:
   # Fails a bad tag or a missing crates.io token before anything is built or published.
@@ -19,11 +25,13 @@ jobs:
         uses: actions/checkout@v7
 
       - name: Check tag matches Cargo.toml
+        if: startsWith(github.ref, 'refs/tags/')
         run: |
           CRATE="v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
           [ "$CRATE" = "$GITHUB_REF_NAME" ] || { echo "tag $GITHUB_REF_NAME != Cargo.toml $CRATE"; exit 1; }
 
       - name: Check CHANGELOG.md has notes for the tag
+        if: startsWith(github.ref, 'refs/tags/')
         run: scripts/release-notes.sh "${GITHUB_REF_NAME#v}" > /dev/null
 
       - name: Check CRATES_IO_TOKEN is set
@@ -45,10 +53,6 @@ jobs:
             target: aarch64-unknown-linux-gnu
           - runner: ubuntu-22.04
             target: x86_64-unknown-linux-musl
-          - runner: macos-15-intel
-            target: x86_64-apple-darwin
-          - runner: macos-15
-            target: aarch64-apple-darwin
           - runner: windows-2022
             target: x86_64-pc-windows-msvc
     env:
@@ -65,13 +69,6 @@ jobs:
           targets: ${{ matrix.target }}
           components: llvm-tools
 
-      - name: Add llvm-tools to PATH (for PGO)
-        if: runner.os != 'Windows'
-        shell: bash
-        # A block scalar: a plain `run:` value can't contain `host: ` (YAML reads it as a mapping).
-        run: |
-          echo "$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | sed -n 's/host: //p')/bin" >> "$GITHUB_PATH"
-
       - name: Install musl tooling
         if: matrix.target == 'x86_64-unknown-linux-musl'
         run: sudo apt-get update && sudo apt-get install --no-install-recommends musl-tools
@@ -85,12 +82,12 @@ jobs:
       - name: Build release binary (aarch64-linux)
         if: matrix.target == 'aarch64-unknown-linux-gnu'
         run: |
-          cargo install cargo-zigbuild
+          cargo install cargo-zigbuild --locked
           cargo zigbuild --release --target ${{ matrix.target }}
 
       # Native targets get a profile-guided build (see PERF.md, H10).
       - name: Build release binary (PGO)
-        if: matrix.target == 'x86_64-unknown-linux-gnu' || runner.os == 'macOS'
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
         shell: bash
         run: TARGET=${{ matrix.target }} ./build_pgo.sh
 
@@ -103,7 +100,7 @@ jobs:
         run: |
           set -euo pipefail
           release_dir="target/${{ matrix.target }}/release"
-          version="${GITHUB_REF_NAME}"
+          version="v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
           mkdir -p dist
           if [[ "${{ runner.os }}" == "Windows" ]]; then
             src="${release_dir}/mft_dump.exe"
@@ -144,6 +141,7 @@ jobs:
         run: ls -R dist
 
       - name: Write release notes from CHANGELOG.md
+        if: startsWith(github.ref, 'refs/tags/')
         run: scripts/release-notes.sh "${GITHUB_REF_NAME#v}" > notes.md
 
       - name: Publish release
@@ -157,9 +155,51 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
+  # Not part of build-release, so that nothing waits for it. GitHub sometimes has no Mac for a job,
+  # and cancels the job after 15 minutes. RELEASING.md says how the binaries then reach the release.
+  build-macos:
+    name: Build macOS binaries
+    needs: publish-release
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            target: aarch64-apple-darwin
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools
+
+      - name: Build release binary (PGO)
+        run: |
+          TARGET=${{ matrix.target }} ./build_pgo.sh
+          version="v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
+          mkdir dist
+          cp target/${{ matrix.target }}/release/mft_dump "dist/mft_dump-$version-${{ matrix.target }}"
+
+      - name: Add it to the GitHub release
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+
   publish-crate:
     name: Publish to crates.io
-    # Last: crates.io is irreversible, so only publish once every binary built and the release exists.
+    # Last: crates.io is irreversible, so only publish once every Linux and Windows binary built and
+    # the release exists.
+    if: startsWith(github.ref, 'refs/tags/')
     needs: publish-release
     runs-on: ubuntu-latest
     permissions:

@@ -78,7 +78,7 @@ Use plain words and full sentences: short ones, one idea each, in the active voi
 
 ### Checks
 
-`.github/workflows/test.yml` runs these on every pull request and on `master`, except the benchmark.
+`.github/workflows/test.yml` runs these on every pull request and on `master`, except the benchmark. On a pull request that changes `Cargo.toml`, `build_pgo.sh` or `.github/workflows/release.yml`, the release workflow also builds the release binaries, and publishes nothing.
 
 Run `git lfs pull` once in each checkout before you test `crates/`. `.gitattributes` puts `*.E??`, `*.aff` and `*.dd` files, in either case, in Git LFS. Other image types, such as `.raw`, are not in LFS.
 
@@ -96,7 +96,7 @@ Run `git lfs pull` once in each checkout before you test `crates/`. `.gitattribu
 - When you change `crates/ntfs-explorer-gui`: `cargo clippy -p ntfs-explorer-gui --all-targets -- -D warnings` and `cargo test -p ntfs-explorer-gui`. They need the webview packages and `libssl-dev`, which the `gui` job installs.
 - When you change a parsing hot path: `cargo bench --bench benchmark`, before and after.
 
-A `macos-latest` job sometimes never gets a runner: it is cancelled with no steps and no logs. Re-run it as "How a change ships" describes. If it gets no runner in the re-run or in the next run either, it does not block a merge: Omer said so. A job that ran and failed does block it.
+A macOS job sometimes never gets a runner: it is cancelled with no steps and no logs. Re-run it as "How a change ships" describes. If it gets no runner in the re-run or in the next run either, it does not block a merge: Omer said so. The exception is a release pull request, whose macOS tests must have passed: `RELEASING.md` says how. A job that ran and failed does block it.
 
 ### Code rules
 

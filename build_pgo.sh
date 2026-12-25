@@ -1,9 +1,7 @@
 #!/bin/bash
 # Builds a profile-guided-optimized `mft_dump`.
 #
-# Requires `llvm-profdata` on PATH, matching rustc's LLVM version, e.g.:
-#   rustup component add llvm-tools
-#   export PATH="$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | sed -n 's/host: //p')/bin:$PATH"
+# Needs `llvm-profdata` of rustc's LLVM version: `rustup component add llvm-tools`.
 set -euo pipefail
 
 get_default_target() {
@@ -24,6 +22,12 @@ fi
 
 PGO_DATA_DIR=${PGO_DATA_DIR:-/tmp/mft-pgo-data}
 BIN="./target/$TARGET/release/mft_dump"
+
+# llvm-profdata must match rustc's LLVM, so the one of rustup's llvm-tools component comes first.
+LLVM_TOOLS="$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | sed -n 's/host: //p')/bin"
+if [ -x "$LLVM_TOOLS/llvm-profdata" ]; then
+    PATH="$LLVM_TOOLS:$PATH"
+fi
 
 echo "Using target: $TARGET"
 echo "Using llvm-profdata at: $(which llvm-profdata) ($(llvm-profdata --version | head -2 | tail -1))"
