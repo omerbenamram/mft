@@ -103,7 +103,6 @@ jobs:
         run: |
           cargo install cargo-zigbuild --locked
           cargo zigbuild --release --target ${{ matrix.target }}
-          cargo zigbuild --release -p evtx-recover --target ${{ matrix.target }}
 
       # Native targets get a profile-guided build (see PERF.md, H10).
       - name: Build release binary (PGO)
@@ -116,8 +115,7 @@ jobs:
         run: cargo build --release --target ${{ matrix.target }}
 
       - name: Build evtx-recover
-        if: matrix.target != 'aarch64-unknown-linux-gnu'
-        run: cargo build --release -p evtx-recover --target ${{ matrix.target }}
+        run: cargo ${{ matrix.target == 'aarch64-unknown-linux-gnu' && 'zigbuild' || 'build' }} --release -p evtx-recover --target ${{ matrix.target }}
 
       - name: Prepare artifact
         shell: bash
@@ -126,6 +124,7 @@ jobs:
         run: |
           ext=${{ runner.os == 'Windows' && '.exe' || '' }}
           mkdir -p dist
+          # scripts/build_macos_release.sh has the same list: change the two together.
           for tool in mft_dump evtx-recover; do
             cp "target/${{ matrix.target }}/release/$tool$ext" "dist/$tool-$VERSION-${{ matrix.target }}$ext"
           done

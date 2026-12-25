@@ -28,6 +28,7 @@ mkdir -p dist
 for target in "$@"; do
     TARGET=$target ./build_pgo.sh
     cargo build --release -p evtx-recover --target "$target"
+    # release.yml has the same list for the other targets: change the two together.
     for tool in mft_dump evtx-recover; do
         cp "target/$target/release/$tool" "dist/$tool-$version-$target"
     done
