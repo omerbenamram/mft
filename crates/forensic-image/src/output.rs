@@ -67,18 +67,11 @@ impl From<Error> for io::Error {
     }
 }
 
-/// What is at a path that may be written.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Target {
-    Nothing,
-    EmptyFileOrPipe,
-}
-
 /// Checks that [`create`] would accept `path`, without creating or opening anything.
 ///
 /// Use it to refuse a path before long work whose result goes there. [`create`] checks again.
 pub fn check(path: impl AsRef<Path>) -> Result<(), Error> {
-    target(path.as_ref()).map(|_| ())
+    exists(path.as_ref()).map(|_| ())
 }
 
 /// Opens `path` for writing if no data is there, and creates the file if it does not exist.
@@ -86,34 +79,50 @@ pub fn check(path: impl AsRef<Path>) -> Result<(), Error> {
 /// Opening a named pipe waits until a process opens it for reading.
 pub fn create(path: impl AsRef<Path>) -> Result<File, Error> {
     let path = path.as_ref();
-    let mut options = OpenOptions::new();
-    options.write(true);
-    match target(path)? {
-        // Fails when a file has appeared since the check.
-        Target::Nothing => options.create_new(true),
-        Target::EmptyFileOrPipe => &mut options,
-    };
-    open(path, &options)
+    // With `create_new`, the open fails when a file has appeared since the check.
+    let is_new = !exists(path)?;
+    open(path, OpenOptions::new().write(true).create_new(is_new))
 }
 
-/// Looks at what is at `path`, without opening it.
-fn target(path: &Path) -> Result<Target, Error> {
+/// Looks at what is at `path`, without opening it: whether an empty file or a pipe is there
+/// (`true`) or nothing is (`false`). Anything else is an error.
+fn exists(path: &Path) -> Result<bool, Error> {
+    #[cfg(windows)]
+    if names_a_device(path) {
+        return Err(Error::NotAFile(path.to_path_buf()));
+    }
     match fs::metadata(path) {
         Ok(metadata) => {
             check_metadata(path, &metadata)?;
-            Ok(Target::EmptyFileOrPipe)
+            Ok(true)
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             if fs::symlink_metadata(path).is_ok() {
                 return Err(Error::DanglingLink(path.to_path_buf()));
             }
-            Ok(Target::Nothing)
+            Ok(false)
         }
         Err(error) => Err(io_error(path, error)),
     }
 }
 
-/// Opens `path` and checks the opened file, which may not be the one that `target` saw.
+/// Whether `path` is in a device namespace of Windows, where the raw disks and volumes are, such
+/// as `\\.\PhysicalDrive0`, `\\.\C:` and `\\?\Volume{…}`.
+///
+/// The metadata cannot be trusted to refuse these: on Windows `is_file` only means "neither a
+/// directory nor a link". So every path there is refused by its name, a file under
+/// `\\?\Volume{…}\` too. `\\?\C:\…` and `\\?\UNC\…` name files and are not refused.
+#[cfg(windows)]
+fn names_a_device(path: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    matches!(
+        path.components().next(),
+        Some(Component::Prefix(prefix))
+            if matches!(prefix.kind(), Prefix::DeviceNS(_) | Prefix::Verbatim(_))
+    )
+}
+
+/// Opens `path` and checks the opened file, which may not be the one that `exists` saw.
 ///
 /// `options` never truncate, so a file that is refused here is as it was.
 fn open(path: &Path, options: &OpenOptions) -> Result<File, Error> {
@@ -209,6 +218,29 @@ mod tests {
     fn refuses_a_device() {
         // Its length is 0, like that of a raw disk.
         assert!(matches!(create("/dev/null"), Err(Error::NotAFile(_))));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn refuses_a_path_in_a_device_namespace() {
+        // Refused by name, before anything is asked about the disk or opened.
+        for path in [
+            r"\\.\PhysicalDrive0",
+            r"\\.\C:",
+            r"//./C:",
+            r"\\.\NUL",
+            r"\\?\Volume{00000000-0000-0000-0000-000000000000}",
+            r"\\?\GLOBALROOT\Device\Harddisk0\DR0",
+        ] {
+            assert!(matches!(check(path), Err(Error::NotAFile(_))), "{path}");
+            assert!(matches!(create(path), Err(Error::NotAFile(_))), "{path}");
+        }
+        // A file under a drive letter is not in a device namespace, in the long form either.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().canonicalize().unwrap().join("new");
+        assert!(path.to_str().unwrap().starts_with(r"\\?\"), "{path:?}");
+        create(&path).unwrap().write_all(b"out").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"out");
     }
 
     #[cfg(unix)]

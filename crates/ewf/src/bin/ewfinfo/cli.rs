@@ -207,9 +207,10 @@ impl Cli {
         // image is opened, so the path must not be one that holds data: it could be the image.
         let mut bodyfile_stream = if let Some(path) = &self.bodyfile {
             Some(
+                // The cause names the path.
                 forensic_image::output::create(path)
                     .into_diagnostic()
-                    .wrap_err_with(|| format!("unable to create bodyfile `{}`", path.display()))?,
+                    .wrap_err("unable to create bodyfile")?,
             )
         } else {
             None
