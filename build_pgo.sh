@@ -1,9 +1,7 @@
 #!/bin/bash
 # Builds a profile-guided-optimized `mft_dump`.
 #
-# Requires `llvm-profdata` on PATH, matching rustc's LLVM version, e.g.:
-#   rustup component add llvm-tools
-#   export PATH="$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | sed -n 's/host: //p')/bin:$PATH"
+# Needs `llvm-profdata` of rustc's LLVM version: `rustup component add llvm-tools`.
 set -euo pipefail
 
 get_default_target() {
@@ -22,8 +20,22 @@ if [ "$TARGET" = "unknown" ]; then
     exit 1
 fi
 
-PGO_DATA_DIR=${PGO_DATA_DIR:-/tmp/mft-pgo-data}
+# The profile is kept in the build folder of this checkout. In a folder that checkouts share, such
+# as /tmp, two builds at the same time mix their profiles.
+PGO_DATA_DIR="$PWD/target/$TARGET/pgo-data"
+# LLVM reads a % in this path as a pattern, such as %p for the id of the process, and the
+# instrumented mft_dump then writes its profile to another folder.
+if [[ $PGO_DATA_DIR == *%* ]]; then
+    echo "Error: LLVM reads the % in $PGO_DATA_DIR as a pattern. Build in another folder." >&2
+    exit 1
+fi
 BIN="./target/$TARGET/release/mft_dump"
+
+# llvm-profdata must match rustc's LLVM, so the one of rustup's llvm-tools component comes first.
+LLVM_TOOLS="$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | sed -n 's/host: //p')/bin"
+if [ -x "$LLVM_TOOLS/llvm-profdata" ]; then
+    PATH="$LLVM_TOOLS:$PATH"
+fi
 
 echo "Using target: $TARGET"
 echo "Using llvm-profdata at: $(which llvm-profdata) ($(llvm-profdata --version | head -2 | tail -1))"
@@ -31,9 +43,18 @@ echo "Using llvm-profdata at: $(which llvm-profdata) ($(llvm-profdata --version 
 echo "Cleaning up previous profile data"
 rm -rf "$PGO_DATA_DIR"
 
+# Both builds are this command, with a different flag for rustc and nothing else. A profile names
+# each function by its symbol, and the symbols of a crate change with its features: a profile from
+# a build with other features matches no function of `mft`.
+#
+# Cargo splits RUSTFLAGS at spaces, which the path of the checkout may have. It does not split
+# CARGO_ENCODED_RUSTFLAGS there.
+build() {
+    CARGO_ENCODED_RUSTFLAGS="$1" cargo build --release --bin mft_dump --target "$TARGET"
+}
+
 echo "Building instrumented binary"
-RUSTFLAGS="-Cprofile-generate=$PGO_DATA_DIR" \
-    cargo build --release --bin mft_dump --target "$TARGET"
+build "-Cprofile-generate=$PGO_DATA_DIR"
 
 echo "Running instrumented binary"
 for format in jsonl json csv bodyfile; do
@@ -44,7 +65,6 @@ echo "Merging profile data"
 llvm-profdata merge -o "$PGO_DATA_DIR/merged.profdata" "$PGO_DATA_DIR"
 
 echo "Building binary with profile data"
-RUSTFLAGS="-Cprofile-use=$PGO_DATA_DIR/merged.profdata" \
-    cargo build --release --bin mft_dump --target "$TARGET"
+build "-Cprofile-use=$PGO_DATA_DIR/merged.profdata"
 
 echo "PGO-optimized binary written to: $BIN"

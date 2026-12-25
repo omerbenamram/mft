@@ -1,0 +1,24 @@
+#!/bin/bash
+# Builds the macOS release binaries of mft_dump for the targets given, into dist/.
+#
+# release.yml runs this on GitHub's Macs, one target on each. RELEASING.md says when to run it on
+# another Mac. A Mac with Apple silicon builds both targets: Rosetta runs the Intel build for its
+# profile.
+set -euo pipefail
+
+# The shell of the caller must not change what is built. build_pgo.sh passes its own flags to
+# rustc, in place of the caller's RUSTFLAGS.
+unset MACOSX_DEPLOYMENT_TARGET
+
+# release.yml builds the other binaries with `stable` too: change the two together.
+export RUSTUP_TOOLCHAIN=${RUSTUP_TOOLCHAIN:-stable}
+
+targets=$(IFS=,; echo "$*")
+rustup toolchain install "$RUSTUP_TOOLCHAIN" --no-self-update --component llvm-tools --target "$targets"
+
+version="v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
+mkdir -p dist
+for target in "$@"; do
+    TARGET=$target ./build_pgo.sh
+    cp "target/$target/release/mft_dump" "dist/mft_dump-$version-$target"
+done
