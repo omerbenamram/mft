@@ -5,14 +5,13 @@
 
 #![cfg(feature = "crypto")]
 
-use aff::format::{AF_SIGNATURE_MODE0, AF_SIGNATURE_MODE1, SIGN256_CERT};
+use aff::format::{self, AF_SIGNATURE_MODE0, AF_SIGNATURE_MODE1, SIGN256_CERT};
 use aff::{AffImage, AffOpenOptions, SignatureStatus, Verifier};
 
 mod common;
 
 fn verify(image: &[u8], segment: &str) -> Result<SignatureStatus, String> {
-    let file = common::temp_file(image);
-    let image = AffOpenOptions::new().open(file.path()).unwrap();
+    let image = common::open(image).unwrap();
     Verifier::new(&image)
         .verify_segment(segment)
         .map_err(|e| e.to_string())
@@ -91,8 +90,7 @@ fn a_page_without_a_signature_is_reported() {
         }
     }
 
-    let file = common::temp_file(&common::aff1_file(&segments));
-    let image = AffOpenOptions::new().open(file.path()).unwrap();
+    let image = common::open(&common::aff1_file(&segments)).unwrap();
     assert_eq!(
         not_good(&image),
         [
@@ -103,8 +101,7 @@ fn a_page_without_a_signature_is_reported() {
 
     // Nor does it help to remove all signatures: the certificate tells that the image was signed.
     segments.retain(|(name, ..)| !name.ends_with("/sha256"));
-    let file = common::temp_file(&common::aff1_file(&segments));
-    let image = AffOpenOptions::new().open(file.path()).unwrap();
+    let image = common::open(&common::aff1_file(&segments)).unwrap();
     for page in ["page0", "page1", "page2"] {
         let unsigned = (page.to_string(), SignatureStatus::MissingSignature);
         assert!(not_good(&image).contains(&unsigned), "{page}");
@@ -114,9 +111,8 @@ fn a_page_without_a_signature_is_reported() {
 /// The pages of an AFM image are in its raw files, and only their signatures are in the `.afm` file.
 #[test]
 fn a_raw_page_without_a_signature_is_reported() {
-    let dir = tempfile::tempdir().unwrap();
     let afm = common::aff1(&[
-        ("raw_image_file_extension", b"000", 0),
+        (format::AF_RAW_IMAGE_FILE_EXTENSION, b"000", 0),
         (SIGN256_CERT, &common::aff_fixture("recipient-2048.crt"), 0),
         (
             "page0/sha256",
@@ -124,14 +120,11 @@ fn a_raw_page_without_a_signature_is_reported() {
             AF_SIGNATURE_MODE1,
         ),
     ]);
-    std::fs::write(dir.path().join("image.afm"), afm).unwrap();
     let pages = |raw: &[u8]| {
-        std::fs::write(dir.path().join("image.000"), raw).unwrap();
-        let image = AffOpenOptions::new()
-            .open(dir.path().join("image.afm"))
-            .unwrap();
+        let dir = common::afm(&afm, raw);
+        let image = AffImage::open(dir.path().join("image.afm")).unwrap();
         let mut all = verify_all(&image);
-        all.retain(|(name, _)| name.starts_with("page") && name != "pagesize");
+        all.retain(|(name, _)| format::page_number(name).is_some());
         all
     };
 
@@ -165,8 +158,7 @@ fn a_missing_signature_fails_the_image_for_what_decides_its_content() {
 
 #[test]
 fn an_image_that_is_not_signed_has_no_results() {
-    let file = common::temp_file(&common::aff1(&[("page0", b"ABCDEFGH", 0)]));
-    let image = AffOpenOptions::new().open(file.path()).unwrap();
+    let image = common::open(&common::aff1(&[("page0", b"ABCDEFGH", 0)])).unwrap();
     assert_eq!(verify_all(&image), []);
 }
 
@@ -207,8 +199,7 @@ fn what_is_stored_encrypted_and_not_decrypted_has_a_status_of_its_own() {
     let hello = common::aff_fixture("hello-2048.sig");
     let page0 = common::aff_fixture("page0-2048.sig");
     let statuses = |segments: &[(&str, &[u8], u32)]| {
-        let file = common::temp_file(&common::aff1(segments));
-        let image = AffOpenOptions::new().open(file.path()).unwrap();
+        let image = common::open(&common::aff1(segments)).unwrap();
         let mut all = verify_all(&image);
         // Neither of these has a signature here.
         all.retain(|(name, _)| name != "pagesize" && name != SIGN256_CERT);
@@ -302,4 +293,79 @@ fn a_certificate_that_cannot_verify_is_an_error() {
         verify(&none, "hello").unwrap_err(),
         "Invalid AFF data: cert-sha256 has no PEM certificate"
     );
+}
+
+/// A mode 1 signature covers the page that AFFLIB's `af_get_page` returns: the bytes that the
+/// segment holds, also when they are fewer than a page in the middle of the image, and the zeros
+/// that a ZERO page stands for. AFFLIB 3.7.20's `affverify` accepts both signatures of this image.
+#[test]
+fn a_mode1_signature_covers_the_page_that_its_segment_holds() {
+    let zero_page = format::AF_PAGE_COMPRESSED | format::AF_PAGE_COMP_ALG_ZERO;
+    let image_size = common::aff_quad(3 * 4096);
+    let certificate = common::aff_fixture("recipient-2048.crt");
+    let page0 = common::aff_fixture("page0-2048.sig");
+    let page1 = common::aff_fixture("page1-2048.sig");
+    let image = |zeros: u32| {
+        common::aff1(&[
+            ("imagesize", &image_size, 2),
+            (SIGN256_CERT, &certificate, 0),
+            ("page0", b"ABCDEFGH", 0),
+            ("page0/sha256", &page0, AF_SIGNATURE_MODE1),
+            ("page1", &zeros.to_be_bytes(), zero_page),
+            ("page1/sha256", &page1, AF_SIGNATURE_MODE1),
+            ("page2", &[b'q'; 4096], 0),
+        ])
+    };
+    assert_eq!(verify(&image(4096), "page0"), Ok(SignatureStatus::Good));
+    assert_eq!(verify(&image(4096), "page1"), Ok(SignatureStatus::Good));
+    assert_eq!(verify(&image(4095), "page1"), Ok(SignatureStatus::Bad));
+}
+
+/// The size of a page is a field of the file. A signature must not make the parser hold a page of
+/// that size, or go over the zeros that the image reads where a page stores little or nothing.
+#[test]
+fn a_mode1_signature_costs_no_more_than_the_page_that_is_stored() {
+    let certificate = common::aff_fixture("recipient-2048.crt");
+    let names: Vec<_> = (0..1000).map(|n| format!("page{n}")).collect();
+    let signatures: Vec<_> = names.iter().map(|n| format!("{n}/sha256")).collect();
+    let image_size = common::aff_quad(u64::MAX);
+
+    let stored = Some(&b"ABCDEFGH"[..]);
+    for (page, expected) in [
+        (None, SignatureStatus::MissingSegment),
+        (stored, SignatureStatus::Bad),
+    ] {
+        let mut segments: Vec<common::Segment> = vec![
+            ("pagesize", b"", u32::MAX),
+            ("imagesize", &image_size, 2),
+            (SIGN256_CERT, &certificate, 0),
+        ];
+        for (name, signature) in names.iter().zip(&signatures) {
+            segments.extend(page.map(|page| (name.as_str(), page, 0)));
+            segments.push((signature.as_str(), &[0; 256], AF_SIGNATURE_MODE1));
+        }
+
+        let image = common::open(&common::aff1_file(&segments)).unwrap();
+        let mut pages = verify_all(&image);
+        pages.retain(|(name, _)| format::page_number(name).is_some());
+        assert_eq!(pages.len(), 1000);
+        for (name, status) in pages {
+            assert_eq!(status, expected, "{name}");
+        }
+    }
+}
+
+/// AFFLIB reads mode 1 as mode 0 when the segment is not a page.
+#[test]
+fn a_mode1_signature_of_another_segment_covers_the_data_and_the_arg() {
+    let image = common::aff1(&[
+        (SIGN256_CERT, &common::aff_fixture("recipient-2048.crt"), 0),
+        ("hello", b"world", 123),
+        (
+            "hello/sha256",
+            &common::aff_fixture("hello-2048.sig"),
+            AF_SIGNATURE_MODE1,
+        ),
+    ]);
+    assert_eq!(verify(&image, "hello"), Ok(SignatureStatus::Good));
 }

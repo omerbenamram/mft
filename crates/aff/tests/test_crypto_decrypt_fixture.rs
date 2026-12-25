@@ -60,9 +60,7 @@ fn test_wrong_passphrase_is_an_error() {
 /// 16, the last byte of the first block is wrong when the name is longer than 15 bytes.
 #[test]
 fn segments_with_long_names_are_decrypted_exactly() {
-    let mut opts = AffOpenOptions::new();
-    opts.passphrase = Some("password".to_string());
-    let img = opts.open(common::aff_fixture_path("sealed.bin")).unwrap();
+    let img = open(&common::aff_fixture_path("sealed.bin"), true);
     let text = |name| {
         let segment = img.read_segment(name).unwrap().unwrap();
         String::from_utf8_lossy(&segment.data).into_owned()

@@ -39,8 +39,7 @@ fn opening_a_compressed_and_encrypted_image_without_the_key_is_an_error() {
 #[test]
 fn a_page_that_is_not_stored_still_reads_as_zeros() {
     for name in ["page1/aes256", "seg1/aes256"] {
-        let file = common::temp_file(&common::aff1(&[(name, &[0xAB; 16], 0)]));
-        let img = AffOpenOptions::new().open(file.path()).unwrap();
+        let img = common::open(&common::aff1(&[(name, &[0xAB; 16], 0)])).unwrap();
         assert_eq!(img.len(), 4096 + 16, "{name}");
 
         let mut page0 = [0xFF; 4096];

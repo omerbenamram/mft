@@ -46,19 +46,22 @@ fn test_aff_cat_unseals_with_a_key_file() {
         .stdout(predicate::eq(common::aff_fixture("content.raw")));
 }
 
+/// Runs `aff-verify` on an image that is one file.
+#[cfg(feature = "crypto")]
+fn aff_verify(image: &[u8]) -> assert_cmd::assert::Assert {
+    Command::new(assert_cmd::cargo::cargo_bin!("aff-verify"))
+        .arg(common::temp_file(image).path())
+        .assert()
+}
+
 #[cfg(feature = "crypto")]
 #[test]
 fn test_aff_verify_exits_nonzero_on_bad_signature() {
     let mut image = common::aff_fixture("signed.bin");
-    Command::new(assert_cmd::cargo::cargo_bin!("aff-verify"))
-        .arg(common::temp_file(&image).path())
-        .assert()
-        .success();
+    aff_verify(&image).success();
 
     common::damage(&mut image, b"affconvert");
-    Command::new(assert_cmd::cargo::cargo_bin!("aff-verify"))
-        .arg(common::temp_file(&image).path())
-        .assert()
+    aff_verify(&image)
         .failure()
         .stdout(predicate::str::contains("Bad\tacquisition_commandline\n"));
 }
@@ -70,24 +73,19 @@ fn test_aff_verify_exits_nonzero_on_a_page_or_a_size_without_a_signature() {
     let without = |signature: &str| {
         let mut segments = common::aff1_segments(&signed);
         segments.retain(|(name, ..)| *name != signature);
-        common::temp_file(&common::aff1_file(&segments))
-    };
-    let verify = |file: &tempfile::NamedTempFile| {
-        Command::new(assert_cmd::cargo::cargo_bin!("aff-verify"))
-            .arg(file.path())
-            .assert()
+        common::aff1_file(&segments)
     };
 
     // `affverify` accepts the sizes without a signature. A changed size changes the content.
     for name in ["page1", "pagesize", "imagesize"] {
-        verify(&without(&format!("{name}/sha256")))
+        aff_verify(&without(&format!("{name}/sha256")))
             .failure()
             .stdout(predicate::str::contains(format!(
                 "MissingSignature\t{name}\n"
             )));
     }
     // Like `affverify`, this accepts other segments without a signature.
-    verify(&without("md5/sha256"))
+    aff_verify(&without("md5/sha256"))
         .success()
         .stdout(predicate::str::contains("MissingSignature\tmd5\n"));
 }

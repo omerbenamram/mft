@@ -60,12 +60,14 @@ affsign -k $key.key -c $key.crt encrypted-signed.aff
 unset AFFLIB_PASSPHRASE
 mv encrypted-signed.aff encrypted-signed.bin
 
-# sign <segment> <arg> <data> <bits>: what AFFLIB signs is the name, a zero byte, `arg` and the data.
+# sign <segment> <arg> <data> <bits> [<zeros>]: what AFFLIB signs is the name, a zero byte, `arg` and
+# the data, which here ends with `zeros` zero bytes.
 sign() {
-  python3 - "$1" "$2" "$3" > signed-data <<'PY'
+  python3 - "$1" "$2" "$3" "${5:-0}" > signed-data <<'PY'
 import struct, sys
-name, arg, data = sys.argv[1:]
-sys.stdout.buffer.write(name.encode() + b"\0" + struct.pack(">I", int(arg)) + data.encode())
+name, arg, data, zeros = sys.argv[1:]
+data = data.encode() + bytes(int(zeros))
+sys.stdout.buffer.write(name.encode() + b"\0" + struct.pack(">I", int(arg)) + data)
 PY
   openssl dgst -sha256 -sign "recipient-$4.key" -out "$1-$4.sig" signed-data
 }
@@ -74,6 +76,7 @@ sign hello 123 world 2048
 sign hello 123 world 4096
 sign page0 0 ABCDEFGH 2048
 sign seg0 0 ABCDEFGH 2048
+sign page1 0 "" 2048 4096
 
 rm -f "$here"/*.{bin,raw,key,crt,sig}
 install -m 644 ./*.bin ./*.raw ./*.key ./*.crt ./*.sig "$here"

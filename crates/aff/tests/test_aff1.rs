@@ -14,7 +14,7 @@ const ZLIB: u32 = AF_PAGE_COMPRESSED | AF_PAGE_COMP_ALG_ZLIB;
 const ZERO: u32 = AF_PAGE_COMPRESSED | AF_PAGE_COMP_ALG_ZERO;
 
 fn open(segments: &[Segment]) -> Result<AffImage> {
-    AffImage::open(temp_file(&aff1_file(segments)).path())
+    common::open(&aff1_file(segments))
 }
 
 #[test]

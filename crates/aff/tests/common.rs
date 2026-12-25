@@ -90,6 +90,19 @@ pub fn afd(files: &[Vec<u8>]) -> tempfile::TempDir {
     dir
 }
 
+/// Writes an AFM container: its metadata as `image.afm`, and one raw file.
+pub fn afm(metadata: &[u8], raw: &[u8]) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("image.afm"), metadata).unwrap();
+    std::fs::write(dir.path().join("image.000"), raw).unwrap();
+    dir
+}
+
+/// Opens an image from the content of its file, which is read as a whole.
+pub fn open(file: &[u8]) -> aff::Result<aff::AffImage> {
+    aff::AffImage::open(temp_file(file).path())
+}
+
 /// Writes a number as AFFLIB does in a segment such as `imagesize`.
 pub fn aff_quad(v: u64) -> [u8; 8] {
     v.rotate_left(32).to_be_bytes()

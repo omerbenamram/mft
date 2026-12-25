@@ -2,7 +2,7 @@
 
 use super::aff1::{Aff1File, SegmentEntry, StoredSegment};
 use super::page::{
-    EncryptedPage, PageCache, compression, copy_page_bytes, decode_page, decoded_len, decrypted_len,
+    PageCache, compression, copy_page_bytes, decode_page, decoded_len, decrypted_len, visit_page,
 };
 use super::segments::Segments;
 use crate::format;
@@ -82,6 +82,27 @@ impl PageReader {
         }
         Ok(())
     }
+
+    /// Gives `visit` the bytes that the segment of page `number` decodes to, in parts. The bytes can
+    /// be fewer than a page anywhere in the image, and they do not end with the image.
+    ///
+    /// Returns `false` when the image has no segment that it can read for the page: none at all,
+    /// or an encrypted one that it does not decrypt.
+    pub(crate) fn visit_page(&self, number: u64, visit: &mut dyn FnMut(&[u8])) -> io::Result<bool> {
+        let key = self.segments.decryption_key();
+        let readable = |page: &&PageSegment| !page.encrypted || key.is_ok();
+        let Some(page) = self.pages.get(&number).filter(readable) else {
+            return Ok(false);
+        };
+        let stored = self.segments.files[page.file].stored(page.entry);
+        visit_page(
+            stored.arg,
+            &page.data(number, stored, key)?,
+            self.page_size,
+            visit,
+        )?;
+        Ok(true)
+    }
 }
 
 impl ReadAt for PageReader {
@@ -141,7 +162,10 @@ impl PageSegment {
         if !self.encrypted {
             return Ok(Cow::Borrowed(stored.data));
         }
-        let key = key.map_err(|why| EncryptedPage::error(number, why))?;
+        // Nobody knows the bytes of a page that is not decrypted, so the read must fail: zeros, or
+        // the encrypted bytes, would pass for the content of the disk.
+        let key =
+            key.map_err(|why| io::Error::other(format!("page {number} is encrypted, and {why}")))?;
         // AFFLIB encrypts a segment with its name.
         let prefix = if self.deprecated { "seg" } else { "page" };
         let data = key.decrypt(&format!("{prefix}{number}"), stored.data)?;

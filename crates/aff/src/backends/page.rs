@@ -32,31 +32,6 @@ pub(crate) fn decrypted_len(len: usize) -> io::Result<usize> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "encrypted segment too small"))
 }
 
-/// The cause of a failed read of a page that is stored encrypted and was not decrypted.
-///
-/// Nobody knows the bytes of such a page, so the read must fail: zeros, or the encrypted bytes,
-/// would pass for the content of the disk.
-#[derive(Debug, thiserror::Error)]
-#[error("page {page_index} is encrypted, and {why}")]
-pub(crate) struct EncryptedPage {
-    page_index: u64,
-    why: &'static str,
-}
-
-impl EncryptedPage {
-    /// The read error for page `page_index`. `why` ends the sentence "page N is encrypted,
-    /// and ...".
-    pub(crate) fn error(page_index: u64, why: &'static str) -> io::Error {
-        io::Error::other(Self { page_index, why })
-    }
-
-    /// Tells whether a read failed for this reason.
-    #[cfg(feature = "crypto")]
-    pub(crate) fn is_cause_of(error: &io::Error) -> bool {
-        error.get_ref().is_some_and(|cause| cause.is::<Self>())
-    }
-}
-
 /// Decoded pages, shared between the cache and the reads that use them.
 ///
 /// The cache holds at most the configured number of pages and at most that many standard
@@ -210,6 +185,28 @@ pub(crate) fn decoded_len(flags: u32, data: &[u8], page_size: usize) -> io::Resu
 /// The compression of a page segment whose `arg` is `flags`, if its data is compressed.
 pub(crate) fn compression(flags: u32) -> Option<u32> {
     (flags & format::AF_PAGE_COMPRESSED != 0).then_some(flags & format::AF_PAGE_COMP_ALG_MASK)
+}
+
+/// Gives `visit` the page that a page segment holds, in parts: at most `page_size` bytes, with the
+/// zeros that a ZERO page stands for. This is the page that AFFLIB's `af_get_page` returns.
+pub(crate) fn visit_page(
+    flags: u32,
+    data: &[u8],
+    page_size: usize,
+    visit: &mut dyn FnMut(&[u8]),
+) -> io::Result<()> {
+    if compression(flags) != Some(format::AF_PAGE_COMP_ALG_ZERO) {
+        visit(&decode_page(flags, Cow::Borrowed(data), page_size)?);
+        return Ok(());
+    }
+    let zeros = [0; 64 * 1024];
+    let mut left = decoded_len(flags, data, page_size)?;
+    while left > 0 {
+        let part = &zeros[..left.min(zeros.len() as u64) as usize];
+        visit(part);
+        left -= part.len() as u64;
+    }
+    Ok(())
 }
 
 /// The number of zeros that the data of a ZERO page stands for.
