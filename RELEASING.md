@@ -1,6 +1,7 @@
 # Releasing
 
-`mft` is published to crates.io, with `mft_dump` binaries attached to a GitHub release.
+`mft` is published to crates.io, with `mft_dump` and `evtx-recover` binaries attached to a GitHub
+release. `evtx-recover` has the version of `mft` and is not published to crates.io.
 
 ## One-time setup
 
@@ -60,11 +61,14 @@ logs. The release goes out without that macOS binary, and its run ends as failed
      mkdir dist
      for target in aarch64-apple-darwin x86_64-apple-darwin; do
        TARGET=$target ./build_pgo.sh
-       cp "target/$target/release/mft_dump" "dist/mft_dump-$VERSION-$target"
+       cargo build --release -p evtx-recover --target "$target"
+       for tool in mft_dump evtx-recover; do
+         cp "target/$target/release/$tool" "dist/$tool-$VERSION-$target"
+       done
      done
      gh release upload "$VERSION" dist/*
    )
    ```
 
-   `gh release upload` refuses to replace a file, so leave out a target whose binary GitHub
+   `gh release upload` refuses to replace a file, so leave out a target whose binaries GitHub
    built.

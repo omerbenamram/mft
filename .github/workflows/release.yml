@@ -84,6 +84,7 @@ jobs:
         run: |
           cargo install cargo-zigbuild --locked
           cargo zigbuild --release --target ${{ matrix.target }}
+          cargo zigbuild --release -p evtx-recover --target ${{ matrix.target }}
 
       # Native targets get a profile-guided build (see PERF.md, H10).
       - name: Build release binary (PGO)
@@ -95,6 +96,10 @@ jobs:
         if: matrix.target == 'x86_64-unknown-linux-musl' || runner.os == 'Windows'
         run: cargo build --release --target ${{ matrix.target }}
 
+      - name: Build evtx-recover
+        if: matrix.target != 'aarch64-unknown-linux-gnu'
+        run: cargo build --release -p evtx-recover --target ${{ matrix.target }}
+
       - name: Prepare artifact
         shell: bash
         run: |
@@ -102,22 +107,15 @@ jobs:
           release_dir="target/${{ matrix.target }}/release"
           version="v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
           mkdir -p dist
-          if [[ "${{ runner.os }}" == "Windows" ]]; then
-            src="${release_dir}/mft_dump.exe"
-            dest="dist/mft_dump-${version}-${{ matrix.target }}.exe"
-          else
-            src="${release_dir}/mft_dump"
-            dest="dist/mft_dump-${version}-${{ matrix.target }}"
-          fi
-          cp "${src}" "${dest}"
-          if [[ "${{ runner.os }}" != "Windows" ]]; then
-            chmod +x "${dest}"
-          fi
+          suffix="${{ runner.os == 'Windows' && '.exe' || '' }}"
+          for tool in mft_dump evtx-recover; do
+            cp "${release_dir}/${tool}${suffix}" "dist/${tool}-${version}-${{ matrix.target }}${suffix}"
+          done
 
       - name: Upload artifact
         uses: actions/upload-artifact@v7
         with:
-          name: mft_dump-${{ matrix.target }}
+          name: binaries-${{ matrix.target }}
           path: dist/*
           if-no-files-found: error
 
@@ -182,14 +180,17 @@ jobs:
         with:
           components: llvm-tools
 
-      - name: Build release binary (PGO)
+      - name: Build release binaries
         run: |
           TARGET=${{ matrix.target }} ./build_pgo.sh
+          cargo build --release -p evtx-recover --target ${{ matrix.target }}
           version="v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
           mkdir dist
-          cp target/${{ matrix.target }}/release/mft_dump "dist/mft_dump-$version-${{ matrix.target }}"
+          for tool in mft_dump evtx-recover; do
+            cp target/${{ matrix.target }}/release/$tool "dist/$tool-$version-${{ matrix.target }}"
+          done
 
-      - name: Add it to the GitHub release
+      - name: Add them to the GitHub release
         if: startsWith(github.ref, 'refs/tags/')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
