@@ -13,6 +13,7 @@ fuzz_target!(|data: &[u8]| {
     .flatten()
     {
         let _ = entry.find_best_name_attribute();
+        let _ = entry.slack_file_names();
         // Serializing walks `iter_attributes` and every attribute's content.
         let _ = serde_json::to_writer(std::io::sink(), &entry);
     }

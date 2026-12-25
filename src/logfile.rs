@@ -1363,12 +1363,7 @@ mod tests {
         page[..4].copy_from_slice(b"RCRD");
         page[4..6].copy_from_slice(&0x28u16.to_le_bytes());
         page[6..8].copy_from_slice(&9u16.to_le_bytes());
-        page[0x28..0x2A].copy_from_slice(&1u16.to_le_bytes());
-        for sector in 0..8 {
-            let end = (sector + 1) * 512;
-            page.copy_within(end - 2..end, 0x2A + 2 * sector);
-            page[end - 2..end].copy_from_slice(&1u16.to_le_bytes());
-        }
+        crate::tests::fixtures::apply_update_sequence(page, 0x28, 1);
     }
 
     /// Makes `page` (4 KiB) a record page with `last_lsn` as its last LSN, so that it can

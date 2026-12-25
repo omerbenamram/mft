@@ -35,6 +35,9 @@ fn read_u64_le(buf: &[u8], offset: usize) -> io::Result<u64> {
 
 /// Represents the union defined in
 /// <https://docs.microsoft.com/en-us/windows/desktop/devnotes/attribute-record-header>
+/// Ends the attributes of a record, in place of the type code of another one.
+pub(crate) const END_MARKER: u32 = 0xFFFF_FFFF;
+
 #[derive(Serialize, Clone, Debug)]
 pub struct MftAttributeHeader<'a> {
     pub type_code: MftAttributeType,
@@ -90,7 +93,7 @@ impl<'a> MftAttributeHeader<'a> {
         attribute_start_offset: u64,
     ) -> Result<Option<MftAttributeHeader<'a>>> {
         let type_code_value = read_u32_le(record, 0)?;
-        if type_code_value == 0xFFFF_FFFF {
+        if type_code_value == END_MARKER {
             return Ok(None);
         }
 

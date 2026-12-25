@@ -1,4 +1,4 @@
-use crate::err::{Error, Result};
+use crate::err::{Error, Result, SlackError};
 use crate::impl_serialize_for_bitflags;
 
 use log::{trace, warn};
@@ -11,9 +11,12 @@ use bitflags::bitflags;
 use serde::Serialize;
 use serde::ser::{self, SerializeSeq, SerializeStruct, Serializer};
 
-use crate::attribute::header::{MftAttributeHeader, ResidentialHeader};
+use crate::attribute::header::{END_MARKER, MftAttributeHeader, ResidentialHeader};
 use crate::attribute::x30::{FileNameAttr, FileNamespace, NameInParent};
 use crate::attribute::{MftAttribute, MftAttributeContent, MftAttributeType};
+use crate::indx::{IndxEntry, SlackOf, scan_slack};
+use crate::ntfs::UPDATE_SEQUENCE_STRIDE_BYTES;
+use crate::utils::read_u32;
 
 use std::cell::RefCell;
 use std::io::{self, Cursor, Read};
@@ -283,7 +286,7 @@ impl MftEntry {
         if self.header.usa_offset < 0x30 {
             return None;
         }
-        crate::utils::read_u32(&self.data, 0x2C)
+        read_u32(&self.data, 0x2C)
     }
 
     /// Retrieves most human-readable representation of a file path entry.
@@ -360,6 +363,87 @@ impl MftEntry {
         )
     }
 
+    /// The file names left in the record's slack: the bytes after its last attribute, which still
+    /// hold what the record held before. These are index entries of a small directory, `$FILE_NAME`
+    /// attributes that were removed or shortened, and attributes of an earlier file, so they name
+    /// deleted, renamed and moved files. They are found like the
+    /// [slack entries](crate::indx::IndxRecord::slack_entries) of an index record.
+    /// [`IndxEntry::offset`] is the offset in this record.
+    ///
+    /// It is an error when the slack can't be told from the attributes in use, so a damaged size
+    /// never gives a current name as a slack one. It is also an error when the update sequence
+    /// array isn't applied to the whole record, because a name that crosses the end of a sector
+    /// would have two wrong bytes. That is so for a `BAAD` record, and for one from
+    /// [`MftEntry::from_buffer_skip_fixup`]. When the array was applied to the buffer of the latter
+    /// before, set `valid_fixup`.
+    ///
+    /// A record that was torn by an interrupted write (`valid_fixup` is `Some(false)`) is read, as
+    /// an index record is. Its names can come from either of the two versions that it mixes.
+    pub fn slack_file_names(&self) -> std::result::Result<Vec<IndxEntry<'_>>, SlackError> {
+        let (start, end) = self.slack_bounds().map_err(|detail| SlackError {
+            record_number: self.header.record_number,
+            detail,
+        })?;
+        Ok(scan_slack(&self.data[..end], start, 0, SlackOf::FileRecord))
+    }
+
+    /// Where the record's slack starts and ends, or why that can't be told. It starts at the end
+    /// marker of the attributes, not after it: when an index entry is removed, the marker can
+    /// land on the parent of the name after it.
+    fn slack_bounds(&self) -> std::result::Result<(usize, usize), String> {
+        let header = &self.header;
+        if !header.is_valid() {
+            return Err(format!(
+                "its signature is \"{}\", not \"FILE\"",
+                header.signature.escape_ascii()
+            ));
+        }
+
+        let used = header.used_entry_size as usize;
+        let allocated = header.total_entry_size as usize;
+        if allocated > self.data.len() {
+            return Err(format!(
+                "its allocated size ({allocated}) is past its {} bytes",
+                self.data.len()
+            ));
+        }
+        if used > allocated {
+            return Err(format!(
+                "its size in use ({used}) is past its allocated size ({allocated})"
+            ));
+        }
+        // One value of the array is the update sequence number, the others are for a sector each.
+        let sectors = usize::from(header.usa_size).saturating_sub(1);
+        if self.valid_fixup.is_none() || sectors * UPDATE_SEQUENCE_STRIDE_BYTES < allocated {
+            return Err("its update sequence array isn't applied to all of it".to_string());
+        }
+
+        // The first attribute follows the update sequence array. From inside the header, the walk
+        // could reach a false end marker.
+        let mut at = usize::from(header.first_attribute_record_offset);
+        if at < usize::from(header.usa_offset) + 2 * usize::from(header.usa_size) {
+            return Err(format!("its first attribute (at {at}) is in its header"));
+        }
+        while let Some((_, attribute)) = self
+            .attribute_record_at(at)
+            .map_err(|_| format!("it has no whole attribute and no end marker at {at}"))?
+        {
+            // The smallest attribute header is 24 bytes, and attributes start on 8-byte boundaries.
+            let length = attribute.len();
+            if length < 24 || length % 8 != 0 {
+                return Err(format!("its attribute at {at} has length {length}"));
+            }
+            at += length;
+        }
+        let attributes_end = at + 4;
+        if used < attributes_end {
+            return Err(format!(
+                "its size in use ({used}) ends before its attributes do ({attributes_end})"
+            ));
+        }
+        Ok((at, allocated))
+    }
+
     pub fn is_allocated(&self) -> bool {
         self.header.flags.bits() & 0x01 != 0
     }
@@ -407,7 +491,6 @@ impl MftEntry {
         &'a self,
         wanted: impl Fn(u32) -> bool + 'a,
     ) -> impl Iterator<Item = Result<(MftAttributeHeader<'a>, &'a [u8])>> + 'a {
-        let data = self.data.as_slice();
         let mut offset = self.header.first_attribute_record_offset as usize;
         let mut exhausted = false;
 
@@ -417,66 +500,16 @@ impl MftEntry {
                     return None;
                 }
 
-                // Need at least type_code (u32). The $END marker is just a type_code
-                // (0xFFFF_FFFF) and has no record_length.
-                let type_code_end = match offset.checked_add(4) {
-                    Some(end) => end,
-                    None => {
+                let (type_code_value, record) = match self.attribute_record_at(offset) {
+                    Ok(Some(record)) => record,
+                    Ok(None) => return None,
+                    Err(e) => {
                         exhausted = true;
-                        return Some(Err(io::Error::from(io::ErrorKind::UnexpectedEof).into()));
+                        return Some(Err(e));
                     }
                 };
-                if type_code_end > data.len() {
-                    exhausted = true;
-                    return Some(Err(io::Error::from(io::ErrorKind::UnexpectedEof).into()));
-                }
-
-                let type_code_value = u32::from_le_bytes([
-                    data[offset],
-                    data[offset + 1],
-                    data[offset + 2],
-                    data[offset + 3],
-                ]);
-                if type_code_value == 0xFFFF_FFFF {
-                    return None;
-                }
-
-                // Need at least type_code + record_length for real attributes.
-                let header_end = match offset.checked_add(8) {
-                    Some(end) => end,
-                    None => {
-                        exhausted = true;
-                        return Some(Err(io::Error::from(io::ErrorKind::UnexpectedEof).into()));
-                    }
-                };
-                if header_end > data.len() {
-                    exhausted = true;
-                    return Some(Err(io::Error::from(io::ErrorKind::UnexpectedEof).into()));
-                }
-
-                let record_length = u32::from_le_bytes([
-                    data[offset + 4],
-                    data[offset + 5],
-                    data[offset + 6],
-                    data[offset + 7],
-                ]) as usize;
-
-                let record_end = match offset.checked_add(record_length) {
-                    Some(end) => end,
-                    None => {
-                        exhausted = true;
-                        return Some(Err(io::Error::from(io::ErrorKind::UnexpectedEof).into()));
-                    }
-                };
-
-                if record_length == 0 || record_end > data.len() {
-                    exhausted = true;
-                    return Some(Err(io::Error::from(io::ErrorKind::UnexpectedEof).into()));
-                }
-
-                let record = &data[offset..record_end];
                 let start_offset = offset as u64;
-                offset = record_end;
+                offset += record.len();
 
                 // Skip filtered-out attributes before parsing their header, so an attribute the
                 // caller did not ask for (including one with an unknown type code) never errors.
@@ -485,7 +518,7 @@ impl MftEntry {
                 }
 
                 // An unknown type code only invalidates this attribute: its record_length was
-                // bounds-checked above, so report it and move on to the next record instead of
+                // bounds-checked already, so report it and move on to the next record instead of
                 // dropping the rest of the entry. Any other header error means the record itself is malformed
                 // (its length can't be trusted), so stop rather than resync at a bogus offset.
                 let header = match MftAttributeHeader::from_slice(record, start_offset) {
@@ -501,6 +534,25 @@ impl MftEntry {
                 return Some(Ok((header, record)));
             }
         })
+    }
+
+    /// The attribute record at `offset` with its raw type code, or `None` at the end marker.
+    fn attribute_record_at(&self, offset: usize) -> Result<Option<(u32, &[u8])>> {
+        let cut_short = || io::Error::from(io::ErrorKind::UnexpectedEof);
+
+        // The end marker is just a type code, and has no record length.
+        let type_code = read_u32(&self.data, offset).ok_or_else(cut_short)?;
+        if type_code == END_MARKER {
+            return Ok(None);
+        }
+
+        let record_length = read_u32(&self.data, offset + 4).ok_or_else(cut_short)? as usize;
+        let record = offset
+            .checked_add(record_length)
+            .and_then(|end| self.data.get(offset..end))
+            .filter(|record| !record.is_empty())
+            .ok_or_else(cut_short)?;
+        Ok(Some((type_code, record)))
     }
 }
 
@@ -609,11 +661,12 @@ impl<'a> BestNames<'a> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::{EntryHeader, MftEntry, find_best_name_attribute_in};
-    use crate::MftParser;
     use crate::attribute::x30::FileNamespace;
     use crate::attribute::{MftAttribute, MftAttributeType};
     use crate::err::{Error, Result};
-    use crate::tests::fixtures::mft_sample;
+    use crate::indx::tests::entry as index_entry;
+    use crate::tests::fixtures::{apply_update_sequence, mft_sample};
+    use crate::{MftParser, MftReference};
     use std::io::Cursor;
 
     const HEADER_38357: &[u8] = &[
@@ -879,5 +932,213 @@ pub(crate) mod tests {
             assert_eq!(name, full, "entry {}", entry.header.record_number);
         }
         assert!(named > 0);
+    }
+
+    /// Where the attributes start in a record from [`record_with_slack`].
+    const FIRST_ATTRIBUTE: usize = 0x38;
+
+    /// A 1024-byte record as it is on disk, with `attributes` and their end marker in use, then
+    /// `slack`. Its update sequence number is 7.
+    fn record_with_slack(attributes: &[Vec<u8>], slack: &[u8]) -> Vec<u8> {
+        let mut in_use = attributes.concat();
+        in_use.extend([0xFF, 0xFF, 0xFF, 0xFF, 0x82, 0x79, 0x47, 0x11]);
+        let used = FIRST_ATTRIBUTE + in_use.len();
+
+        let mut r = vec![0u8; 1024];
+        r[0..4].copy_from_slice(b"FILE");
+        r[4..6].copy_from_slice(&0x30u16.to_le_bytes());
+        r[6..8].copy_from_slice(&3u16.to_le_bytes());
+        r[0x14..0x16].copy_from_slice(&(FIRST_ATTRIBUTE as u16).to_le_bytes());
+        r[0x18..0x1C].copy_from_slice(&(used as u32).to_le_bytes());
+        r[0x1C..0x20].copy_from_slice(&1024u32.to_le_bytes());
+        r[FIRST_ATTRIBUTE..used].copy_from_slice(&in_use);
+        r[used..used + slack.len()].copy_from_slice(slack);
+
+        apply_update_sequence(&mut r, 0x30, 7);
+        r
+    }
+
+    fn file_name_attribute(name: &str) -> Vec<u8> {
+        resident_attribute_record(0x30, &filename_value_bytes(name, FileNamespace::Win32))
+    }
+
+    /// The name, reference and parent of each name in the slack of `entry`.
+    fn slack_names(entry: &MftEntry) -> Vec<(String, Option<MftReference>, MftReference)> {
+        let names = entry.slack_file_names().unwrap();
+        assert!(names.iter().all(|name| name.from_slack));
+        names
+            .iter()
+            .map(|e| {
+                let name = e.file_name.name.to_utf8_string();
+                (name, e.mft_reference, e.file_name.parent)
+            })
+            .collect()
+    }
+
+    const ROOT: MftReference = MftReference {
+        entry: 5,
+        sequence: 5,
+    };
+
+    #[test]
+    fn slack_holds_index_entries_and_file_name_attributes() {
+        let mut slack = index_entry(0x0002_0000_0000_0041, "deleted.txt", 0);
+        let attribute_at = slack.len();
+        slack.extend(file_name_attribute("renamed.txt"));
+        let record = record_with_slack(&[file_name_attribute("live.txt")], &slack);
+        let entry = MftEntry::from_buffer(record, 40).unwrap();
+
+        assert_eq!(
+            slack_names(&entry),
+            [
+                (
+                    "deleted.txt".to_string(),
+                    Some(MftReference::new(0x41, 2)),
+                    ROOT
+                ),
+                ("renamed.txt".to_string(), None, ROOT),
+            ]
+        );
+        let offsets: Vec<_> = entry
+            .slack_file_names()
+            .unwrap()
+            .iter()
+            .map(|e| e.offset)
+            .collect();
+        let used = u64::from(entry.header.used_entry_size);
+        // The attribute's value follows its 24-byte header.
+        assert_eq!(offsets, [used, used + attribute_at as u64 + 24]);
+    }
+
+    #[test]
+    fn a_slack_name_can_cross_the_end_of_a_sector() {
+        // The third character of the name is the last one of the first sector.
+        let entry_at = 512 - 6 - 0x42 - 0x10;
+        let used = FIRST_ATTRIBUTE + 8;
+        let mut slack = vec![0u8; entry_at - used];
+        slack.extend(index_entry(0x0002_0000_0000_0041, "crossing.txt", 0));
+        let record = record_with_slack(&[], &slack);
+        assert_eq!(&record[510..512], [7, 0]);
+
+        let entry = MftEntry::from_buffer(record.clone(), 40).unwrap();
+        assert_eq!(slack_names(&entry)[0].0, "crossing.txt");
+
+        // Without the update sequence array, the name would have a wrong character.
+        let unfixed = MftEntry::from_buffer_skip_fixup(record.clone(), 40).unwrap();
+        assert!(unfixed.slack_file_names().is_err());
+
+        // A torn record is read, and says that it is torn.
+        let mut torn = record;
+        torn[1022] = 8;
+        let entry = MftEntry::from_buffer(torn, 40).unwrap();
+        assert_eq!(entry.valid_fixup, Some(false));
+        assert_eq!(slack_names(&entry)[0].0, "crossing.txt");
+    }
+
+    #[test]
+    fn an_end_marker_over_a_reference_leaves_the_rest_of_the_name() {
+        let unknown = MftReference::new(0, 0);
+        // The end marker in use was written over the parent of the first name. An older one was
+        // written over the parent of the second, by a driver that leaves the 4 bytes after it.
+        let first = filename_value_bytes("first.txt", FileNamespace::Win32);
+        let mut slack = first[8..].to_vec();
+        slack.resize(slack.len().next_multiple_of(8), 0);
+        let mut second = filename_value_bytes("second.txt", FileNamespace::Win32);
+        second[..4].fill(0xFF);
+        slack.extend(second);
+        slack.resize(slack.len().next_multiple_of(8), 0);
+        // And one over the reference of a whole index entry, whose sequence number is left.
+        let mut third = index_entry(0x0002_0000_0000_0041, "third.txt", 0);
+        third[..4].fill(0xFF);
+        slack.extend(third);
+
+        let record = record_with_slack(&[file_name_attribute("live.txt")], &slack);
+        let entry = MftEntry::from_buffer(record, 40).unwrap();
+        assert_eq!(
+            slack_names(&entry),
+            [
+                ("first.txt".to_string(), None, unknown),
+                ("second.txt".to_string(), None, unknown),
+                ("third.txt".to_string(), None, ROOT),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_record_without_slack_has_no_slack_names() {
+        // The attributes fill the record up to its end.
+        let live = file_name_attribute("live.txt");
+        let rest = 1024 - FIRST_ATTRIBUTE - live.len() - 8;
+        let filler = resident_attribute_record(0x80, &vec![0; rest - 24]);
+        let full = MftEntry::from_buffer(record_with_slack(&[live, filler], &[]), 40).unwrap();
+        assert_eq!(full.header.used_entry_size, 1024);
+        assert!(full.slack_file_names().unwrap().is_empty());
+    }
+
+    #[test]
+    fn slack_is_refused_when_it_cannot_be_told_from_the_bytes_in_use() {
+        let live = file_name_attribute("live.txt");
+        let good = record_with_slack(
+            std::slice::from_ref(&live),
+            &index_entry(0x0002_0000_0000_0041, "deleted.txt", 0),
+        );
+        let attributes_end = FIRST_ATTRIBUTE + live.len() + 4;
+
+        let set = |at: usize, bytes: &[u8]| {
+            let mut record = good.clone();
+            record[at..at + bytes.len()].copy_from_slice(bytes);
+            record
+        };
+        let cases = [
+            (
+                set(0x18, &0u32.to_le_bytes()),
+                format!("its size in use (0) ends before its attributes do ({attributes_end})"),
+            ),
+            (
+                set(0x18, &0x60u32.to_le_bytes()),
+                format!("its size in use (96) ends before its attributes do ({attributes_end})"),
+            ),
+            (
+                set(0x18, &1032u32.to_le_bytes()),
+                "its size in use (1032) is past its allocated size (1024)".to_string(),
+            ),
+            (
+                set(0x1C, &2048u32.to_le_bytes()),
+                "its allocated size (2048) is past its 1024 bytes".to_string(),
+            ),
+            (
+                set(0x14, &0x10u16.to_le_bytes()),
+                "its first attribute (at 16) is in its header".to_string(),
+            ),
+            (
+                set(FIRST_ATTRIBUTE + 4, &0u32.to_le_bytes()),
+                "it has no whole attribute and no end marker at 56".to_string(),
+            ),
+            (
+                set(FIRST_ATTRIBUTE + 4, &20u32.to_le_bytes()),
+                "its attribute at 56 has length 20".to_string(),
+            ),
+            // The update sequence array has a value for the first sector only.
+            (
+                set(6, &2u16.to_le_bytes()),
+                "its update sequence array isn't applied to all of it".to_string(),
+            ),
+            (
+                set(0, b"BAAD"),
+                "its signature is \"BAAD\", not \"FILE\"".to_string(),
+            ),
+            (
+                vec![0; 1024],
+                "its signature is \"\\x00\\x00\\x00\\x00\", not \"FILE\"".to_string(),
+            ),
+        ];
+        for (record, detail) in cases {
+            let entry = MftEntry::from_buffer(record, 40).unwrap();
+            let error = entry.slack_file_names().expect_err(&detail);
+            assert_eq!((error.record_number, error.detail), (40, detail));
+        }
+
+        let entry = MftEntry::from_buffer(good, 40).unwrap();
+        assert_eq!(slack_names(&entry).len(), 1);
     }
 }

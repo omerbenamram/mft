@@ -77,3 +77,13 @@ impl Error {
         }
     }
 }
+
+/// Why [`crate::MftEntry::slack_file_names`] can't read the slack of a record.
+///
+/// This is a type of its own because a new variant of [`Error`] would break exhaustive matches.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("Can't read the slack of entry {record_number}: {detail}")]
+pub struct SlackError {
+    pub record_number: u64,
+    pub detail: String,
+}

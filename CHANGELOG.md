@@ -30,6 +30,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   for `Arc<T>`. The `ntfs` crate adds `FileSystem::open_data_stream_from_records` to open a
   deleted stream from known extents. Unmapped clusters read as zeros and are counted in
   `RecordsStream::missing_clusters`. `end_vcn` marks the end of the last known extent.
+- `mft_dump --slack-names` writes the file names left in the slack of the records of an `$MFT`, with
+  their parent, sizes and timestamps, as CSV, JSON or JSONL: names of deleted, renamed and moved files,
+  from index entries and `$FILE_NAME` attributes that a record held before. A row has the record that
+  holds the name, and the same columns for the name as an `$I30` row. `ParentEntryId` is 0 when the
+  end marker of the attributes was written over the parent. A record whose slack cannot be told from
+  its attributes in use, and a `BAAD` record, are reported on stderr and skipped. The Narcos `$MFT` gives 12,893 names from
+  6,937 of its 127,480 records, and 1,569 of them are in no `$FILE_NAME` attribute of that `$MFT`. In
+  the library, `MftEntry::slack_file_names` gives the names of a record or a `SlackError`, and
+  `FlatSlackFileName` is the CSV row. Yamato Security added such a scan to their fork of this crate
+  first, and the checks of the record's sizes come from there.
 
 ### Changed
 - The `mft` library no longer depends on `itertools`, `rand`, `serde_json` and `csv`, and `mft_dump`
@@ -61,6 +71,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `build_pgo.sh` keeps its profile in `target/<target>/pgo-data`, where it used `/tmp/mft-pgo-data`,
   so two checkouts on one machine no longer share it. It no longer reads `PGO_DATA_DIR`, and it
   uses the `llvm-profdata` of rustup's `llvm-tools` component when that is installed.
+- `mft_dump -e` gives an exported stream the same file name on every run:
+  `{path}__{entry}-{sequence}_{stream_number}_{stream_name}.dontrun`, with the entry and sequence
+  numbers of the file's record in decimal. The name was
+  `{path}__{random}_{stream_number}_{stream_name}.dontrun`, with 12 random hex digits, so a script that
+  reads the names must change. Two exports can now be compared with `diff -r`, and a name says
+  which record the stream came from. The idea is from Yamato Security's fork of this crate, which
+  has used this form since October 2026.
+  A second run into the same directory reports each stream that is already there and exits with 1,
+  where it wrote a second copy: give each run a directory of its own. A record that `--ranges` names
+  twice is exported once.
 
 ### Fixed
 - `ntfs-info` and `ntfs-mount` use every RSA key of a `--pfx` file, each with its own certificate.

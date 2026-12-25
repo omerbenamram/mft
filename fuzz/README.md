@@ -4,7 +4,7 @@ Fuzz targets for the record parser, built with [cargo-fuzz](https://github.com/r
 
 | Target | Input | What it exercises |
 |--------|-------|-------------------|
-| `entry` | one MFT record | `MftEntry::from_buffer` (with and without fixups), attribute iteration, `find_best_name_attribute`, JSON serialization |
+| `entry` | one MFT record | `MftEntry::from_buffer` (with and without fixups), attribute iteration, `find_best_name_attribute`, `slack_file_names`, JSON serialization |
 | `data_runs` | a mapping pairs array | `decode_data_runs` |
 | `parser` | a whole `$MFT` | `MftParser`, entry iteration, CSV rows and full path resolution across parent references |
 

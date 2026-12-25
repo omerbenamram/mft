@@ -7,6 +7,7 @@ use std::ffi::OsStr;
 use std::fs;
 use std::fs::File;
 use std::io::{Read, Write};
+use std::path::Path;
 use tempfile::tempdir;
 
 #[test]
@@ -269,6 +270,78 @@ fn test_it_exports_resident_streams() {
     for f in fs::read_dir(d.path()).unwrap() {
         assert!(f.unwrap().metadata().unwrap().len() > 0);
     }
+}
+
+/// Runs `mft_dump -e dir` with `args`, and gives the names of the files in `dir`, sorted.
+fn export_streams(dir: &Path, args: &[&OsStr]) -> Vec<String> {
+    let mut cmd = cargo_bin_cmd!("mft_dump");
+    cmd.args(["-o", "csv", "-e"]).arg(dir).args(args);
+    cmd.assert().success();
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .unwrap()
+        .map(|f| f.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+/// The one resident stream of record 12938 of the sample, whose sequence number is 3.
+const ZONE_IDENTIFIER: &str = "[Orphaned]_winzip120[1].exe__12938-3_0_Zone.Identifier.dontrun";
+
+#[test]
+fn exported_streams_have_the_same_names_on_every_run() {
+    let d = tempdir().unwrap();
+    let sample = mft_sample();
+    let first = export_streams(&d.path().join("first"), &[sample.as_os_str()]);
+    let second = export_streams(&d.path().join("second"), &[sample.as_os_str()]);
+    assert!(first == second);
+    assert!(first.iter().any(|name| name == ZONE_IDENTIFIER));
+}
+
+#[test]
+fn a_record_that_is_named_twice_exports_its_streams_once() {
+    let d = tempdir().unwrap();
+    let sample = mft_sample();
+    let ranges = ["-r".as_ref(), "12938,12937-12938".as_ref()];
+    let names = export_streams(d.path(), &[&ranges[..], &[sample.as_os_str()]].concat());
+    assert_eq!(names, [ZONE_IDENTIFIER]);
+}
+
+#[test]
+fn a_second_export_does_not_overwrite_the_first() {
+    let d = tempdir().unwrap();
+    let sample = mft_sample();
+    let args = ["-r".as_ref(), "12938".as_ref(), sample.as_os_str()];
+    export_streams(d.path(), &args);
+    let stream = d.path().join(ZONE_IDENTIFIER);
+    fs::write(&stream, "changed since").unwrap();
+
+    let mut cmd = cargo_bin_cmd!("mft_dump");
+    let stderr = stderr_of_failed_run(cmd.arg("-e").arg(d.path()).args(args));
+    assert!(
+        stderr.contains(&format!("Failed to write stream to {}", stream.display())),
+        "{stderr}"
+    );
+    assert_eq!(fs::read_to_string(&stream).unwrap(), "changed since");
+}
+
+#[test]
+fn an_extension_record_that_its_base_does_not_list_exports_under_its_own_number() {
+    // Record 12938 of the sample as record 1, which says that it extends the root directory.
+    let mut mft = fs::read(mft_sample()).unwrap();
+    mft.copy_within(12938 * 1024..12939 * 1024, 1024);
+    mft.truncate(16 * 1024);
+    mft[1024 + 0x20..1024 + 0x28].copy_from_slice(&0x0005_0000_0000_0005u64.to_le_bytes());
+    let d = tempdir().unwrap();
+    let path = d.path().join("x.mft");
+    fs::write(&path, mft).unwrap();
+
+    let names = export_streams(&d.path().join("streams"), &[path.as_os_str()]);
+    let expected = "winzip120[1].exe__1-3_0_Zone.Identifier.dontrun";
+    assert!(
+        names.iter().any(|name| name.ends_with(expected)),
+        "{names:?}"
+    );
 }
 
 #[test]
@@ -693,4 +766,96 @@ fn it_reads_a_usn_journal_with_a_stray_restart_signature_as_one() {
     let usn = usn_jsonl(&["--input-type".as_ref(), "usn".as_ref(), path.as_os_str()]);
     assert!(!detected.is_empty());
     assert_eq!(detected, usn);
+}
+
+/// Runs `mft_dump --slack-names` with `args` on `mft`, and gives its stdout and stderr.
+fn slack_names(args: &[&str], mft: &std::path::Path) -> (String, String) {
+    let mut cmd = cargo_bin_cmd!("mft_dump");
+    cmd.arg("--slack-names").args(args).arg(mft);
+    let output = cmd.output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    (
+        String::from_utf8(output.stdout).unwrap(),
+        String::from_utf8(output.stderr).unwrap(),
+    )
+}
+
+#[test]
+fn it_dumps_the_names_in_the_slack_of_records() {
+    let (csv, stderr) = slack_names(&["-o", "csv"], &mft_sample());
+    // The sample's zeroed records have no slack to read, which isn't worth a message.
+    assert_eq!(stderr, "");
+    assert_eq!(csv.lines().count(), 1 + 1006);
+
+    // A directory that was deleted with its files. The first name lost its parent.
+    let (rows, _) = slack_names(&["-o", "csv", "--ranges", "12995"], &mft_sample());
+    assert!(rows.lines().all(|row| csv.contains(row)));
+    insta::assert_snapshot!(rows);
+
+    let (jsonl, _) = slack_names(&["-o", "jsonl"], &mft_sample());
+    assert_eq!(jsonl.lines().count(), 1006);
+    let (json, _) = slack_names(&["-o", "json", "--ranges", "12995"], &mft_sample());
+    let mut names: Vec<serde_json::Value> = serde_json::Deserializer::from_str(&json)
+        .into_iter()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(names.len(), 4);
+    // evtx-recover enables serde_json's preserve_order in workspace builds.
+    names[1].sort_all_objects();
+    insta::assert_snapshot!(serde_json::to_string_pretty(&names[1]).unwrap());
+}
+
+#[test]
+fn slack_names_skips_and_reports_a_record_with_a_damaged_size() {
+    let d = tempdir().unwrap();
+    let path = d.path().join("$MFT");
+    let mut damaged = fs::read(mft_sample()).unwrap();
+    // A size in use of zero, which would make the record's own names look like slack.
+    damaged[12995 * 1024 + 0x18..][..4].fill(0);
+    fs::write(&path, damaged).unwrap();
+
+    let (csv, stderr) = slack_names(&["-o", "csv"], &path);
+    assert_eq!(csv.lines().count(), 1 + 1006 - 4);
+    assert_eq!(
+        stderr,
+        "Can't read the slack of entry 12995: its size in use (0) ends before its attributes do \
+         (460)\n"
+    );
+}
+
+#[test]
+fn slack_names_rejects_what_does_not_apply() {
+    let d = tempdir().unwrap();
+    let out = d.path().join("out");
+    fs::write(&out, "kept").unwrap();
+    let streams = d.path().join("streams");
+
+    let i30 = testdata_dir().join("i30").join("narcos-windows.I30");
+    for args in [
+        &["-o", "bodyfile"][..],
+        &["-e", streams.to_str().unwrap()],
+        &["-o", "csv", "--hard-link-rows"],
+        &["-o", "csv", "--stream-rows"],
+    ] {
+        let mut cmd = cargo_bin_cmd!("mft_dump");
+        cmd.args(["--slack-names", "--no-confirm-overwrite", "-f"])
+            .arg(&out)
+            .args(args)
+            .arg(mft_sample());
+        let stderr = stderr_of_failed_run(&mut cmd);
+        assert!(stderr.contains("`--slack-names` doesn't apply"), "{stderr}");
+        assert_eq!(fs::read_to_string(&out).unwrap(), "kept");
+        assert!(!streams.exists());
+    }
+
+    let mut cmd = cargo_bin_cmd!("mft_dump");
+    cmd.arg("--slack-names").arg(i30);
+    let output = cmd.output().unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        stderr.contains("`--slack-names` only apply to an `$MFT` input"),
+        "{stderr}"
+    );
 }
