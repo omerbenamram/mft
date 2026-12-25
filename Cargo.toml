@@ -67,7 +67,9 @@ same-file = { version = "1", optional = true }
 
 [features]
 default = ["mft_dump"]
-mft_dump = ["anyhow", "csv", "dialoguer", "indoc", "clap", "same-file", "sonic-rs", "log/release_max_level_debug"]
+# `dep:` keeps an optional dependency of the tool from being a feature of the crate under its own
+# name. Such a feature goes away with the dependency, and that breaks a manifest that names it.
+mft_dump = ["dep:anyhow", "dep:csv", "dep:dialoguer", "dep:indoc", "dep:clap", "dep:same-file", "dep:sonic-rs", "log/release_max_level_debug"]
 
 [dev-dependencies]
 criterion = "0.8"

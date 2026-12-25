@@ -42,6 +42,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   first, and the checks of the record's sizes come from there.
 
 ### Changed
+- **Breaking:** The `mft` crate has two features, `default` and `mft_dump`. Each optional dependency of `mft_dump` was a feature too, under its own name: `anyhow`, `clap`, `dialoguer`, `indoc`, `simplelog` and `sonic-rs`. These six are gone, so a dependency of the tool can change without a break for the library. A `Cargo.toml` that names one of them must name `mft_dump`, which builds the tool, or drop it.
 - The `mft` library no longer depends on `itertools`, `rand`, `serde_json` and `csv`, and `mft_dump`
   no longer on `simplelog`, which brought the `time` crate. A clean build on Linux compiles 61
   crates in place of 82 with the default features, and 22 in place of 38 with
