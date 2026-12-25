@@ -78,7 +78,7 @@ Use plain words and full sentences: short ones, one idea each, in the active voi
 
 ### Checks
 
-`.github/workflows/test.yml` runs these on every pull request and on `master`, except the benchmark. On a pull request that changes `Cargo.toml`, `build_pgo.sh` or `.github/workflows/release.yml`, the release workflow also builds the release binaries, and publishes nothing.
+`.github/workflows/test.yml` runs these on every pull request and on `master`, except the benchmark. On a pull request that changes `Cargo.toml`, `build_pgo.sh`, `scripts/build_macos_release.sh` or `.github/workflows/release.yml`, the release workflow also builds the release binaries and packages the crate, and publishes nothing.
 
 Run `git lfs pull` once in each checkout before you test `crates/`. `.gitattributes` puts `*.E??`, `*.aff` and `*.dd` files, in either case, in Git LFS. Other image types, such as `.raw`, are not in LFS.
 
