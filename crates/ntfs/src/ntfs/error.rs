@@ -4,8 +4,8 @@ use thiserror::Error;
 
 pub type Result<T> = std::result::Result<T, Error>;
 
-// The first three print as their cause does, and give its source as theirs. So the cause shows
-// with `{}` alone, and shows once where a caller prints the chain of sources.
+// `Io`, `Parse` and `Mft` print as the error that they wrap, and give its source as theirs. So
+// that error shows with `{}` alone, and shows once where a caller prints the chain of sources.
 #[derive(Debug, Error)]
 pub enum Error {
     #[error(transparent)]
@@ -30,6 +30,12 @@ pub enum Error {
     Unsupported { what: String },
 }
 
+impl From<forensic_image::output::Error> for Error {
+    fn from(err: forensic_image::output::Error) -> Self {
+        Self::Io(err.into())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -44,7 +50,6 @@ mod tests {
     #[test]
     fn an_io_error_prints_as_its_cause() {
         let err = Error::from(io::Error::other("the disk is gone"));
-        assert_eq!(err.to_string(), "the disk is gone");
         assert_eq!(chain(&err), ["the disk is gone"]);
     }
 

@@ -7,6 +7,7 @@ use crate::ntfs::efs::{EfsFekDecryptor, EfsMetadataV1, EfsRsaKeyBag};
 use crate::ntfs::index::{IndexRoot, IndexValueFlags, apply_index_record_fixups};
 use crate::ntfs::name::{FileNameKey, UpcaseTable, eq_case_insensitive_ntfs, eq_case_sensitive};
 use crate::ntfs::{Error, Result, Volume};
+use forensic_image::output;
 use md5::{Digest as _, Md5};
 use mft::attribute::AttributeDataFlags;
 use mft::attribute::MftAttributeType;
@@ -416,16 +417,16 @@ impl FileSystem {
     /// - sparse regions (left as holes in the output file, which read back as zeros)
     /// - NTFS-compressed `$DATA`
     pub fn export_file_default_stream_to_path(&self, entry_id: u64, out: &Path) -> Result<()> {
+        // Refuse the path before anything is read: `out` could be the image. The file is created
+        // once the stream is found, so that an entry without one leaves no empty file.
+        output::check(out)?;
+
         let entry = self.volume.read_mft_entry(entry_id)?;
         if entry.is_dir() {
             return Err(Error::InvalidData {
                 message: format!("entry {entry_id} is a directory"),
             });
         }
-
-        // Refuse the path before anything is read: `out` could be the image. The file is created
-        // once the stream is found, so that an entry without one leaves no empty file.
-        forensic_image::output::check(out).map_err(std::io::Error::from)?;
 
         // If this is an extension record, follow to the base record first (mirrors `collect_data_extents`).
         let base_entry_id = if entry.header.base_reference.entry != 0 {
@@ -454,7 +455,7 @@ impl FileSystem {
                     .ok_or_else(|| Error::InvalidData {
                         message: "resident data out of bounds".to_string(),
                     })?;
-                return write_output(out, |f| Ok(f.write_all(data)?));
+                return output::write(out, |f| Ok(f.write_all(data)?));
             }
         }
 
@@ -472,7 +473,7 @@ impl FileSystem {
         // data length or the end of the mapping pairs) are skipped in the output file instead
         // of being written out as zeros, so the work is bounded by the clusters the image
         // really stores, not by the sizes the attribute claims.
-        write_output(out, |f| {
+        output::write(out, |f| {
             self.for_each_piece(&data_extents, sizes, |piece| {
                 match piece {
                     StreamPiece::Data(bytes) => f.write_all(bytes)?,
@@ -1537,29 +1538,6 @@ fn md5_update_zeros(hasher: &mut Md5, len: u64) {
         hasher.update(&ZEROS[..n]);
         remaining -= n as u64;
     }
-}
-
-/// Creates the output file `out` by the rule of [`forensic_image::output`], and fills it with
-/// `write`.
-///
-/// When `write` fails, nothing of the stream stays at `out`, because a partial file would look
-/// like the stream: a file that this call created is removed, and one that was there before,
-/// which was empty, is emptied again.
-fn write_output(out: &Path, write: impl FnOnce(&mut File) -> Result<()>) -> Result<()> {
-    let was_there = out.symlink_metadata().is_ok();
-    let mut file = forensic_image::output::create(out).map_err(std::io::Error::from)?;
-    let written = write(&mut file);
-    if written.is_err() {
-        // The error of `write` is the one to report, whatever happens here.
-        if was_there {
-            let _ = file.set_len(0);
-        } else {
-            // Windows removes no file that is open.
-            drop(file);
-            let _ = std::fs::remove_file(out);
-        }
-    }
-    written
 }
 
 /// Moves the write position of `file` forward by `len` bytes, leaving a hole.

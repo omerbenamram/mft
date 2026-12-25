@@ -330,7 +330,7 @@ fn cmd_hierarchy(fs: &FileSystem, bodyfile: Option<PathBuf>, calculate_md5: bool
 
     let mut sink = match bodyfile {
         Some(p) => Sink::Bodyfile {
-            out: BufWriter::new(output::create(p).map_err(io::Error::from)?),
+            out: BufWriter::new(output::create(p)?),
             calculate_md5,
         },
         None => Sink::Stdout(io::stdout().lock()),
@@ -473,7 +473,7 @@ fn cmd_read(
     // Refuse the path before a read that can take long. The file is created only after the read,
     // because an empty file left by a failed one would look like an empty stream.
     if let Some(path) = &out {
-        output::check(path).map_err(io::Error::from)?;
+        output::check(path)?;
     }
 
     let bytes = if let Some(pfx_path) = pfx {
@@ -502,9 +502,7 @@ fn cmd_read(
     }
 
     match out {
-        Some(path) => output::create(path)
-            .map_err(io::Error::from)?
-            .write_all(&bytes)?,
+        Some(path) => output::write(path, |file| file.write_all(&bytes))?,
         None if !md5 => {
             let mut stdout = io::stdout().lock();
             stdout.write_all(&bytes)?;

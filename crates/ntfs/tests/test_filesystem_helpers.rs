@@ -69,15 +69,10 @@ fn test_export_file_default_stream_to_path_matches_read_bytes() {
 
 #[test]
 fn an_export_does_not_overwrite_the_image_or_another_file_with_data() {
-    let fixture = common::undelete7_fixture_path("7-ntfs-undel.dd");
-    if !common::ensure_fixture(&fixture) {
-        return;
-    }
-    // A copy, so that the fixture is never the output.
     let dir = tempfile::tempdir().unwrap();
-    let image = dir.path().join("img.dd");
-    std::fs::copy(&fixture, &image).unwrap();
-    let before = std::fs::read(&image).unwrap();
+    let Some((image, before)) = common::copy_raw_image(&dir) else {
+        return;
+    };
     let other = dir.path().join("old.bin");
     std::fs::write(&other, b"earlier").unwrap();
 
