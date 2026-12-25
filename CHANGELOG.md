@@ -97,8 +97,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   segment without a signature, and accepts them. `SignatureStatus::fails` gives users of the `aff`
   crate the same verdict.
 - `aff-verify` no longer says `Bad` for signatures that AFFLIB gets wrong itself, those of the encrypted
-  form of a segment (`cert-sha256/aes256`). `affverify` does not check them either. It lists the bill
-  of materials of a signed image (`affbom0`) as `BillOfMaterials`: its signature is not checked.
+  form of a segment (`cert-sha256/aes256`). `affverify` does not check them either.
 - `aff-verify` no longer holds a whole page in memory to check its signature. The page size is a field
   of the file, so a file of 2 KB could take 4 GiB. A page-style signature (mode 1) now covers the
   bytes that the page segment holds, as in AFFLIB. It covered the page up to the page size or the
@@ -114,6 +113,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   segment `NotDecrypted` also when another file has a good copy. It also no longer says `Bad` for
   `aff_file_type` in an AFD that AFFLIB signed, where the files differ in that segment and the signed
   copy can be in any of them.
+- `aff-verify` reports a page or another segment that was deleted from a signed AFF image together with
+  its signature. The image passed, and the page read as zeros; AFFLIB's `affverify` still accepts it.
+  `affsign` also stores a signed list of all segments and their hashes, the bill of materials
+  (`affbom0`). `aff-verify` now checks the signature of the list, and the image against the list: a
+  deleted page is `MissingSegment page1 listed in affbom0`. A list by someone else, which `affcopy -k`
+  adds to a copy, is `OtherSigner` and does not fail the image. One thing the list cannot show is an
+  image that was put back to an earlier state that its signer signed: a segment that was added
+  later can be removed together with the later list.
+- `aff-verify` fails a signed AFF image that has no bill of materials by its own signer, as
+  `NoBillOfMaterials`, because nothing else shows whether segments were removed from it. AFFLIB's
+  `affverify` accepts such an image. `affsign` and `affcopy -k` always write the list.
+- `aff-verify` goes on when it cannot check a segment: a damaged page that does not decompress, a
+  segment that does not decrypt, or a bill of materials that is not in the form that AFFLIB writes
+  or whose certificate has no RSA key. It prints `Error(<the reason>)` for that segment, checks the
+  others, and fails the image. It stopped at a segment that does not decrypt, and at a damaged
+  page with a page-style signature (mode 1). `Verifier::verify_all` in the `aff` crate gives each
+  result as a `Verification`, which has the status or the error and names the list, and
+  `Verification::fails` is the verdict. It fails at once only when the certificate of the image
+  cannot be used.
+- `aff-verify` and `aff-info --segments` print the name of a segment with its control characters,
+  characters that are not ASCII, backslashes and quotes escaped. A name with a line break could add
+  a line that reads as the result of another segment.
+- `AffImage::read_segment` and `has_segment` find no page past the end of the raw files of an AFM image.
+  `read_segment` gave an empty one, and `has_segment` said that it exists.
 - EWF reads past `u64::MAX` return `UnexpectedEof`. EWF readers reject oversized stored
   chunks before allocating buffers for them and avoid wrapping the limit for large sectors.
 - The `ntfs` crate reads fragmented `$MFT` data across extension records. If later

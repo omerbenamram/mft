@@ -229,7 +229,10 @@ impl AffImage {
     /// # Ok::<(), aff::Error>(())
     /// ```
     pub fn has_segment(&self, name: &str) -> io::Result<bool> {
-        Ok(self.raw_page(name).is_some() || self.segments.contains(name))
+        Ok(match self.raw_page(name) {
+            Some((raw, number)) => number < raw.count(),
+            None => self.segments.contains(name),
+        })
     }
 
     /// Lists segment names present in this container.
@@ -272,8 +275,8 @@ impl AffImage {
             return self.segments.read(name);
         };
         let mut data = Vec::new();
-        raw.visit(number, &mut |part| data.extend_from_slice(part))?;
-        Ok(Some(Segment {
+        let exists = raw.visit(number, &mut |part| data.extend_from_slice(part))?;
+        Ok(exists.then(|| Segment {
             name: name.to_string(),
             arg: 0,
             data,
@@ -291,8 +294,8 @@ impl AffImage {
     }
 
     /// The raw files of an AFM container, which hold every page, and the number of the page that the
-    /// segment name `page<N>` stands for in them.
-    pub(super) fn raw_page(&self, name: &str) -> Option<(&afm::RawPages, u64)> {
+    /// segment name `page<N>` stands for in them. The page can be past their end.
+    pub(crate) fn raw_page(&self, name: &str) -> Option<(&afm::RawPages, u64)> {
         match &*self.content {
             Content::Raw(raw) if name.starts_with("page") => Some((raw, page_number(name)?)),
             _ => None,
