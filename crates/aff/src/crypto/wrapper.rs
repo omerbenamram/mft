@@ -257,8 +257,9 @@ impl Backend for CryptoBackend {
     }
 }
 
-/// Decrypts the data of segment `name` in place: AES-256-CBC with an IV that is the start of the
-/// name, padded with zeros.
+/// Decrypts the data of segment `name` in place: AES-256-CBC with an IV that is the first 15 bytes
+/// of the name, padded with zeros. AFFLIB copies the name as a C string, so the last byte of the
+/// IV is always the zero that ends it.
 fn decrypt_segment_data(name: &str, key: &[u8; 32], data: &mut Vec<u8>) -> io::Result<()> {
     // AFFLIB pads the plaintext to whole blocks, and then appends as many bytes as the last block
     // had before the padding. So the length of the data tells the length of the plaintext.
@@ -273,7 +274,7 @@ fn decrypt_segment_data(name: &str, key: &[u8; 32], data: &mut Vec<u8>) -> io::R
     data.truncate(data.len() - extra);
 
     let mut iv = [0u8; 16];
-    let n = name.len().min(16);
+    let n = name.len().min(15);
     iv[..n].copy_from_slice(&name.as_bytes()[..n]);
 
     cbc::Decryptor::<Aes256>::new(key.into(), &iv.into())
