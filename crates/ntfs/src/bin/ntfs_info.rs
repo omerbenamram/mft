@@ -370,6 +370,10 @@ fn cmd_hierarchy(fs: &FileSystem, bodyfile: Option<PathBuf>, calculate_md5: bool
         }
     }
 
+    // Dropping the `BufWriter` would write what is left in it, and ignore an error.
+    if let Sink::Bodyfile { out, .. } = &mut sink {
+        out.flush()?;
+    }
     Ok(())
 }
 
