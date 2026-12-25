@@ -6,7 +6,7 @@
 # profile.
 set -euo pipefail
 
-# The toolchain of every release build, unless the caller names another.
+# release.yml builds the other binaries with `stable` too: change the two together.
 export RUSTUP_TOOLCHAIN=${RUSTUP_TOOLCHAIN:-stable}
 
 targets=$(IFS=,; echo "$*")

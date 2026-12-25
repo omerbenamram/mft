@@ -24,14 +24,13 @@
 The merge runs `.github/workflows/auto-tag.yml`. It sees a `Cargo.toml` version with no tag,
 pushes the `vX.Y.Z` tag on the merge commit, and runs `.github/workflows/release.yml` on the
 tag: preflight, Linux and Windows binaries, GitHub release, then `cargo publish`. The macOS
-binaries are built beside the others, and join the GitHub release when it exists and both are
-built. If the version has no notes in `CHANGELOG.md`, auto-tag fails without tagging it; merging
+binaries are built beside the others, and each one joins the GitHub release when the release
+exists. If the version has no notes in `CHANGELOG.md`, auto-tag fails without tagging it; merging
 a PR that adds them runs it again.
 
-`release.yml` publishes only when it runs on a tag. On a pull request that changes `Cargo.toml`,
-`build_pgo.sh`, `scripts/build_macos_release.sh` or the workflow itself, and with
-`gh workflow run release.yml --ref <branch>`, it builds every binary and packages the crate with
-`cargo publish --dry-run`.
+`release.yml` publishes only when it runs on a tag. On a pull request that changes one of the
+`paths` at the top of the workflow, and with `gh workflow run release.yml --ref <branch>`, it
+builds every binary and packages the crate with `cargo publish --dry-run`.
 
 Pushing a `vX.Y.Z` tag by hand still runs `release.yml` directly; auto-tag then skips that
 version because the tag exists. If auto-tag pushed the tag but no release started, run
@@ -43,17 +42,20 @@ the version is on crates.io without its macOS binaries.
 
 ## When GitHub has no Mac
 
-GitHub sometimes has no Mac for a job. It cancels the job after 15 minutes, with no steps and no
-logs. The release goes out without the macOS binaries, and its run ends as failed.
+GitHub sometimes has no Mac for a job. The job stays in the queue, and in the end GitHub cancels
+it, with no steps and no logs. The release goes out without that Mac's binary. A binary that is
+on the release is never replaced, so each of these steps adds only what is missing.
 
-1. Re-run the failed jobs of the run. That builds the binary that is missing and attaches both.
-   If there is still no Mac, try again after one hour and after four.
-2. If those runs got no Mac either, build both binaries on Omer's Mac and attach them:
+1. If a macOS job is still in the queue an hour after everything else has finished, cancel the
+   run. Then re-run its failed jobs. If there is still no Mac, try again after one hour and
+   after four.
+2. If those runs got no Mac either, build the missing binaries on Omer's Mac and attach them.
+   Give the script only the targets that the release lacks:
 
    ```sh
    (
      set -e
-     export VERSION=vX.Y.Z
+     VERSION=vX.Y.Z
      GIT_LFS_SKIP_SMUDGE=1 git clone --depth 1 --branch "$VERSION" \
        https://github.com/omerbenamram/mft "/tmp/mft-$VERSION"
      cd "/tmp/mft-$VERSION"
@@ -62,4 +64,6 @@ logs. The release goes out without the macOS binaries, and its run ends as faile
    )
    ```
 
-   `scripts/build_macos_release.sh` is what the release runs on GitHub's Macs.
+   `scripts/build_macos_release.sh` is what the release runs on GitHub's Macs. Ask Omer before
+   this step: it uses his Mac, and it adds files to a published release that GitHub did not
+   build.

@@ -18,29 +18,41 @@ on:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  # A new push replaces the dry run of a pull request. A release is never cancelled.
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  # A newer dry run of the same branch replaces an older one. A release is never cancelled.
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
 
 jobs:
   # Fails a bad tag or a missing crates.io token before anything is built or published.
   preflight:
     name: Check tag and secrets
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
 
+      # The later jobs name the files and find the notes by this, so that a dry run has it too.
+      - name: Read the version from Cargo.toml
+        id: version
+        run: echo "version=v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)" >> "$GITHUB_OUTPUT"
+
       - name: Check tag matches Cargo.toml
         if: startsWith(github.ref, 'refs/tags/')
-        run: |
-          CRATE="v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
-          [ "$CRATE" = "$GITHUB_REF_NAME" ] || { echo "tag $GITHUB_REF_NAME != Cargo.toml $CRATE"; exit 1; }
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: '[ "$VERSION" = "$GITHUB_REF_NAME" ] || { echo "tag $GITHUB_REF_NAME != Cargo.toml $VERSION"; exit 1; }'
 
-      - name: Check CHANGELOG.md has notes for the tag
-        if: startsWith(github.ref, 'refs/tags/')
-        run: scripts/release-notes.sh "${GITHUB_REF_NAME#v}" > /dev/null
+      - name: Check CHANGELOG.md has notes for the version
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: scripts/release-notes.sh "${VERSION#v}" > /dev/null
 
       - name: Check CRATES_IO_TOKEN is set
         if: startsWith(github.ref, 'refs/tags/')
@@ -64,13 +76,9 @@ jobs:
             target: x86_64-unknown-linux-musl
           - runner: windows-2022
             target: x86_64-pc-windows-msvc
-    env:
-      CARGO_TERM_COLOR: always
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -106,22 +114,12 @@ jobs:
 
       - name: Prepare artifact
         shell: bash
+        env:
+          VERSION: ${{ needs.preflight.outputs.version }}
         run: |
-          set -euo pipefail
-          release_dir="target/${{ matrix.target }}/release"
-          version="v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
+          ext=${{ runner.os == 'Windows' && '.exe' || '' }}
           mkdir -p dist
-          if [[ "${{ runner.os }}" == "Windows" ]]; then
-            src="${release_dir}/mft_dump.exe"
-            dest="dist/mft_dump-${version}-${{ matrix.target }}.exe"
-          else
-            src="${release_dir}/mft_dump"
-            dest="dist/mft_dump-${version}-${{ matrix.target }}"
-          fi
-          cp "${src}" "${dest}"
-          if [[ "${{ runner.os }}" != "Windows" ]]; then
-            chmod +x "${dest}"
-          fi
+          cp "target/${{ matrix.target }}/release/mft_dump$ext" "dist/mft_dump-$VERSION-${{ matrix.target }}$ext"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v7
@@ -132,7 +130,7 @@ jobs:
 
   publish-release:
     name: Publish GitHub release
-    needs: build-release
+    needs: [preflight, build-release]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -151,8 +149,9 @@ jobs:
         run: ls -R dist
 
       - name: Write release notes from CHANGELOG.md
-        if: startsWith(github.ref, 'refs/tags/')
-        run: scripts/release-notes.sh "${GITHUB_REF_NAME#v}" > notes.md
+        env:
+          VERSION: ${{ needs.preflight.outputs.version }}
+        run: scripts/release-notes.sh "${VERSION#v}" > notes.md
 
       - name: Publish release
         if: startsWith(github.ref, 'refs/tags/')
@@ -165,14 +164,12 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-  # Not part of build-release, so that nothing waits for it. GitHub sometimes has no Mac for a job,
-  # and cancels the job after 15 minutes. RELEASING.md says how the binaries then reach the release.
+  # Not part of build-release, so that nothing waits for it. GitHub sometimes has no Mac for a job:
+  # the job stays in the queue, or is cancelled with no steps. RELEASING.md says how the binaries
+  # then reach the release. It does not wait for preflight either, to ask for its Macs at once.
   build-macos:
     name: Build macOS binaries
-    needs: preflight
     runs-on: ${{ matrix.runner }}
-    permissions:
-      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -181,8 +178,6 @@ jobs:
             target: aarch64-apple-darwin
           - runner: macos-15-intel
             target: x86_64-apple-darwin
-    env:
-      CARGO_TERM_COLOR: always
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -199,7 +194,9 @@ jobs:
 
   release-macos:
     name: Add the macOS binaries to the GitHub release
-    if: startsWith(github.ref, 'refs/tags/')
+    # `always()`, so that this also runs when one macOS build failed or got no Mac: the binary of
+    # the other Mac does not wait for it. A re-run of the failed build runs this again.
+    if: ${{ always() && startsWith(github.ref, 'refs/tags/') && needs.publish-release.result == 'success' }}
     needs: [publish-release, build-macos]
     runs-on: ubuntu-latest
     permissions:
@@ -212,11 +209,24 @@ jobs:
           merge-multiple: true
           path: dist
 
+      # A binary that is on the release stays as it is: it may have come from another Mac, as
+      # RELEASING.md describes, and a released file does not change.
       - name: Add them to the GitHub release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
-        run: gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+        run: |
+          shopt -s nullglob
+          files=(dist/*)
+          [ ${#files[@]} -gt 0 ] || { echo "No macOS build finished, so there is nothing to add."; exit 1; }
+          released=$(gh release view "$GITHUB_REF_NAME" --json assets --jq '.assets[].name')
+          for file in "${files[@]}"; do
+            if grep -qxF "${file#dist/}" <<<"$released"; then
+              echo "${file#dist/} is already on the release."
+            else
+              gh release upload "$GITHUB_REF_NAME" "$file"
+            fi
+          done
 
   publish-crate:
     name: Publish to crates.io
@@ -225,8 +235,6 @@ jobs:
     # `--dry-run` and no token.
     needs: publish-release
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7

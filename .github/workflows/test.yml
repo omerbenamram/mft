@@ -146,7 +146,8 @@ jobs:
         run: cargo check --workspace --exclude ntfs-explorer-gui --all-targets
 
   # The release builds mft_dump for Linux and macOS with build_pgo.sh, which runs the tool over
-  # samples/MFT. A renamed flag or a moved sample fails here, and not at the release.
+  # samples/MFT. A renamed flag or a moved sample fails here, in the pull request that did it, and
+  # not in the dry run of the next release pull request.
   release-build:
     name: Check the release build script
     runs-on: ubuntu-22.04
