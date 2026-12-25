@@ -65,7 +65,7 @@ pub struct IndxRecord {
     pub valid_fixup: bool,
     /// Where the node's first entry starts in the record.
     entries_start: usize,
-    /// Where the node's entries end in the record, and its slack starts.
+    /// Where the node's entries end in the record.
     entries_end: usize,
     /// Where the node's allocated space ends in the record.
     allocated_end: usize,
@@ -168,14 +168,14 @@ impl IndxRecord {
         (walk.entries, walk.error)
     }
 
-    /// The entries found in the node's slack space: the bytes after its end entry, up to the end
-    /// of its allocation. When an entry before the end entry is damaged, the scan starts at that
+    /// The entries found in the node's slack space: the bytes after the header of its end entry, up
+    /// to the end of its allocation. When an entry before the end entry is damaged, the scan starts at that
     /// entry instead, so the intact entries after it are still found. Each 8-byte boundary is
     /// tried as the start of an entry, and then as the start of a bare `$FILE_NAME`, for an entry
-    /// whose header was overwritten. In a node with child nodes, the end entry also covers the
-    /// parent of the `$FILE_NAME`: see [`IndxEntry::file_name`]. Only names that look whole are
-    /// kept: a known namespace, a name without control characters, and timestamps from 1980 to
-    /// 2100.
+    /// whose header was overwritten. In a node with child nodes, the end entry has a VCN after
+    /// its header, which can lie over the parent of such a `$FILE_NAME`: see
+    /// [`IndxEntry::file_name`]. Only names that look whole are kept: a known namespace, a name
+    /// without control characters, and timestamps from 1980 to 2100.
     pub fn slack_entries(&self) -> Vec<IndxEntry<'_>> {
         let node = &self.data[..self.allocated_end];
         scan_slack(
@@ -294,9 +294,10 @@ impl SlackOf {
 
 /// Whether an end entry that holds the VCN of a child node, and nothing else, is at `at`.
 fn is_end_entry_with_child(record: &[u8], at: usize) -> bool {
-    const LENGTH: usize = ENTRY_HEADER_SIZE + 8;
+    /// A header, then the VCN.
+    const LENGTH: u16 = 24;
     let flags = IndexEntryFlags::INDEX_ENTRY_NODE | IndexEntryFlags::INDEX_ENTRY_END;
-    read_u16(record, at + 8).map(usize::from) == Some(LENGTH)
+    read_u16(record, at + 8) == Some(LENGTH)
         && read_u16(record, at + 12).map(u32::from) == Some(flags.bits())
 }
 
@@ -671,15 +672,29 @@ pub(crate) mod tests {
         e
     }
 
+    /// The end entry of a node with child nodes: a header, then the VCN of the last child.
+    fn end_entry_with_child(vcn: u64) -> Vec<u8> {
+        let mut e = end_entry();
+        e[8] = 24;
+        e[12] |= IndexEntryFlags::INDEX_ENTRY_NODE.bits() as u8;
+        e.extend_from_slice(&vcn.to_le_bytes());
+        e
+    }
+
     /// A 4096-byte record holding `live` entries, then `slack` bytes after the end entry.
     fn record(live: &[Vec<u8>], slack: &[u8]) -> Vec<u8> {
+        record_with_end(live, end_entry(), slack)
+    }
+
+    /// Like [`record`], with `end` as the end entry.
+    fn record_with_end(live: &[Vec<u8>], end: Vec<u8>, slack: &[u8]) -> Vec<u8> {
         let mut r = vec![0u8; 4096];
         r[0..4].copy_from_slice(b"INDX");
         r[4..6].copy_from_slice(&0x28u16.to_le_bytes());
         r[6..8].copy_from_slice(&9u16.to_le_bytes());
         r[16..24].copy_from_slice(&3u64.to_le_bytes());
         let mut at = 0x40;
-        for e in live.iter().chain(std::iter::once(&end_entry())) {
+        for e in live.iter().chain(std::iter::once(&end)) {
             r[at..at + e.len()].copy_from_slice(e);
             at += e.len();
         }
@@ -778,37 +793,39 @@ pub(crate) mod tests {
         );
     }
 
-    /// The end entry of a node with child nodes is 24 bytes: a header, and the VCN of the last
-    /// child. When NTFS splits such a node, it writes the end entry over the entry in the middle.
+    /// When NTFS splits a node with child nodes, it writes the end entry over the entry in the
+    /// middle: the header over its header, and the VCN over the parent of its `$FILE_NAME`.
     #[test]
     fn finds_the_name_under_the_end_entry_of_a_node_with_children() {
-        let mut middle = entry(0x0002_0000_0000_0041, "middle.txt", 1);
-        middle[8..10].copy_from_slice(&24u16.to_le_bytes());
-        middle[12] = 3;
+        let middle = entry(0x0002_0000_0000_0041, "middle.txt", 1);
+        let after = entry(0x0003_0000_0000_0042, "after.txt", 0);
         // A small VCN has sequence number 0 when it is read as a reference. A crafted one doesn't.
         for vcn in [0u64, 4, 0x0005_0000_0000_0005] {
-            middle[16..24].copy_from_slice(&vcn.to_le_bytes());
-            let after = entry(0x0003_0000_0000_0042, "after.txt", 0);
-
+            let end = end_entry_with_child(vcn);
+            let rest = [&middle[end.len()..], &after].concat();
             // Under the node's end entry, and under one that an earlier split left in the slack.
-            let current = [&middle[16..], &after].concat();
-            let mut current = record(&[], &current);
-            current[0x40 + 8] = 24;
-            current[0x40 + 12] = 3;
-            let stale = record(&[], &[&middle[..], &after].concat());
-            for data in [current, stale] {
-                let record = IndxRecord::from_buffer(data, 0).unwrap();
-                assert!(record.entries().unwrap().is_empty());
+            let under_current = record_with_end(&[], end.clone(), &rest);
+            let under_stale = record(&[], &[&end[..], &rest].concat());
+            for data in [under_current, under_stale] {
+                let node = IndxRecord::from_buffer(data, 0).unwrap();
+                assert!(node.entries().unwrap().is_empty());
+                let found: Vec<_> = node
+                    .slack_entries()
+                    .iter()
+                    .map(|e| {
+                        let name = e.file_name.name.to_utf8_string();
+                        (name, e.mft_reference, e.file_name.parent)
+                    })
+                    .collect();
+                let no_parent = MftReference::new(0, 0);
+                let after = Some(MftReference::new(0x42, 3));
                 assert_eq!(
-                    slack_names(&record),
+                    found,
                     [
-                        ("middle.txt".to_string(), None),
-                        ("after.txt".to_string(), Some(MftReference::new(0x42, 3))),
+                        ("middle.txt".to_string(), None, no_parent),
+                        ("after.txt".to_string(), after, MftReference::new(5, 5)),
                     ]
                 );
-                let slack = record.slack_entries();
-                assert_eq!(slack[0].file_name.parent, MftReference::new(0, 0));
-                assert_eq!(slack[1].file_name.parent, MftReference::new(5, 5));
             }
         }
     }
