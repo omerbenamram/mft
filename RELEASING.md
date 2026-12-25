@@ -16,16 +16,54 @@
    `## [Unreleased]` stays, empty, for the next pull request. The new section becomes the
    GitHub release's notes, followed by GitHub's list of merged PRs, and CI fails the PR
    without it.
-3. Merge it.
+3. Merge it when the macOS tests have passed on its last commit: in the `Test (macos-latest)`
+   job of its CI, or with that job's test command on Omer's Mac when GitHub had no Mac for the
+   job. Nothing later in the release tests macOS, and the crate is published without waiting for
+   a Mac.
 
 The merge runs `.github/workflows/auto-tag.yml`. It sees a `Cargo.toml` version with no tag,
 pushes the `vX.Y.Z` tag on the merge commit, and runs `.github/workflows/release.yml` on the
-tag: preflight, binaries, GitHub release, then `cargo publish` last. If the version has no notes
-in `CHANGELOG.md`, auto-tag fails without tagging it; merging a PR that adds them runs it again.
+tag: preflight, Linux and Windows binaries, GitHub release, then `cargo publish`. The macOS
+binaries are built beside the others, and each one joins the GitHub release when the release
+exists. If the version has no notes in `CHANGELOG.md`, auto-tag fails without tagging it; merging
+a PR that adds them runs it again.
+
+`release.yml` publishes only when it runs on a tag. On a pull request that changes one of the
+`paths` at the top of the workflow, and with `gh workflow run release.yml --ref <branch>`, it
+builds every binary and packages the crate with `cargo publish --dry-run`.
 
 Pushing a `vX.Y.Z` tag by hand still runs `release.yml` directly; auto-tag then skips that
 version because the tag exists. If auto-tag pushed the tag but no release started, run
 `release.yml` on the tag from the Actions tab. To retry a failed release, re-run the failed jobs
 of its `release.yml` run. If it failed because of the code, leave the tag where it is and ship
-the fix as the next patch release; the crates.io publish runs last, so that version never
-reached crates.io.
+the fix as the next patch release. A failed Linux or Windows build, or a failed GitHub release,
+stops the run before crates.io, so that version never reached it. A failed macOS build does not:
+the version is on crates.io without its macOS binaries.
+
+## When GitHub has no Mac
+
+GitHub sometimes has no Mac for a job. The job stays in the queue, and in the end GitHub cancels
+it, with no steps and no logs. The release goes out without that Mac's binary. A binary that is
+on the release is never replaced, so each of these steps adds only what is missing.
+
+1. If a macOS job is still in the queue an hour after everything else has finished, cancel the
+   run. Then re-run its failed jobs. If there is still no Mac, try again after one hour and
+   after four.
+2. If those runs got no Mac either, build the missing binaries on Omer's Mac and attach them.
+   Give the script only the targets that the release lacks:
+
+   ```sh
+   (
+     set -e
+     TAG=vX.Y.Z
+     GIT_LFS_SKIP_SMUDGE=1 git clone --depth 1 --branch "$TAG" \
+       https://github.com/omerbenamram/mft "/tmp/mft-$TAG"
+     cd "/tmp/mft-$TAG"
+     scripts/build_macos_release.sh aarch64-apple-darwin x86_64-apple-darwin
+     gh release upload "$TAG" dist/*
+   )
+   ```
+
+   `scripts/build_macos_release.sh` is what the release runs on GitHub's Macs. Ask Omer before
+   this step: it uses his Mac, and it adds files to a published release that GitHub did not
+   build.
