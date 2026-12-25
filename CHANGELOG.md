@@ -105,6 +105,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The `ntfs` crate reads fragmented `$MFT` data across extension records. If later
   extents cannot be opened, recovery scans the runs in record 0 and reports unscanned
   records. A failed batch read falls back to individual records in that range.
+- A data run whose offset leads before the first cluster of the volume makes the attribute an error, like
+  any other malformed run list. It wrapped to a cluster number near 2^64. The offset of the first run is
+  read as signed, as the Linux driver does: the bytes `11 01 ff` gave cluster 255, and mean
+  cluster -1. Yamato Security found this in their fork of this crate.
 
 ## [0.11.0] - 2026-12-05
 
