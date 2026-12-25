@@ -14,7 +14,7 @@ use serde::ser::{self, SerializeSeq, SerializeStruct, Serializer};
 use crate::attribute::header::{MftAttributeHeader, ResidentialHeader};
 use crate::attribute::x30::{FileNameAttr, FileNamespace, NameInParent};
 use crate::attribute::{MftAttribute, MftAttributeContent, MftAttributeType};
-use crate::indx::{IndxEntry, scan_slack};
+use crate::indx::{IndxEntry, SlackOf, scan_slack};
 use crate::ntfs::UPDATE_SEQUENCE_STRIDE_BYTES;
 use crate::utils::read_u32;
 
@@ -389,7 +389,12 @@ impl MftEntry {
         })?;
         // The first name in the slack often starts at the end marker, 8 bytes earlier: when an
         // index entry is removed, the marker can land on the parent of the name after it.
-        Ok(scan_slack(&self.data[..end], start - 8, 0))
+        Ok(scan_slack(
+            &self.data[..end],
+            start - 8,
+            0,
+            SlackOf::FileRecord,
+        ))
     }
 
     /// Where the record's slack starts and ends, or why that can't be told.

@@ -175,7 +175,12 @@ impl IndxRecord {
     /// name without control characters, and timestamps from 1980 to 2100.
     pub fn slack_entries(&self) -> Vec<IndxEntry<'_>> {
         let node = &self.data[..self.allocated_end];
-        scan_slack(node, self.walk_live().slack_start, self.offset)
+        scan_slack(
+            node,
+            self.walk_live().slack_start,
+            self.offset,
+            SlackOf::IndxRecord,
+        )
     }
 
     /// Walks the node's current entries up to its end entry, or up to the first damaged one.
@@ -261,15 +266,36 @@ const LATEST_FILETIME: u64 = 157_469_184_000_000_000;
 /// Sizes past 2^56 bytes (64 PiB) are larger than any NTFS volume.
 const LARGEST_SIZE: u64 = 1 << 56;
 
+/// The kind of record whose slack [`scan_slack`] reads.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SlackOf {
+    IndxRecord,
+    /// The end marker of a FILE record's attributes can lie over the first reference of what its
+    /// slack holds: the file of an index entry, or the parent of a `$FILE_NAME`.
+    FileRecord,
+}
+
+impl SlackOf {
+    /// Whether an end marker was written over the reference at the start of `buf`.
+    fn lost_reference_at(self, buf: &[u8]) -> bool {
+        self == SlackOf::FileRecord && read_u32(buf, 0) == Some(END_MARKER)
+    }
+}
+
 /// The entries left in `record` from `start`, where its slack starts, to its end: whole index
 /// entries, and `$FILE_NAME`s without an entry header. `record` has its update sequence array
 /// applied, and starts at `record_offset` in the input. See [`IndxRecord::slack_entries`] for
 /// what is kept.
-pub(crate) fn scan_slack(record: &[u8], start: usize, record_offset: u64) -> Vec<IndxEntry<'_>> {
+pub(crate) fn scan_slack(
+    record: &[u8],
+    start: usize,
+    record_offset: u64,
+    slack_of: SlackOf,
+) -> Vec<IndxEntry<'_>> {
     let mut entries = Vec::new();
     let mut at = start.next_multiple_of(8);
     while at + FILE_NAME_HEADER_SIZE <= record.len() {
-        if let Some((mut entry, length)) = slack_entry_at(record, at) {
+        if let Some((mut entry, length)) = slack_entry_at(record, at, slack_of) {
             entry.offset += record_offset;
             entries.push(entry);
             at += length.next_multiple_of(8);
@@ -281,12 +307,12 @@ pub(crate) fn scan_slack(record: &[u8], start: usize, record_offset: u64) -> Vec
 }
 
 /// The slack entry at `at` in `record`, with its offset in the record, and its length.
-fn slack_entry_at(record: &[u8], at: usize) -> Option<(IndxEntry<'_>, usize)> {
-    if let Some(found) = slack_entry_with_header_at(record, at) {
+fn slack_entry_at(record: &[u8], at: usize, slack_of: SlackOf) -> Option<(IndxEntry<'_>, usize)> {
+    if let Some(found) = slack_entry_with_header_at(record, at, slack_of) {
         return Some(found);
     }
     // A `$FILE_NAME` whose entry header was overwritten.
-    let file_name = plausible_file_name(&record[at..])?;
+    let file_name = plausible_file_name(&record[at..], slack_of)?;
     let length = FILE_NAME_HEADER_SIZE + 2 * usize::from(file_name.name_length);
     Some((
         IndxEntry {
@@ -301,22 +327,25 @@ fn slack_entry_at(record: &[u8], at: usize) -> Option<(IndxEntry<'_>, usize)> {
 }
 
 /// A whole entry at `at`: its header, then its `$FILE_NAME`.
-fn slack_entry_with_header_at(record: &[u8], at: usize) -> Option<(IndxEntry<'_>, usize)> {
+fn slack_entry_with_header_at(
+    record: &[u8],
+    at: usize,
+    slack_of: SlackOf,
+) -> Option<(IndxEntry<'_>, usize)> {
     let length = usize::from(read_u16(record, at + 8)?);
     let file_name_length = usize::from(read_u16(record, at + 10)?);
     let flags = read_u16(record, at + 12)?;
     let reference = MftReference::from(read_u64(record, at)?);
-    // NTFS record numbers fit in 32 bits. The last one is where an end marker was written over
-    // the reference.
     if length % 8 != 0
         || flags & !0x3 != 0
         || reference.entry == 0
-        || reference.entry >= u64::from(END_MARKER)
+        || reference.entry >= 1 << 32
+        || slack_of.lost_reference_at(&record[at..])
         || reference.sequence == 0
     {
         return None;
     }
-    let file_name = plausible_file_name(record.get(at + ENTRY_HEADER_SIZE..)?)?;
+    let file_name = plausible_file_name(record.get(at + ENTRY_HEADER_SIZE..)?, slack_of)?;
     let needed = FILE_NAME_HEADER_SIZE + 2 * usize::from(file_name.name_length);
     if file_name_length != needed || length < ENTRY_HEADER_SIZE + needed {
         return None;
@@ -343,16 +372,16 @@ fn slack_entry_with_header_at(record: &[u8], at: usize) -> Option<(IndxEntry<'_>
 }
 
 /// Parses a `$FILE_NAME` at the start of `buf` if it looks like a real one.
-fn plausible_file_name(buf: &[u8]) -> Option<FileNameAttr<'_>> {
+fn plausible_file_name(buf: &[u8], slack_of: SlackOf) -> Option<FileNameAttr<'_>> {
     // A name length that isn't zero, and a known namespace.
     if buf.len() < FILE_NAME_HEADER_SIZE || buf[0x40] == 0 || buf[0x41] > 3 {
         return None;
     }
-    // The parent's record number and sequence number aren't zero, unless the end marker of a FILE
-    // record was written over the parent. The logical size can be larger than the allocated one,
-    // for a compressed or sparse file.
+    // The parent's record number and sequence number aren't zero, unless an end marker was written
+    // over the parent: such a name is kept, with the parent that NTFS writes for no reference, 0/0.
+    // The logical size can be larger than the allocated one, for a compressed or sparse file.
     let parent = MftReference::from(read_u64(buf, 0)?);
-    let parent_overwritten = read_u32(buf, 0)? == END_MARKER;
+    let parent_overwritten = slack_of.lost_reference_at(buf);
     let times_ok = (0..4).all(|i| {
         read_u64(buf, 8 + 8 * i).is_some_and(|t| (EARLIEST_FILETIME..=LATEST_FILETIME).contains(&t))
     });
@@ -696,6 +725,22 @@ pub(crate) mod tests {
         assert_eq!(
             slack_names(&record),
             [("packed.bin".to_string(), Some(MftReference::new(0x41, 2)))]
+        );
+    }
+
+    #[test]
+    fn keeps_the_parent_of_a_slack_name_that_starts_like_an_end_marker() {
+        // In the slack of a FILE record, these bytes are the end marker of its attributes, and
+        // the parent is unknown. An index record has no such marker.
+        let mut slack = entry(0x0002_0000_0000_0041, "a.txt", 0);
+        slack[ENTRY_HEADER_SIZE..ENTRY_HEADER_SIZE + 8]
+            .copy_from_slice(&0x0005_0000_FFFF_FFFFu64.to_le_bytes());
+        let record = IndxRecord::from_buffer(record(&[], &slack), 0).unwrap();
+        let entries = record.slack_entries();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            entries[0].file_name.parent,
+            MftReference::new(0xFFFF_FFFF, 5)
         );
     }
 
