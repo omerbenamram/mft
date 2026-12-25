@@ -46,7 +46,7 @@ mft_dump -e streams/ -o csv -f /dev/null --no-confirm-overwrite '$MFT'   # write
 
 Quote `'$MFT'` in a Unix shell, or it expands to nothing. `mft_dump --help` lists every option.
 
-A resident stream is one small enough to be stored inside the MFT record, up to about 700 bytes in the usual 1024-byte record. `-e` gets those back without the disk image: `Zone.Identifier` streams, small scripts, `desktop.ini` files. Each is written with a `.dontrun` extension.
+A resident stream is one small enough to be stored inside the MFT record, up to about 700 bytes in the usual 1024-byte record. `-e` gets those back without the disk image: `Zone.Identifier` streams, small scripts, `desktop.ini` files. Each file is named `{path}__{entry}-{sequence}_{stream_number}_{stream_name}.dontrun`, such as `[Orphaned]_winzip120[1].exe__12938-3_0_Zone.Identifier.dontrun`, with the entry and sequence numbers of its record. The names are the same on every run, so `diff -r` compares two exports. `-e` never overwrites a file: give each run a directory of its own.
 
 The slack of a record is the space after its size in use. It still holds what the record held before, such as the index entries of a small folder. `--slack-names` recovers the file names there, with their parent, sizes and timestamps: names of deleted, renamed and moved files. Most of them are old copies of names that still exist, so compare them with the main output. Each row has the record that holds the name (`RecordEntryId`, `RecordSequence`, `RecordIsDeleted`), the offset in that record, and the same columns for the name as an `$I30` row. `EntryId` is empty when only the `$FILE_NAME` is left. `ParentEntryId` is 0 when the parent was overwritten, and the path then starts with `[Orphaned]`.
 

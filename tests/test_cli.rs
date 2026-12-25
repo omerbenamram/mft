@@ -3,9 +3,11 @@ mod fixtures;
 use fixtures::*;
 
 use assert_cmd::cargo::cargo_bin_cmd;
+use std::ffi::OsStr;
 use std::fs;
 use std::fs::File;
 use std::io::{Read, Write};
+use std::path::Path;
 use tempfile::tempdir;
 
 #[test]
@@ -43,6 +45,155 @@ fn test_it_refuses_to_overwrite_directory() {
     cmd.assert().failure().code(1);
 }
 
+/// Runs `mft_dump` with `args`, checks that it exits with 1, and gives what it printed to stderr.
+fn stderr_of_failed_run(args: &[&OsStr]) -> String {
+    let output = cargo_bin_cmd!("mft_dump").args(args).output().unwrap();
+    assert_eq!(output.status.code(), Some(1), "{args:?}: {output:?}");
+    String::from_utf8(output.stderr).unwrap()
+}
+
+#[test]
+fn it_refuses_to_overwrite_a_file_it_reads() {
+    let d = tempdir().unwrap();
+    let mft = d.path().join("x.mft");
+    let evidence = fs::read(mft_sample()).unwrap()[..0x10000].to_vec();
+    fs::write(&mft, &evidence).unwrap();
+    let journal = testdata_dir().join("usn").join("narcos-head.J");
+
+    let hard_link = d.path().join("hard-link.mft");
+    fs::hard_link(&mft, &hard_link).unwrap();
+    #[cfg(unix)]
+    let symlink = d.path().join("symlink.mft");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&mft, &symlink).unwrap();
+
+    for output in [
+        &mft,
+        &d.path().join(".").join("x.mft"),
+        &hard_link,
+        #[cfg(unix)]
+        &symlink,
+    ] {
+        let output = output.as_os_str();
+        for inputs in [
+            &[mft.as_os_str()][..],
+            &["--mft".as_ref(), mft.as_os_str(), journal.as_os_str()],
+        ] {
+            // Without the flag it is refused too, before the question that a "yes" would answer.
+            for flags in [
+                &["--no-confirm-overwrite".as_ref(), "-f".as_ref()][..],
+                &["-f".as_ref()],
+            ] {
+                let args = [flags, &[output], inputs].concat();
+                let stderr = stderr_of_failed_run(&args);
+                assert!(
+                    stderr.contains("which this run reads: refusing to overwrite it"),
+                    "{args:?}: {stderr}"
+                );
+                assert!(fs::read(&mft).unwrap() == evidence, "{args:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn it_keeps_an_existing_output_when_the_run_cannot_start() {
+    let d = tempdir().unwrap();
+    let existing = d.path().join("out.csv");
+    fs::write(&existing, "earlier results").unwrap();
+    let new_dir = d.path().join("new");
+    let new = new_dir.join("out.csv");
+    let missing = d.path().join("missing");
+    let junk = d.path().join("junk");
+    fs::write(&junk, "I'm a file!").unwrap();
+    let mft = mft_sample();
+    let journal = testdata_dir().join("usn").join("narcos-head.J");
+
+    let [missing, junk, mft, journal] = [&missing, &junk, &mft, &journal].map(|p| p.as_os_str());
+    let arg = OsStr::new;
+    for args in [
+        &[arg("-r"), arg("5-x"), mft][..],
+        &[missing],
+        &[arg("--input-type"), arg("i30"), missing],
+        &[junk],
+        &[arg("-o"), arg("bodyfile"), journal],
+        &[arg("--mft"), missing, journal],
+        &[arg("--input-type"), arg("mft"), arg("--mft"), mft, mft],
+    ] {
+        for output in [&existing, &new] {
+            let output = [arg("--no-confirm-overwrite"), arg("-f"), output.as_os_str()];
+            stderr_of_failed_run(&[&output, args].concat());
+        }
+        assert_eq!(
+            fs::read_to_string(&existing).unwrap(),
+            "earlier results",
+            "{args:?}"
+        );
+        assert!(!new_dir.exists(), "{args:?}");
+    }
+}
+
+/// `mft_dump -o format` for so few records that all of the output is still in its buffers at the
+/// end of the run. Unlike `cargo_bin_cmd!`, this lets a test choose the standard output.
+#[cfg(unix)]
+fn short_dump(format: &str) -> std::process::Command {
+    let mut cmd = std::process::Command::new(assert_cmd::cargo::cargo_bin!("mft_dump"));
+    cmd.args(["-o", format, "-r", "0-3"]).arg(mft_sample());
+    cmd
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn it_fails_when_the_last_write_fails() {
+    for format in ["csv", "json", "jsonl", "bodyfile"] {
+        let mut to_stdout = short_dump(format);
+        to_stdout.stdout(File::create("/dev/full").unwrap());
+        let mut to_file = short_dump(format);
+        to_file.args(["--no-confirm-overwrite", "-f", "/dev/full"]);
+
+        for mut cmd in [to_stdout, to_file] {
+            let output = cmd.output().unwrap();
+            assert_eq!(output.status.code(), Some(1), "{cmd:?}: {output:?}");
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            assert!(stderr.contains("Failed to write the output"), "{stderr}");
+            assert!(stderr.contains("No space left on device"), "{stderr}");
+        }
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn a_reader_that_stopped_before_the_last_write_is_no_error() {
+    for format in ["csv", "json", "jsonl", "bodyfile"] {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let output = short_dump(format).stdout(writer).output().unwrap();
+        assert!(output.status.success(), "{format}: {output:?}");
+        assert!(output.stderr.is_empty(), "{format}: {output:?}");
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn it_writes_to_a_named_pipe() {
+    let d = tempdir().unwrap();
+    let pipe = d.path().join("pipe");
+    let mkfifo = std::process::Command::new("mkfifo").arg(&pipe).status();
+    assert!(mkfifo.unwrap().success());
+    let reader = std::thread::spawn({
+        let pipe = pipe.clone();
+        move || fs::read(pipe).unwrap()
+    });
+
+    let mut cmd = cargo_bin_cmd!("mft_dump");
+    cmd.args(["-o", "csv", "-r", "0-3", "--no-confirm-overwrite", "-f"])
+        .arg(&pipe)
+        .arg(mft_sample())
+        .timeout(std::time::Duration::from_secs(60));
+    cmd.assert().success();
+    assert!(reader.join().unwrap() == short_dump("csv").output().unwrap().stdout);
+}
+
 #[test]
 fn test_non_mft_file_is_error() {
     let d = tempdir().unwrap();
@@ -73,6 +224,78 @@ fn test_it_exports_resident_streams() {
     for f in fs::read_dir(d.path()).unwrap() {
         assert!(f.unwrap().metadata().unwrap().len() > 0);
     }
+}
+
+/// Runs `mft_dump -e dir` with `args`, and gives the names of the files in `dir`, sorted.
+fn export_streams(dir: &Path, args: &[&OsStr]) -> Vec<String> {
+    let mut cmd = cargo_bin_cmd!("mft_dump");
+    cmd.args(["-o", "csv", "-e"]).arg(dir).args(args);
+    cmd.assert().success();
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .unwrap()
+        .map(|f| f.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+/// The one resident stream of record 12938 of the sample, whose sequence number is 3.
+const ZONE_IDENTIFIER: &str = "[Orphaned]_winzip120[1].exe__12938-3_0_Zone.Identifier.dontrun";
+
+#[test]
+fn exported_streams_have_the_same_names_on_every_run() {
+    let d = tempdir().unwrap();
+    let sample = mft_sample();
+    let first = export_streams(&d.path().join("first"), &[sample.as_os_str()]);
+    let second = export_streams(&d.path().join("second"), &[sample.as_os_str()]);
+    assert!(first == second);
+    assert!(first.iter().any(|name| name == ZONE_IDENTIFIER));
+}
+
+#[test]
+fn a_record_that_is_named_twice_exports_its_streams_once() {
+    let d = tempdir().unwrap();
+    let sample = mft_sample();
+    let ranges = ["-r".as_ref(), "12938,12937-12938".as_ref()];
+    let names = export_streams(d.path(), &[&ranges[..], &[sample.as_os_str()]].concat());
+    assert_eq!(names, [ZONE_IDENTIFIER]);
+}
+
+#[test]
+fn a_second_export_does_not_overwrite_the_first() {
+    let d = tempdir().unwrap();
+    let sample = mft_sample();
+    let args = ["-r".as_ref(), "12938".as_ref(), sample.as_os_str()];
+    export_streams(d.path(), &args);
+    let stream = d.path().join(ZONE_IDENTIFIER);
+    fs::write(&stream, "changed since").unwrap();
+
+    let export = ["-e".as_ref(), d.path().as_os_str()];
+    let stderr = stderr_of_failed_run(&[&export[..], &args].concat());
+    assert!(
+        stderr.contains(&format!("Failed to write stream to {}", stream.display())),
+        "{stderr}"
+    );
+    assert_eq!(fs::read_to_string(&stream).unwrap(), "changed since");
+}
+
+#[test]
+fn an_extension_record_that_its_base_does_not_list_exports_under_its_own_number() {
+    // Record 12938 of the sample as record 1, which says that it extends the root directory.
+    let mut mft = fs::read(mft_sample()).unwrap();
+    mft.copy_within(12938 * 1024..12939 * 1024, 1024);
+    mft.truncate(16 * 1024);
+    mft[1024 + 0x20..1024 + 0x28].copy_from_slice(&0x0005_0000_0000_0005u64.to_le_bytes());
+    let d = tempdir().unwrap();
+    let path = d.path().join("x.mft");
+    fs::write(&path, mft).unwrap();
+
+    let names = export_streams(&d.path().join("streams"), &[path.as_os_str()]);
+    let expected = "winzip120[1].exe__1-3_0_Zone.Identifier.dontrun";
+    assert!(
+        names.iter().any(|name| name.ends_with(expected)),
+        "{names:?}"
+    );
 }
 
 #[test]

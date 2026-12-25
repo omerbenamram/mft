@@ -93,4 +93,24 @@ mod tests {
             "Expected output to be printed to file"
         )
     }
+
+    #[test]
+    fn test_it_keeps_the_file_after_a_yes_when_the_input_cannot_be_opened() {
+        let d = tempdir().unwrap();
+        let f = d.as_ref().join("test.out");
+        std::fs::write(&f, "I'm a file!").unwrap();
+
+        let cmd_string = format!(
+            "{bin} -f {output_file} {missing}",
+            bin = mft_dump_path().display(),
+            output_file = f.display(),
+            missing = d.as_ref().join("missing").display()
+        );
+
+        let mut p = spawn(&cmd_string, Some(10000)).unwrap();
+        p.exp_string("Are you sure you want to override").unwrap();
+        p.send_line("y").unwrap();
+        p.exp_string("No such file or directory").unwrap();
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "I'm a file!");
+    }
 }
