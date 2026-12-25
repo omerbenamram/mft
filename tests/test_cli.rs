@@ -95,6 +95,39 @@ fn it_refuses_to_overwrite_a_file_it_reads() {
     }
 }
 
+/// On Unix, `new/../x.mft` names no file until `new` exists, so the first check of the output
+/// can't see what it leads to.
+#[test]
+fn it_refuses_a_file_behind_a_directory_that_it_creates() {
+    let d = tempdir().unwrap();
+    let mft = d.path().join("x.mft");
+    let evidence = fs::read(mft_sample()).unwrap()[..0x10000].to_vec();
+    fs::write(&mft, &evidence).unwrap();
+    let earlier = d.path().join("earlier.csv");
+    fs::write(&earlier, "earlier results").unwrap();
+
+    let through = |new_dir: &str, file: &str| d.path().join(new_dir).join("..").join(file);
+    let arg = OsStr::new;
+
+    let output = through("a", "x.mft");
+    let stderr = stderr_of_failed_run(&[
+        arg("--no-confirm-overwrite"),
+        arg("-f"),
+        output.as_os_str(),
+        mft.as_os_str(),
+    ]);
+    assert!(
+        stderr.contains("which this run reads: refusing to overwrite it"),
+        "{stderr}"
+    );
+    assert!(fs::read(&mft).unwrap() == evidence);
+
+    // Another existing file is not overwritten without the question, which a test can't answer.
+    let output = through("b", "earlier.csv");
+    stderr_of_failed_run(&[arg("-f"), output.as_os_str(), mft.as_os_str()]);
+    assert_eq!(fs::read_to_string(&earlier).unwrap(), "earlier results");
+}
+
 #[test]
 fn it_keeps_an_existing_output_when_the_run_cannot_start() {
     let d = tempdir().unwrap();
