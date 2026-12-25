@@ -111,7 +111,11 @@ A macOS job sometimes never gets a runner: it is cancelled with no steps and no 
 - A unit test in `src/` reads only `samples/` (`src/tests/fixtures.rs` has the path), because `testdata/` is not published. A test in `tests/` uses the helpers in `tests/fixtures.rs`. Put a new fixture in `testdata/` unless a unit test in `src/` reads it, keep it small, and give its origin and licence in the pull request.
 - Snapshot tests use `insta`. Review a changed snapshot with `cargo insta review`, and accept only the changes that you intended.
 - The Rust examples in each `README.md` are doc tests of their crate, through the `cfg_attr(doctest, ...)` line at the top of its `src/lib.rs`. Give a new crate with a `README.md` the same line.
-- A pull request that changes behaviour adds an entry under `## [Unreleased]` in `CHANGELOG.md`, and marks a breaking change with **Breaking:**. Open pull requests therefore conflict in that file: merge `master` and keep both entries.
+- A pull request that changes behaviour adds an entry under `## [Unreleased]` in `CHANGELOG.md`. That section becomes the notes of the GitHub release, and it is packaged with the crate.
+  - An entry about what a release ships goes under `### Added`, `### Changed` or `### Fixed`. A release ships the `mft` crate, `mft_dump` and `evtx-recover`. Start the entry with **Breaking:** when it breaks a caller of the crate or a script that runs a tool, and say what they must change.
+  - An entry about another tool or crate of the workspace, or about a script of the repository, goes under `### Other tools and crates of the repository`. A reader of the release notes must find what the release gives them first, and most entries are about tools that it does not ship.
+  - Write each entry on one line. GitHub shows a line break on the release page wherever the section has one.
+  - Open pull requests conflict in that file: merge `master` and keep both entries.
 - Commit subjects are short and imperative, and they describe the change that a user would see.
 
 ### Releases
