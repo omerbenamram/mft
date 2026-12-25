@@ -217,6 +217,8 @@ struct MftDump {
     filepath: PathBuf,
     /// The `-f` file, or `None` for standard output.
     output: Option<PathBuf>,
+    /// Whether to ask before an existing `-f` file is overwritten.
+    confirm_overwrite: bool,
     data_streams_output: Option<PathBuf>,
     verbosity_level: Option<Level>,
     output_format: OutputFormat,
@@ -287,10 +289,11 @@ impl MftDump {
         let output = matches
             .get_one::<String>("output-target")
             .map(PathBuf::from);
+        let confirm_overwrite = !matches.get_flag("no-confirm-overwrite");
         if let Some(output) = &output {
             Self::check_output_file(
                 output,
-                !matches.get_flag("no-confirm-overwrite"),
+                confirm_overwrite,
                 std::iter::once(&filepath).chain(&paths_mft),
             )?;
         }
@@ -306,6 +309,7 @@ impl MftDump {
         Ok(MftDump {
             filepath,
             output,
+            confirm_overwrite,
             data_streams_output,
             verbosity_level,
             output_format,
@@ -387,11 +391,18 @@ impl MftDump {
     }
 
     /// Creates (or empties) an output file that `check_output_file` has accepted.
-    fn create_output_file(p: &Path) -> Result<File> {
+    fn create_output_file(&self, p: &Path) -> Result<File> {
         if let Some(parent) = p.parent()
             && !parent.exists()
         {
             fs::create_dir_all(parent)?;
+            // Without its directory, the path named no file. With it, the path can lead to an
+            // existing one: `new/../input` is the input.
+            Self::check_output_file(
+                p,
+                self.confirm_overwrite,
+                std::iter::once(&self.filepath).chain(&self.paths_mft),
+            )?;
         }
         Ok(File::create(p)?)
     }
@@ -765,7 +776,7 @@ impl MftDump {
         const BUFFER_SIZE: usize = 1 << 16;
         let out: Box<dyn Write> = match &self.output {
             Some(path) => {
-                let file = Self::create_output_file(path).with_context(|| {
+                let file = self.create_output_file(path).with_context(|| {
                     format!(
                         "An error occurred while creating output file at `{}`",
                         path.display()
