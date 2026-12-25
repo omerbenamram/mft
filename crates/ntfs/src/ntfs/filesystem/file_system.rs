@@ -407,6 +407,9 @@ impl FileSystem {
 
     /// Exports the default unnamed `$DATA` stream to `out`, streaming in chunks.
     ///
+    /// `out` is written only where no data is, by the rule of [`forensic_image::output`]: a file
+    /// that holds data is refused and left as it is, because it could be the image.
+    ///
     /// This avoids allocating the entire file into memory and supports:
     /// - resident and non-resident data
     /// - sparse regions (left as holes in the output file, which read back as zeros)
@@ -419,7 +422,8 @@ impl FileSystem {
             });
         }
 
-        let mut f = File::create(out)?;
+        // Only where no data is: `out` could be the image that is being read.
+        let mut f = forensic_image::output::create(out).map_err(std::io::Error::from)?;
 
         // If this is an extension record, follow to the base record first (mirrors `collect_data_extents`).
         let base_entry_id = if entry.header.base_reference.entry != 0 {

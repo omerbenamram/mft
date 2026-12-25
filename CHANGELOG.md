@@ -52,6 +52,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   directory, a symbolic link to a file that does not exist and a device are refused, and `/dev/null`
   and a terminal are devices. `ntfs-info` now also prints the cause of an I/O error, where it printed
   only "I/O error".
+- The NTFS explorer refuses to export a file over a file that holds data, and leaves that file as it was. It emptied the file at the path from the save dialog before it read anything, also when that file was the image that is open. `FileSystem::export_file_default_stream_to_path` of the `ntfs` crate now follows the rule of `ntfs-info`: choose a new name, or remove the old file first.
 - The `mft` library no longer depends on `itertools`, `rand`, `serde_json` and `csv`, and `mft_dump`
   no longer on `simplelog`, which brought the `time` crate. A clean build on Linux compiles 61
   crates in place of 82 with the default features, and 22 in place of 38 with
@@ -93,6 +94,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   twice is exported once.
 
 ### Fixed
+- An error of the `ntfs` crate shows its cause. `ntfs::Error` printed an I/O error as "I/O error" and an MFT parser error as "MFT parser error", with the cause only in the chain of sources, so `ntfs-mount` and the NTFS explorer did not say what went wrong. Both now print as their cause does. In the report of `evtx-recover`, the error of a volume loses the prefix "I/O error: " or "MFT parser error: ", and a parse error with its hexdump is there once, where it was there twice.
 - `ntfs-info` and `ntfs-mount` use every RSA key of a `--pfx` file, each with its own certificate.
   They used only the first key. For each key or certificate that they cannot use, they print a
   warning that says why, and `EfsRsaKeyBag::skipped` lists the reasons.

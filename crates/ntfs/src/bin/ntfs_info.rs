@@ -144,11 +144,7 @@ fn main() {
             // Common when piping to `head`, etc. Treat as success.
         }
         Err(e) => {
-            // `Error::Io` prints as "I/O error" alone, which does not say why an output was refused.
-            match e {
-                Error::Io(cause) => eprintln!("error: I/O error: {cause}"),
-                e => eprintln!("error: {e}"),
-            }
+            eprintln!("error: {e}");
             std::process::exit(1);
         }
     };

@@ -66,3 +66,39 @@ fn test_export_file_default_stream_to_path_matches_read_bytes() {
         assert_eq!(got, expected, "export mismatch for entry {id}");
     }
 }
+
+#[test]
+fn an_export_does_not_overwrite_the_image_or_another_file_with_data() {
+    let fixture = common::undelete7_fixture_path("7-ntfs-undel.dd");
+    if !common::ensure_fixture(&fixture) {
+        return;
+    }
+    // A copy, so that the fixture is never the output.
+    let dir = tempfile::tempdir().unwrap();
+    let image = dir.path().join("img.dd");
+    std::fs::copy(&fixture, &image).unwrap();
+    let before = std::fs::read(&image).unwrap();
+    let other = dir.path().join("old.bin");
+    std::fs::write(&other, b"earlier").unwrap();
+
+    let img = RawImage::open(&image).unwrap();
+    let fs = FileSystem::new(Volume::open(Arc::new(img), 0).unwrap());
+
+    for (out, kept) in [(&image, &before[..]), (&other, &b"earlier"[..])] {
+        let err = fs.export_file_default_stream_to_path(32, out).unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains("already holds data"), "{message}");
+        assert!(message.contains(out.to_str().unwrap()), "{message}");
+        // Not `assert_eq!`, which would print the whole image.
+        assert!(std::fs::read(out).unwrap() == kept, "{out:?} was changed");
+    }
+
+    // An empty file is written, as a new one is.
+    let empty = dir.path().join("empty.bin");
+    std::fs::write(&empty, b"").unwrap();
+    fs.export_file_default_stream_to_path(32, &empty).unwrap();
+    assert_eq!(
+        std::fs::read(&empty).unwrap(),
+        fs.read_file_default_stream(32).unwrap()
+    );
+}
