@@ -7,7 +7,7 @@ use serde::Serialize;
 use mft::MftEntry;
 use mft::attribute::MftAttributeType;
 use mft::boot::{BOOT_SECTOR_SIZE, BootSector, FlatBootSector};
-use mft::indx::{FlatIndxEntry, IndxEntry, IndxFile};
+use mft::indx::{FlatIndxEntry, FlatSlackFileName, IndxEntry, IndxFile};
 use mft::logfile::{FlatLogRecord, LogFile};
 use mft::mft::MftParser;
 use mft::sds::{FlatSdsEntry, SDS_DETECT_PREFIX, SdsEntries, SdsEntry, looks_like_sds};
@@ -182,8 +182,8 @@ struct JsonEntry<'a> {
     entry: &'a MftEntry,
 }
 
-/// A JSON output record for a `$J` or `$I30` input: the record plus the file's full path, when
-/// an `$MFT` was given to resolve it.
+/// A JSON output record for a `$J` or `$I30` input, or for `--slack-names`: the record plus the
+/// file's full path, when there is an `$MFT` to resolve it.
 #[derive(Serialize)]
 struct JsonWithPath<'a, T> {
     #[serde(
@@ -199,6 +199,18 @@ struct JsonWithPath<'a, T> {
 #[derive(Serialize)]
 struct JsonIndxEntry<'a> {
     record_vcn: u64,
+    record_lsn: u64,
+    record_valid_fixup: bool,
+    #[serde(flatten)]
+    entry: &'a IndxEntry<'a>,
+}
+
+/// A file name from the slack of a FILE record, with the record it is in.
+#[derive(Serialize)]
+struct JsonSlackFileName<'a> {
+    record_entry_id: u64,
+    record_sequence: u16,
+    record_is_deleted: bool,
     record_lsn: u64,
     record_valid_fixup: bool,
     #[serde(flatten)]
@@ -224,6 +236,8 @@ struct MftDump {
     json_buf: Vec<u8>,
     backtraces_enabled: bool,
     csv_rows: CsvRows,
+    /// Write the file names left in the slack of the records, in place of the records.
+    slack_names: bool,
     input_type: Option<InputType>,
     /// The `$MFT` to resolve the paths of the files in a `$J` with.
     paths_mft: Option<PathBuf>,
@@ -248,6 +262,17 @@ impl MftDump {
         if csv_rows.any() && output_format != OutputFormat::CSV {
             return Err(anyhow!(
                 "`--hard-link-rows` and `--stream-rows` only apply to `-o csv`"
+            ));
+        }
+        let slack_names = matches.get_flag("slack-names");
+        if slack_names
+            && (output_format == OutputFormat::Bodyfile
+                || data_streams_target.is_some()
+                || csv_rows.any())
+        {
+            return Err(anyhow!(
+                "`--slack-names` doesn't apply with `-o bodyfile`, `--extract-resident-streams`, \
+                 `--hard-link-rows` or `--stream-rows`"
             ));
         }
 
@@ -314,6 +339,7 @@ impl MftDump {
             json_buf: Vec::with_capacity(64 * 1024),
             backtraces_enabled,
             csv_rows,
+            slack_names,
             input_type,
             paths_mft,
         })
@@ -458,6 +484,11 @@ impl MftDump {
                     continue;
                 }
             };
+
+            if self.slack_names {
+                self.print_slack_names(&mut parser, &entry, csv_writer.as_mut())?;
+                continue;
+            }
 
             let full_path = parser.get_full_path_for_entry(&entry).ok().flatten();
             // Exported streams, CSV and bodyfile describe a file rather than one record, so they
@@ -615,23 +646,14 @@ impl MftDump {
                 eprintln!("{error}");
             }
             for entry in live.iter().chain(&record.slack_entries()) {
-                // A slack entry whose header was overwritten names no record; `u64::MAX` is
-                // never a real record number, so it never matches the parent.
-                let entry_id = entry.mft_reference.map_or(u64::MAX, |r| r.entry);
-                let parent = entry.file_name.parent;
+                let full_path = parser
+                    .as_mut()
+                    .map(|parser| index_entry_path(parser, entry));
                 match &mut sink {
                     Sink::Csv(writer) => {
-                        let mut row = FlatIndxEntry::from_entry(&record, entry, None);
-                        row.full_path = parser.as_mut().map(|parser| {
-                            parser.get_full_path_in_directory(entry_id, &row.name, parent)
-                        });
-                        writer.serialize(row)?
+                        writer.serialize(FlatIndxEntry::from_entry(&record, entry, full_path))?
                     }
                     Sink::Json(out) => {
-                        let full_path = parser.as_mut().map(|parser| {
-                            let name = entry.file_name.name.to_utf8_string();
-                            parser.get_full_path_in_directory(entry_id, &name, parent)
-                        });
                         let json_entry = JsonWithPath {
                             full_path,
                             value: &JsonIndxEntry {
@@ -731,10 +753,14 @@ impl MftDump {
         if self.output_format == OutputFormat::Bodyfile {
             return Err(anyhow!("`-o bodyfile` doesn't apply to a `{kind}` input"));
         }
-        if self.ranges.is_some() || self.data_streams_output.is_some() || self.csv_rows.any() {
+        if self.ranges.is_some()
+            || self.data_streams_output.is_some()
+            || self.csv_rows.any()
+            || self.slack_names
+        {
             return Err(anyhow!(
-                "`--ranges`, `--extract-resident-streams`, `--hard-link-rows` and `--stream-rows` \
-                 only apply to an `$MFT` input"
+                "`--ranges`, `--extract-resident-streams`, `--hard-link-rows`, `--stream-rows` and \
+                 `--slack-names` only apply to an `$MFT` input"
             ));
         }
         Ok(())
@@ -818,9 +844,54 @@ impl MftDump {
         Ok(())
     }
 
+    /// Writes the file names left in the slack of `entry`, for `--slack-names`.
+    fn print_slack_names<T: Read + Seek, W: Write>(
+        &mut self,
+        parser: &mut MftParser<T>,
+        entry: &MftEntry,
+        mut csv_writer: Option<&mut csv::Writer<W>>,
+    ) -> Result<()> {
+        let names = match entry.slack_file_names() {
+            Ok(names) => names,
+            Err(error) => {
+                eprintln!("{error}");
+                return Ok(());
+            }
+        };
+        for name in &names {
+            let full_path = Some(index_entry_path(parser, name));
+            match &mut csv_writer {
+                Some(writer) => {
+                    writer.serialize(FlatSlackFileName::from_entry(entry, name, full_path))?
+                }
+                None => self.print_json(&JsonWithPath {
+                    full_path,
+                    value: &JsonSlackFileName {
+                        record_entry_id: entry.header.record_number,
+                        record_sequence: entry.header.sequence,
+                        record_is_deleted: !entry.is_allocated(),
+                        record_lsn: entry.header.metadata_transaction_journal,
+                        record_valid_fixup: entry.valid_fixup == Some(true),
+                        entry: name,
+                    },
+                })?,
+            }
+        }
+        Ok(())
+    }
+
     fn annotate_error(&self, err: Error) -> Error {
         annotate_with_backtrace(err, self.backtraces_enabled)
     }
+}
+
+/// The full path of the file that an index entry names, in the directory its `$FILE_NAME` gives.
+fn index_entry_path<T: Read + Seek>(parser: &mut MftParser<T>, entry: &IndxEntry<'_>) -> PathBuf {
+    // A slack entry whose header was overwritten names no record; `u64::MAX` is never a real
+    // record number, so it never matches the parent.
+    let entry_id = entry.mft_reference.map_or(u64::MAX, |r| r.entry);
+    let file_name = &entry.file_name;
+    parser.get_full_path_in_directory(entry_id, &file_name.name.to_utf8_string(), file_name.parent)
 }
 
 /// Whether `entry` is one of the extension records that its base entry's `$ATTRIBUTE_LIST`
@@ -1028,6 +1099,16 @@ fn main() -> Result<()> {
                 .help(indoc!("With `-o csv`, also writes a row for each named data stream (ADS) of a file, with
                              `:<stream>` appended to `FullPath` and `FileName`, and the stream's size as `FileSize`.
                              Stream rows use the file's main path, not the paths of its other hard links.")),
+        )
+        .arg(
+            Arg::new("slack-names")
+                .long("slack-names")
+                .action(ArgAction::SetTrue)
+                .help(indoc!("Writes the file names left in the slack of the records, in place of the records: names of
+                             deleted, renamed and moved files, and old copies of current names.
+                             Works with `-o csv`, `json` and `jsonl`. `Offset` is the offset in the record, `EntryId`
+                             is empty when only the `$FILE_NAME` is left, and `ParentEntryId` is 0 when the parent
+                             was overwritten.")),
         )
         .arg(
             Arg::new("no-confirm-overwrite")

@@ -1,0 +1,36 @@
+---
+source: tests/test_cli.rs
+expression: "serde_json::to_string_pretty(&names[1]).unwrap()"
+---
+{
+  "file_name": {
+    "accessed": "2009-01-14T21:07:11.5721856Z",
+    "created": "2009-01-14T21:07:11.5721856Z",
+    "flags": "FILE_ATTRIBUTE_ARCHIVE",
+    "logical_size": 0,
+    "mft_modified": "2009-01-14T21:07:11.5721856Z",
+    "modified": "2009-01-14T21:07:11.5721856Z",
+    "name": "menu.text.css",
+    "name_length": 13,
+    "namespace": "Win32",
+    "parent": {
+      "entry": 12995,
+      "sequence": 1
+    },
+    "physical_size": 0,
+    "reparse_value": 0
+  },
+  "flags": "(empty)",
+  "from_slack": true,
+  "full_path": "[Orphaned]\\session\\menu.text.css",
+  "mft_reference": {
+    "entry": 12998,
+    "sequence": 1
+  },
+  "offset": 576,
+  "record_entry_id": 12995,
+  "record_is_deleted": true,
+  "record_lsn": 77879800,
+  "record_sequence": 2,
+  "record_valid_fixup": true
+}

@@ -498,3 +498,98 @@ fn it_reads_a_usn_journal_with_a_stray_restart_signature_as_one() {
     assert!(!detected.is_empty());
     assert_eq!(detected, usn);
 }
+
+/// Runs `mft_dump --slack-names` with `args` on `mft`, and gives its stdout and stderr.
+fn slack_names(args: &[&str], mft: &std::path::Path) -> (String, String) {
+    let mut cmd = cargo_bin_cmd!("mft_dump");
+    cmd.arg("--slack-names").args(args).arg(mft);
+    let output = cmd.output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    (
+        String::from_utf8(output.stdout).unwrap(),
+        String::from_utf8(output.stderr).unwrap(),
+    )
+}
+
+#[test]
+fn it_dumps_the_names_in_the_slack_of_records() {
+    let (csv, stderr) = slack_names(&["-o", "csv"], &mft_sample());
+    // The sample's zeroed records have no slack to read, which isn't worth a message.
+    assert_eq!(stderr, "");
+    assert_eq!(csv.lines().count(), 1 + 1006);
+
+    // A directory that was deleted with its files. The first name lost its parent.
+    let (rows, _) = slack_names(&["-o", "csv", "--ranges", "12995"], &mft_sample());
+    assert!(rows.lines().all(|row| csv.contains(row)));
+    insta::assert_snapshot!(rows);
+
+    let (jsonl, _) = slack_names(&["-o", "jsonl"], &mft_sample());
+    assert_eq!(jsonl.lines().count(), 1006);
+    let (json, _) = slack_names(&["-o", "json", "--ranges", "12995"], &mft_sample());
+    let mut names: Vec<serde_json::Value> = serde_json::Deserializer::from_str(&json)
+        .into_iter()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(names.len(), 4);
+    // evtx-recover enables serde_json's preserve_order in workspace builds.
+    names[1].sort_all_objects();
+    insta::assert_snapshot!(serde_json::to_string_pretty(&names[1]).unwrap());
+}
+
+#[test]
+fn slack_names_skips_and_reports_a_record_with_a_damaged_size() {
+    let sample = fs::read(mft_sample()).unwrap();
+    let d = tempdir().unwrap();
+    let path = d.path().join("$MFT");
+    let mut damaged = sample.clone();
+    // A size in use of zero, which would make the record's own names look like slack.
+    damaged[12995 * 1024 + 0x18..][..4].fill(0);
+    fs::write(&path, damaged).unwrap();
+
+    let (csv, stderr) = slack_names(&["-o", "csv"], &path);
+    assert_eq!(csv.lines().count(), 1 + 1006 - 4);
+    assert_eq!(
+        stderr,
+        "Can't read the slack of entry 12995: its size in use (0) ends before its attributes do \
+         (460)\n"
+    );
+}
+
+#[test]
+fn slack_names_rejects_what_does_not_apply() {
+    let d = tempdir().unwrap();
+    let out = d.path().join("out");
+    fs::write(&out, "kept").unwrap();
+    let streams = d.path().join("streams");
+
+    let i30 = testdata_dir().join("i30").join("narcos-windows.I30");
+    for args in [
+        &["-o", "bodyfile"][..],
+        &["-e", streams.to_str().unwrap()],
+        &["-o", "csv", "--hard-link-rows"],
+        &["-o", "csv", "--stream-rows"],
+    ] {
+        let mut cmd = cargo_bin_cmd!("mft_dump");
+        cmd.args(["--slack-names", "--no-confirm-overwrite", "-f"])
+            .arg(&out)
+            .args(args)
+            .arg(mft_sample());
+        let output = cmd.output().unwrap();
+        assert!(!output.status.success(), "{args:?}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.contains("`--slack-names` doesn't apply"), "{stderr}");
+        assert_eq!(fs::read_to_string(&out).unwrap(), "kept");
+        assert!(!streams.exists());
+    }
+
+    let mut cmd = cargo_bin_cmd!("mft_dump");
+    cmd.arg("--slack-names").arg(i30);
+    let output = cmd.output().unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        stderr.contains("`--slack-names` only apply to an `$MFT` input"),
+        "{stderr}"
+    );
+}
