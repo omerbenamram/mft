@@ -67,6 +67,30 @@ fn ntfsinfo_c_style_bodyfile_writes_file() {
     assert_bodyfile_is_written(&img_path, &tmp.path().join("bodyfile.txt"));
 }
 
+/// `$Bitmap` of this volume is 752 bytes without a line break, so standard output still holds all
+/// of it when the command ends.
+#[cfg(target_os = "linux")]
+#[test]
+fn ntfsinfo_read_reports_a_last_write_to_standard_output_that_fails() {
+    let img_path = common::undelete7_fixture_path("7-ntfs-undel.dd");
+    if !common::ensure_fixture(&img_path) {
+        return;
+    }
+    // Not `assert_cmd`, which gives the command a pipe as its standard output.
+    let run = std::process::Command::new(env!("CARGO_BIN_EXE_ntfs-info"))
+        .arg(&img_path)
+        .args(["read", "6"])
+        .stdout(std::fs::File::create("/dev/full").unwrap())
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert_eq!(run.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("error: No space left on device"),
+        "{stderr}"
+    );
+}
+
 /// The bodyfile of this small volume fits in the tool's buffer, so its only write is the last one.
 /// A file size limit of zero makes that write fail, like a full disk.
 #[cfg(unix)]
