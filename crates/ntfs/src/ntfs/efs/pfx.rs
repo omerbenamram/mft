@@ -15,11 +15,11 @@
 //! Files in DER or BER, as Windows, OpenSSL and Firefox write them:
 //!
 //! - MAC: SHA-1 or SHA-2. A file without a MAC loads too.
-//! - Encryption: the schemes of PKCS#12 itself with 3DES or RC2, and PBES2 with PBKDF2 and AES-CBC
-//!   or 3DES-CBC.
+//! - Encryption: the schemes of PKCS#12 itself with 3DES, RC2 or RC4, and PBES2 with PBKDF2 and
+//!   AES-CBC or 3DES-CBC.
 //!
-//! RC4, scrypt, PBMAC1 and files that are encrypted with a public key give an error that names
-//! what is unsupported.
+//! scrypt, PBMAC1 and files that are encrypted with a public key give an error that names what is
+//! unsupported.
 
 use super::pkcs12::{self, Pkcs12Error};
 use crate::ntfs::{Error, Result};

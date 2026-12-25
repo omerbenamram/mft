@@ -228,6 +228,7 @@ decompression).
   - [x] MODE1: `(segname + NUL + 0 + uncompressed page bytes)`: the bytes that the page segment holds, as `af_get_page` counts them, with the zeros of a ZERO page and without zeros up to the page size
   - [x] Pages without a signature in a signed image fail the check, as in `affverify`. So do `pagesize`, `segsize` and `imagesize` without one, which `affverify` accepts: they decide the content as much as the pages do. Other segments without a signature do not fail it
   - [x] Signatures of the encrypted form of a segment (`*/aes256/sha256`) are not checked, as in `affverify`: AFFLIB computes them over freed memory
+  - [x] AFD: every copy of a segment in the files of the directory must fit its signature. `affverify` checks only the copy of the file that the system lists first. Of `afflib_version`, `aff_file_type` and `badsectors` one copy is enough, because AFFLIB does not keep them alike
   - [ ] Signing certificates whose key is not RSA — refused with an error
 - [ ] Write signatures (`af_set_sign_files`, `af_sign_seg*`, `af_sign_all_unsigned_segments`)
 - [ ] Chain-of-custody / BOM segments (`affbom%d`) generation/verification

@@ -8,7 +8,7 @@
 
 use aes::{Aes128, Aes192, Aes256};
 use cbc::cipher::block_padding::Pkcs7;
-use cbc::cipher::{BlockCipherDecrypt, BlockModeDecrypt, KeyInit, KeyIvInit};
+use cbc::cipher::{BlockCipherDecrypt, BlockModeDecrypt, KeyInit, KeyIvInit, StreamCipher};
 use der::asn1::{ContextSpecific, ObjectIdentifier, OctetString};
 use der::{Decode, EncodingRules, ErrorKind, Header, Reader, SliceReader, Tag, TagNumber};
 use des::{TdesEde2, TdesEde3};
@@ -18,6 +18,7 @@ use hmac::{EagerHash, Hmac, Mac as _};
 use log::debug;
 use pbkdf2::pbkdf2_hmac;
 use rc2::Rc2;
+use rc4::Rc4;
 use sha1::Sha1;
 use sha2::{Sha224, Sha256, Sha384, Sha512};
 use std::collections::VecDeque;
@@ -465,14 +466,13 @@ impl PfxReader<'_> {
 
     fn decrypt(&mut self, algorithm: &Algorithm<'_>, data: &[u8]) -> Result<Vec<u8>> {
         let plaintext = match algorithm.oid {
-            oid::PBE_SHA1_3DES => self.decrypt_pkcs12_pbe::<TdesEde3>(24, algorithm, data)?,
-            oid::PBE_SHA1_2DES => self.decrypt_pkcs12_pbe::<TdesEde2>(16, algorithm, data)?,
-            oid::PBE_SHA1_RC2_128 => self.decrypt_pkcs12_pbe::<Rc2>(16, algorithm, data)?,
-            oid::PBE_SHA1_RC2_40 => self.decrypt_pkcs12_pbe::<Rc2>(5, algorithm, data)?,
+            oid::PBE_SHA1_3DES => self.decrypt_pkcs12_cbc::<TdesEde3>(24, algorithm, data)?,
+            oid::PBE_SHA1_2DES => self.decrypt_pkcs12_cbc::<TdesEde2>(16, algorithm, data)?,
+            oid::PBE_SHA1_RC2_128 => self.decrypt_pkcs12_cbc::<Rc2>(16, algorithm, data)?,
+            oid::PBE_SHA1_RC2_40 => self.decrypt_pkcs12_cbc::<Rc2>(5, algorithm, data)?,
+            oid::PBE_SHA1_RC4_128 => self.decrypt_pkcs12_rc4(16, algorithm, data)?,
+            oid::PBE_SHA1_RC4_40 => self.decrypt_pkcs12_rc4(5, algorithm, data)?,
             oid::PBES2 => self.decrypt_pbes2(algorithm, data)?,
-            oid::PBE_SHA1_RC4_128 | oid::PBE_SHA1_RC4_40 => {
-                return Err(Pkcs12Error::Unsupported("RC4 encryption".into()));
-            }
             other => {
                 return Err(Pkcs12Error::Unsupported(format!(
                     "the encryption algorithm {other}"
@@ -480,8 +480,9 @@ impl PfxReader<'_> {
             }
         };
 
-        // A wrong password can by chance leave valid padding, and a file without a MAC has no
-        // other check. Everything that is encrypted in PKCS#12 is a SEQUENCE.
+        // A wrong password can by chance leave valid padding, RC4 has no padding to check, and a
+        // file without a MAC has no other check. Everything that is encrypted in PKCS#12 is a
+        // SEQUENCE.
         const SEQUENCE_TAG: u8 = 0x30;
         if plaintext.first() != Some(&SEQUENCE_TAG) {
             return Err(Pkcs12Error::WrongPassword(
@@ -491,9 +492,24 @@ impl PfxReader<'_> {
         Ok(plaintext)
     }
 
-    /// Decrypts with one of the schemes of RFC 7292 Appendix C, which all derive the key and the IV
-    /// with SHA-1.
-    fn decrypt_pkcs12_pbe<C>(
+    /// Reads the salt and the iteration count of one of the schemes of RFC 7292 Appendix C, and
+    /// gives the function that derives its key and its IV. They all derive with SHA-1.
+    fn pkcs12_pbe_derivation(
+        &mut self,
+        algorithm: &Algorithm<'_>,
+    ) -> Result<impl Fn(Purpose, usize) -> Vec<u8>> {
+        let (salt, iterations) = algorithm
+            .parameters()?
+            .sequence(|r| Ok::<_, der::Error>((r.decode::<OctetString>()?, r.decode()?)))?;
+        let iterations = self.iterations(iterations)?;
+        let password = &self.password_utf16;
+        Ok(move |purpose, len| {
+            derive_key::<Sha1>(password, salt.as_bytes(), purpose, iterations, len)
+        })
+    }
+
+    /// Decrypts with one of the schemes of RFC 7292 Appendix C that use a block cipher in CBC mode.
+    fn decrypt_pkcs12_cbc<C>(
         &mut self,
         key_len: usize,
         algorithm: &Algorithm<'_>,
@@ -502,22 +518,26 @@ impl PfxReader<'_> {
     where
         C: BlockCipherDecrypt + KeyInit,
     {
-        let (salt, iterations) = algorithm
-            .parameters()?
-            .sequence(|r| Ok::<_, der::Error>((r.decode::<OctetString>()?, r.decode()?)))?;
-        let iterations = self.iterations(iterations)?;
-        let derive = |purpose, len| {
-            derive_key::<Sha1>(
-                &self.password_utf16,
-                salt.as_bytes(),
-                purpose,
-                iterations,
-                len,
-            )
-        };
+        let derive = self.pkcs12_pbe_derivation(algorithm)?;
         let key = derive(Purpose::Encryption, key_len);
         let iv = derive(Purpose::Iv, C::block_size());
         decrypt_cbc::<C>(&key, &iv, data)
+    }
+
+    /// Decrypts with one of the two schemes of RFC 7292 Appendix C that use RC4, which takes no IV
+    /// and adds no padding.
+    fn decrypt_pkcs12_rc4(
+        &mut self,
+        key_len: usize,
+        algorithm: &Algorithm<'_>,
+        data: &[u8],
+    ) -> Result<Vec<u8>> {
+        let key = self.pkcs12_pbe_derivation(algorithm)?(Purpose::Encryption, key_len);
+        let mut plaintext = data.to_vec();
+        Rc4::new_from_slice(&key)
+            .expect("RC4 takes a key of 1 to 256 bytes")
+            .apply_keystream(&mut plaintext);
+        Ok(plaintext)
     }
 
     /// Decrypts with PBES2 of RFC 8018 and a key from PBKDF2.
