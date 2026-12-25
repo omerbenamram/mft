@@ -6,7 +6,7 @@
 
 `mft` reads the NTFS Master File Table (`$MFT`) and the other NTFS metadata files, without Windows. It comes as a command-line tool, `mft_dump`, and as a Rust library. Python bindings are in [pymft-rs](https://github.com/omerbenamram/pymft-rs) (`pip install mft`).
 
-**[Read the docs](https://dfir.omerba.dev/docs/)** for the options of [`mft_dump`](https://dfir.omerba.dev/docs/cli/mft-dump/), for the [other NTFS files](https://dfir.omerba.dev/docs/cli/ntfs-files/) that it reads, and for guides: building a timeline, and choosing the NTFS file that answers a question.
+**[Read the docs](https://dfir.omerba.dev/docs/)** for `mft_dump`'s options and for guides: building a timeline, and which NTFS file answers a question.
 
 ```console
 $ mft_dump -o csv --stream-rows samples/MFT | grep ':Zone.Identifier' | cut -d, -f2,12,17,22
