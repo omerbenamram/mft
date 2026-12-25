@@ -118,6 +118,7 @@ const KEY_BAG: &str = "1.2.840.113549.1.12.10.1.1";
 const SHROUDED_KEY_BAG: &str = "1.2.840.113549.1.12.10.1.2";
 const CERT_BAG: &str = "1.2.840.113549.1.12.10.1.3";
 const SAFE_CONTENTS_BAG: &str = "1.2.840.113549.1.12.10.1.6";
+const PBE_SHA1_RC4_128: &str = "1.2.840.113549.1.12.1.1";
 const PBE_SHA1_3DES: &str = "1.2.840.113549.1.12.1.3";
 const PBES2: &str = "1.2.840.113549.1.5.13";
 const PBKDF2: &str = "1.2.840.113549.1.5.12";
@@ -196,6 +197,8 @@ fn loads_each_encryption_scheme_and_mac() {
         ("legacy", "password"),
         ("rc2-128", "password"),
         ("2des", "password"),
+        ("rc4", "password"),
+        ("rc4-40", "password"),
         ("pbes2", "password"),
         ("pbes2-sha384", "password"),
         ("pbes2-sha512", "password"),
@@ -210,13 +213,17 @@ fn loads_each_encryption_scheme_and_mac() {
     }
 }
 
-/// NSS writes indefinite lengths, and octet strings in pieces.
+/// NSS writes indefinite lengths, and octet strings in pieces. It encrypts with AES, or with RC4
+/// when asked.
 #[test]
 fn loads_ber_from_nss() {
-    assert_eq!(
-        load(&fixture("nss.pfx"), "password"),
-        Ok(vec![(128, Some(thumbprint("a")))])
-    );
+    for name in ["nss.pfx", "nss-rc4.pfx"] {
+        assert_eq!(
+            load(&fixture(name), "password"),
+            Ok(vec![(128, Some(thumbprint("a")))]),
+            "{name}"
+        );
+    }
 }
 
 #[test]
@@ -309,14 +316,15 @@ fn says_what_it_left_out_and_why() {
     let keys = EfsRsaKeyBag::from_pkcs12_der(&all_usable, None).unwrap();
     assert!(keys.skipped().is_empty());
 
-    let rc4 = seq(&[&octets(b"saltsalt"), &int(1)]);
-    let rc4_key = seq(&[
-        &algorithm("1.2.840.113549.1.12.1.1", &rc4),
+    // pbeWithMD5AndDES-CBC of PKCS#5 version 1.
+    let pbes1 = seq(&[&octets(b"saltsalt"), &int(1)]);
+    let pbes1_key = seq(&[
+        &algorithm("1.2.840.113549.1.5.3", &pbes1),
         &octets(&[0; 64]),
     ]);
     let pfx = plain_pfx(&[
         &key_bag("ec"),
-        &bag(SHROUDED_KEY_BAG, &rc4_key),
+        &bag(SHROUDED_KEY_BAG, &pbes1_key),
         &key_bag("a"),
         &cert_bag("ec"),
     ]);
@@ -326,7 +334,9 @@ fn says_what_it_left_out_and_why() {
         [
             format!("a certificate: {EC}"),
             format!("a private key: Unsupported: PKCS#12 private key is not usable as RSA: {EC}"),
-            "a private key: Unsupported: PKCS#12/PFX with RC4 encryption".to_string(),
+            "a private key: Unsupported: PKCS#12/PFX with the encryption algorithm \
+             1.2.840.113549.1.5.3"
+                .to_string(),
         ]
     );
 
@@ -410,12 +420,14 @@ fn a_wrong_password_is_named_as_such() {
     }
     let error = load(&fixture("legacy.pfx"), "").unwrap_err();
     assert!(error.contains("wrong password"), "{error}");
+
+    // RC4 has no padding. In a file without a MAC, only what the data decrypts to can tell.
+    let rc4 = algorithm(PBE_SHA1_RC4_128, &seq(&[&octets(b"saltsalt"), &int(1)]));
+    assert_refused(&encrypted_key_pfx(&rc4), "wrong password");
 }
 
 #[test]
 fn names_what_it_does_not_support() {
-    assert_refused(&fixture("rc4.pfx"), "RC4");
-
     let scrypt = seq(&[
         &octets(b"saltsalt"),
         &int(1 << 40), // would take 128 TiB of memory
