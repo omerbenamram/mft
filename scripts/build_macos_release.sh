@@ -9,6 +9,11 @@ set -euo pipefail
 # The shell of the caller must not change what is built. build_pgo.sh sets RUSTFLAGS itself.
 unset MACOSX_DEPLOYMENT_TARGET
 
+# A folder of its own for the profile, so that two builds at once on one Mac do not share one.
+PGO_DATA_DIR=$(mktemp -d)
+export PGO_DATA_DIR
+trap 'rm -rf "$PGO_DATA_DIR"' EXIT
+
 # release.yml builds the other binaries with `stable` too: change the two together.
 export RUSTUP_TOOLCHAIN=${RUSTUP_TOOLCHAIN:-stable}
 
