@@ -215,8 +215,8 @@ struct JsonSdsEntry<'a> {
 
 struct MftDump {
     filepath: PathBuf,
-    // We use an option here to be able to move the output out of mftdump from a mutable reference.
-    output: Option<Box<dyn Write>>,
+    /// The `-f` file, or `None` for standard output.
+    output: Option<PathBuf>,
     data_streams_output: Option<PathBuf>,
     verbosity_level: Option<Level>,
     output_format: OutputFormat,
@@ -232,7 +232,6 @@ struct MftDump {
 impl MftDump {
     pub fn from_cli_matches(matches: &ArgMatches) -> Result<Self> {
         let output_format: &String = matches.get_one("output-format").expect("has default");
-        let output_target: Option<&String> = matches.get_one("output-target");
         let data_streams_target: Option<&String> = matches.get_one("data-streams-target");
         let input: &String = matches.get_one("INPUT").expect("required");
 
@@ -240,7 +239,6 @@ impl MftDump {
             OutputFormat::from_str(output_format).expect("Validated with clap default values");
         let backtraces_enabled = matches.get_flag("backtraces");
 
-        // Checked before the output file is created, which would truncate it.
         let csv_rows = CsvRows {
             hard_links: matches.get_flag("hard-link-rows"),
             streams: matches.get_flag("stream-rows"),
@@ -250,27 +248,6 @@ impl MftDump {
                 "`--hard-link-rows` and `--stream-rows` only apply to `-o csv`"
             ));
         }
-
-        let output: Option<Box<dyn Write>> = if let Some(path) = output_target {
-            match Self::create_output_file(path, !matches.get_flag("no-confirm-overwrite")) {
-                Ok(f) => Some(Box::new(BufWriter::with_capacity(1 << 16, f))),
-                Err(e) => {
-                    return Err(anyhow!(
-                        "An error occurred while creating output file at `{path}` - `{e}`"
-                    ));
-                }
-            }
-        } else {
-            Some(Box::new(BufWriter::with_capacity(1 << 16, io::stdout())))
-        };
-
-        let data_streams_output = if let Some(path) = data_streams_target {
-            let path = PathBuf::from(path);
-            Self::create_output_dir(&path)?;
-            Some(path)
-        } else {
-            None
-        };
 
         let verbosity_level = match matches.get_count("verbose") {
             0 => None,
@@ -304,8 +281,30 @@ impl MftDump {
             None => None,
         };
 
+        let filepath = PathBuf::from(input);
+        // The user is asked now, before any long work. The file is created, which empties it, only
+        // when the run can start: see `open_sink`.
+        let output = matches
+            .get_one::<String>("output-target")
+            .map(PathBuf::from);
+        if let Some(output) = &output {
+            Self::check_output_file(
+                output,
+                !matches.get_flag("no-confirm-overwrite"),
+                std::iter::once(&filepath).chain(&paths_mft),
+            )?;
+        }
+
+        let data_streams_output = if let Some(path) = data_streams_target {
+            let path = PathBuf::from(path);
+            Self::create_output_dir(&path)?;
+            Some(path)
+        } else {
+            None
+        };
+
         Ok(MftDump {
-            filepath: PathBuf::from(input),
+            filepath,
             output,
             data_streams_output,
             verbosity_level,
@@ -337,52 +336,64 @@ impl MftDump {
         Ok(())
     }
 
-    /// If `prompt` is passed, will display a confirmation prompt before overwriting files.
-    fn create_output_file(path: impl AsRef<Path>, prompt: bool) -> Result<File> {
-        let p = path.as_ref();
-
+    /// Refuses an output file that this run can't or mustn't write, without touching it. `inputs`
+    /// are the files the run reads. If `prompt` is passed, will display a confirmation prompt
+    /// before overwriting a file.
+    fn check_output_file<'a>(
+        p: &Path,
+        prompt: bool,
+        inputs: impl IntoIterator<Item = &'a PathBuf>,
+    ) -> Result<()> {
         if p.is_dir() {
             return Err(anyhow!(
                 "There is a directory at {}, refusing to overwrite",
                 p.display()
             ));
         }
-
-        if p.exists() {
-            if prompt {
-                match Confirm::new()
-                    .with_prompt(format!(
-                        "Are you sure you want to override output file at {}",
-                        p.display()
-                    ))
-                    .default(false)
-                    .interact()
-                {
-                    Ok(true) => Ok(File::create(p)?),
-                    Ok(false) => Err(anyhow!("Cancelled")),
-                    Err(e) => Err(anyhow!(
-                        "Failed to write confirmation prompt to term caused by\n{e}"
-                    )),
-                }
-            } else {
-                Ok(File::create(p)?)
-            }
-        } else {
-            // Ok to assume p is not an existing directory
-            match p.parent() {
-                Some(parent) =>
-                // Parent exist
-                {
-                    if parent.exists() {
-                        Ok(File::create(p)?)
-                    } else {
-                        fs::create_dir_all(parent)?;
-                        Ok(File::create(p)?)
-                    }
-                }
-                None => Err(anyhow!("Output file cannot be root.")),
+        if p.parent().is_none() {
+            return Err(anyhow!("Output file cannot be root."));
+        }
+        if !p.exists() {
+            return Ok(());
+        }
+        for input in inputs {
+            if is_same_file(input, p) {
+                return Err(anyhow!(
+                    "The output file {} is {}, which this run reads: refusing to overwrite it",
+                    p.display(),
+                    input.display()
+                ));
             }
         }
+        if prompt {
+            match Confirm::new()
+                .with_prompt(format!(
+                    "Are you sure you want to override output file at {}",
+                    p.display()
+                ))
+                .default(false)
+                .interact()
+            {
+                Ok(true) => {}
+                Ok(false) => return Err(anyhow!("Cancelled")),
+                Err(e) => {
+                    return Err(anyhow!(
+                        "Failed to write confirmation prompt to term caused by\n{e}"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Creates (or empties) an output file that `check_output_file` has accepted.
+    fn create_output_file(p: &Path) -> Result<File> {
+        if let Some(parent) = p.parent()
+            && !parent.exists()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        Ok(File::create(p)?)
     }
 
     /// Main entry point for `EvtxDump`
@@ -420,27 +431,12 @@ impl MftDump {
         }
 
         let mut parser = MftParser::from_path(&self.filepath)?;
-
-        // Since the JSON parser can do away with a &mut Write, but the csv parser needs ownership
-        // of `Write`, we eagerly create the csv writer here, moving the Box<Write> out from
-        // `Mftdump` and replacing it with None placeholder.
-        let mut csv_writer = match self.output_format {
-            OutputFormat::CSV => {
-                Some(csv::Writer::from_writer(self.output.take().expect(
-                    "There can only be one flow accessing the output at a time",
-                )))
-            }
-            _ => None,
-        };
+        let mut sink = self.open_sink()?;
 
         let number_of_entries = parser.get_entry_count();
 
-        // Move ranges out of self here to avoid immutably locking self during
-        // the `for i in entries` loop.
-        let take_ranges = self.ranges.take();
-
-        let entries = match take_ranges {
-            Some(ref ranges) => Box::new(ranges.chain()),
+        let entries = match &self.ranges {
+            Some(ranges) => Box::new(ranges.chain()),
             None => Box::new(0..number_of_entries as usize) as Box<dyn Iterator<Item = usize>>,
         };
 
@@ -518,23 +514,35 @@ impl MftDump {
                 }
             }
 
-            match self.output_format {
-                OutputFormat::JSON | OutputFormat::JSONL => {
-                    self.print_json_entry(&entry, full_path)?
+            match &mut sink {
+                Sink::Csv(writer) => {
+                    self.print_csv_entry(&mut parser, &entry, &extensions, full_path, writer)?
                 }
-                OutputFormat::Bodyfile => {
-                    self.print_bodyfile_entry(&entry, &extensions, full_path)?
+                Sink::Text(out) if self.output_format == OutputFormat::Bodyfile => {
+                    mft::bodyfile::write_entry(
+                        out,
+                        &entry,
+                        &extensions,
+                        &full_path.unwrap_or_default(),
+                    )?
                 }
-                OutputFormat::CSV => self.print_csv_entry(
-                    &mut parser,
-                    &entry,
-                    &extensions,
-                    full_path,
-                    csv_writer
-                        .as_mut()
-                        .expect("CSV Writer is for OutputFormat::CSV"),
-                )?,
+                Sink::Text(out) => {
+                    let json_entry = JsonEntry {
+                        full_path,
+                        entry: &entry,
+                    };
+                    write_json_line(&mut self.json_buf, self.output_format, out, &json_entry)?
+                }
             }
+        }
+
+        if let Err(e) = sink.flush()
+            // A reader that closed the pipe before the last block, as `head` can, has what it
+            // wanted.
+            && e.downcast_ref::<io::Error>()
+                .is_none_or(|e| e.kind() != io::ErrorKind::BrokenPipe)
+        {
+            return Err(e);
         }
 
         if failed_streams > 0 {
@@ -575,7 +583,7 @@ impl MftDump {
                 record.parent_reference,
             ))
         };
-        let mut sink = self.take_sink();
+        let mut sink = self.open_sink()?;
         for record in records {
             let record = record?;
             let full_path = full_path(&record);
@@ -583,7 +591,7 @@ impl MftDump {
                 Sink::Csv(writer) => {
                     writer.serialize(FlatUsnRecord::from_record(record, full_path))?
                 }
-                Sink::Json(out) => {
+                Sink::Text(out) => {
                     let json_record = JsonWithPath {
                         full_path,
                         value: &record,
@@ -599,9 +607,10 @@ impl MftDump {
     /// from slack space.
     fn run_i30(&mut self) -> Result<()> {
         let mut parser = self.open_for_other_input("$I30")?;
-        let mut sink = self.take_sink();
+        let records = IndxFile::new(File::open(&self.filepath)?);
+        let mut sink = self.open_sink()?;
 
-        for record in IndxFile::new(File::open(&self.filepath)?) {
+        for record in records {
             let record = match record {
                 Ok(record) => record,
                 Err(error @ mft::err::Error::InvalidIndexRecord { .. }) => {
@@ -627,7 +636,7 @@ impl MftDump {
                         });
                         writer.serialize(row)?
                     }
-                    Sink::Json(out) => {
+                    Sink::Text(out) => {
                         let full_path = parser.as_mut().map(|parser| {
                             let name = entry.file_name.name.to_utf8_string();
                             parser.get_full_path_in_directory(entry_id, &name, parent)
@@ -657,10 +666,10 @@ impl MftDump {
             .take(BOOT_SECTOR_SIZE as u64)
             .read_to_end(&mut sector)?;
         let boot = BootSector::from_slice(&sector)?;
-        let mut sink = self.take_sink();
+        let mut sink = self.open_sink()?;
         match &mut sink {
             Sink::Csv(writer) => writer.serialize(FlatBootSector::from(&boot))?,
-            Sink::Json(out) => write_json_line(&mut self.json_buf, self.output_format, out, &boot)?,
+            Sink::Text(out) => write_json_line(&mut self.json_buf, self.output_format, out, &boot)?,
         }
         sink.flush()
     }
@@ -669,11 +678,11 @@ impl MftDump {
     fn run_sds(&mut self) -> Result<()> {
         self.check_no_mft("$SDS")?;
         let sds = fs::read(&self.filepath)?;
-        let mut sink = self.take_sink();
+        let mut sink = self.open_sink()?;
         for entry in SdsEntries::new(&sds) {
             match &mut sink {
                 Sink::Csv(writer) => writer.serialize(FlatSdsEntry::from_entry(&entry))?,
-                Sink::Json(out) => {
+                Sink::Text(out) => {
                     let json_entry = JsonSdsEntry {
                         sddl: entry.sddl(),
                         entry: &entry,
@@ -696,11 +705,11 @@ impl MftDump {
         {
             eprintln!("{page}");
         }
-        let mut sink = self.take_sink();
+        let mut sink = self.open_sink()?;
         for record in log.records() {
             match &mut sink {
                 Sink::Csv(writer) => writer.serialize(FlatLogRecord::from_record(&record))?,
-                Sink::Json(out) => {
+                Sink::Text(out) => {
                     write_json_line(&mut self.json_buf, self.output_format, out, &record)?
                 }
             }
@@ -740,16 +749,26 @@ impl MftDump {
         Ok(())
     }
 
-    /// Takes the output, as a CSV writer for `-o csv`.
-    fn take_sink(&mut self) -> Sink {
-        let out = self
-            .output
-            .take()
-            .expect("There can only be one flow accessing the output at a time");
-        match self.output_format {
+    /// Opens the output, as a CSV writer for `-o csv`. This empties an existing `-f` file, so call
+    /// it only when the input is open and the options are checked.
+    fn open_sink(&self) -> Result<Sink> {
+        const BUFFER_SIZE: usize = 1 << 16;
+        let out: Box<dyn Write> = match &self.output {
+            Some(path) => {
+                let file = Self::create_output_file(path).with_context(|| {
+                    format!(
+                        "An error occurred while creating output file at `{}`",
+                        path.display()
+                    )
+                })?;
+                Box::new(BufWriter::with_capacity(BUFFER_SIZE, file))
+            }
+            None => Box::new(BufWriter::with_capacity(BUFFER_SIZE, io::stdout())),
+        };
+        Ok(match self.output_format {
             OutputFormat::CSV => Sink::Csv(Box::new(csv::Writer::from_writer(out))),
-            _ => Sink::Json(out),
-        }
+            _ => Sink::Text(out),
+        })
     }
 
     fn try_to_initialize_logging(&self) {
@@ -759,35 +778,6 @@ impl MftDump {
                 Err(e) => eprintln!("Failed to initialize logging: {e}"),
             }
         }
-    }
-
-    pub fn print_json_entry(&mut self, entry: &MftEntry, full_path: Option<PathBuf>) -> Result<()> {
-        self.print_json(&JsonEntry { full_path, entry })
-    }
-
-    /// Writes `value` as one JSON (`-o json`) or JSONL (`-o jsonl`) output record.
-    fn print_json(&mut self, value: &impl Serialize) -> Result<()> {
-        let out = self
-            .output
-            .as_mut()
-            .expect("CSV Flow cannot occur, so `Mftdump` should still Own `output`");
-        write_json_line(&mut self.json_buf, self.output_format, out, value)
-    }
-
-    pub fn print_bodyfile_entry(
-        &mut self,
-        entry: &MftEntry,
-        extensions: &[MftEntry],
-        full_path: Option<PathBuf>,
-    ) -> Result<()> {
-        let out = self
-            .output
-            .as_mut()
-            .expect("Bodyfile flow keeps `output`, it is only taken by the CSV writer");
-
-        mft::bodyfile::write_entry(out, entry, extensions, &full_path.unwrap_or_default())?;
-
-        Ok(())
     }
 
     pub fn print_csv_entry<T: Read + Seek, W: Write>(
@@ -837,20 +827,39 @@ fn is_listed_by_its_base<T: Read + Seek>(parser: &mut MftParser<T>, entry: &MftE
         })
 }
 
-/// Where the rows of a `$J` or `$I30` input go.
+/// Where the output goes.
 enum Sink {
     Csv(Box<csv::Writer<Box<dyn Write>>>),
-    Json(Box<dyn Write>),
+    /// JSON, JSONL and bodyfile.
+    Text(Box<dyn Write>),
 }
 
 impl Sink {
+    /// Writes what is still buffered. Dropping the buffers does that too, but ignores a failed
+    /// write.
     fn flush(&mut self) -> Result<()> {
         match self {
-            Sink::Csv(writer) => writer.flush()?,
-            Sink::Json(out) => out.flush()?,
+            Sink::Csv(writer) => writer.flush(),
+            Sink::Text(out) => out.flush(),
         }
-        Ok(())
+        .context("Failed to write the output")
     }
+}
+
+/// Whether `a` and `b` are one file, under any of its names (a link, another spelling).
+fn is_same_file(a: &Path, b: &Path) -> bool {
+    // `same_file` opens both files, and opening a named pipe waits until something writes to it.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt as _;
+        let is_pipe = |p: &Path| fs::metadata(p).is_ok_and(|m| m.file_type().is_fifo());
+        if is_pipe(a) || is_pipe(b) {
+            return false;
+        }
+    }
+    // When one file under two names can't be opened, the run stops at its input, before it
+    // creates the output.
+    same_file::is_same_file(a, b).unwrap_or(false)
 }
 
 /// Writes `value` as one JSON (pretty) or JSONL line, through `buf`.
@@ -1003,6 +1012,7 @@ fn main() -> Result<()> {
                 .action(ArgAction::Set)
                 .help(indoc!("Writes output to the file specified instead of stdout, errors will still be printed to stderr.
                        Will ask for confirmation before overwriting files, to allow overwriting, pass `--no-confirm-overwrite`
+                       Never overwrites INPUT or the `--mft` file.
                        Will create parent directories if needed.")),
         )
         .arg(
