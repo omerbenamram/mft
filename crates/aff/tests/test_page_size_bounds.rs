@@ -4,61 +4,24 @@
 use aff::AffImage;
 use aff::format::{AF_PAGE_COMP_ALG_ZERO, AF_PAGE_COMP_ALG_ZLIB, AF_PAGE_COMPRESSED};
 use forensic_image::ReadAt;
-use std::io::Write as _;
 
-fn aff_segment(name: &str, data: &[u8], arg: u32) -> Vec<u8> {
-    let mut out = Vec::new();
-    out.extend_from_slice(b"AFF\0");
-    out.extend_from_slice(&(name.len() as u32).to_be_bytes());
-    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
-    out.extend_from_slice(&arg.to_be_bytes());
-    out.extend_from_slice(name.as_bytes());
-    out.extend_from_slice(data);
-    out.extend_from_slice(b"ATT\0");
-    let seg_len = (16 + name.len() + data.len() + 8) as u32;
-    out.extend_from_slice(&seg_len.to_be_bytes());
-    out
-}
+mod common;
 
-fn aff_quad(v: u64) -> [u8; 8] {
-    let mut out = [0u8; 8];
-    out[0..4].copy_from_slice(&((v & 0xffff_ffff) as u32).to_be_bytes());
-    out[4..8].copy_from_slice(&((v >> 32) as u32).to_be_bytes());
-    out
-}
-
-fn zlib(data: &[u8]) -> Vec<u8> {
-    let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
-    enc.write_all(data).unwrap();
-    enc.finish().unwrap()
-}
-
-fn write_aff(dir: &std::path::Path, segments: &[Vec<u8>]) -> std::path::PathBuf {
-    let mut bytes = b"AFF10\r\n\0".to_vec();
-    for seg in segments {
-        bytes.extend_from_slice(seg);
-    }
-    let path = dir.join("image.aff");
-    std::fs::write(&path, bytes).unwrap();
-    path
-}
+use common::{aff_quad, aff1_file, temp_file, zlib};
 
 /// An 81-byte file that claims pages of 4 GiB and an image of 1 TiB, with no pages at all.
 /// It is a valid, entirely sparse image: every read returns zeros. Each read used to allocate
 /// (and copy) a 4 GiB page.
 #[test]
 fn test_tiny_file_with_4gib_pages_reads_zeros() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = write_aff(
-        dir.path(),
-        &[
-            aff_segment("pagesize", &[], u32::MAX),
-            aff_segment("imagesize", &aff_quad(1 << 40), 2),
-        ],
-    );
-    assert_eq!(std::fs::metadata(&path).unwrap().len(), 81);
+    let bytes = aff1_file(&[
+        ("pagesize", &[], u32::MAX),
+        ("imagesize", &aff_quad(1 << 40), 2),
+    ]);
+    assert_eq!(bytes.len(), 81);
 
-    let img = AffImage::open(&path).unwrap();
+    let file = temp_file(&bytes);
+    let img = AffImage::open(file.path()).unwrap();
     assert_eq!(img.len(), 1 << 40);
     assert_eq!(img.page_size(), u32::MAX as usize);
 
@@ -80,26 +43,22 @@ fn test_4gib_pages_read_stored_bytes_and_zeros() {
     let page = |n: u64| n * u64::from(page_size);
     let text = b"0123456789".repeat(100);
 
-    let dir = tempfile::tempdir().unwrap();
-    let path = write_aff(
-        dir.path(),
-        &[
-            aff_segment("pagesize", &[], page_size),
-            aff_segment("imagesize", &aff_quad(page(6)), 2),
-            aff_segment("page0", b"ABCDEFGH", 0),
-            aff_segment(
-                "page3",
-                &zlib(&text),
-                AF_PAGE_COMPRESSED | AF_PAGE_COMP_ALG_ZLIB,
-            ),
-            aff_segment(
-                "page5",
-                &page_size.to_be_bytes(),
-                AF_PAGE_COMPRESSED | AF_PAGE_COMP_ALG_ZERO,
-            ),
-        ],
-    );
-    let img = AffImage::open(&path).unwrap();
+    let file = temp_file(&aff1_file(&[
+        ("pagesize", &[], page_size),
+        ("imagesize", &aff_quad(page(6)), 2),
+        ("page0", b"ABCDEFGH", 0),
+        (
+            "page3",
+            &zlib(&text),
+            AF_PAGE_COMPRESSED | AF_PAGE_COMP_ALG_ZLIB,
+        ),
+        (
+            "page5",
+            &page_size.to_be_bytes(),
+            AF_PAGE_COMPRESSED | AF_PAGE_COMP_ALG_ZERO,
+        ),
+    ]));
+    let img = AffImage::open(file.path()).unwrap();
     assert_eq!(img.len(), page(6));
 
     for round in 0..2000u64 {
@@ -115,6 +74,9 @@ fn test_4gib_pages_read_stored_bytes_and_zeros() {
 
         img.read_exact_at(page(5) + round, &mut buf).unwrap();
         assert_eq!(buf, [0u8; 16]);
+
+        img.read_exact_at(page(6) - 16, &mut buf).unwrap();
+        assert_eq!(buf, [0u8; 16]);
     }
 
     // Across a page boundary: the last byte of page 2 (not stored) and the start of page 3.
@@ -126,4 +88,24 @@ fn test_4gib_pages_read_stored_bytes_and_zeros() {
     let mut all = vec![0u8; text.len()];
     img.read_exact_at(page(3), &mut all).unwrap();
     assert_eq!(all, text);
+}
+
+/// Without an `imagesize` segment the size is the last page's offset plus what that page decodes
+/// to. Finding that length must not allocate a page either.
+#[test]
+fn test_imagesize_inferred_with_huge_page_size() {
+    let file = temp_file(&aff1_file(&[
+        ("pagesize", &[], u32::MAX),
+        (
+            "page7",
+            &zlib(b"tail"),
+            AF_PAGE_COMPRESSED | AF_PAGE_COMP_ALG_ZLIB,
+        ),
+    ]));
+    let img = AffImage::open(file.path()).unwrap();
+    assert_eq!(img.len(), 7 * u64::from(u32::MAX) + 4);
+
+    let mut buf = [0u8; 4];
+    img.read_exact_at(img.len() - 4, &mut buf).unwrap();
+    assert_eq!(&buf, b"tail");
 }

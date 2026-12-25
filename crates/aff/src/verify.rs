@@ -131,7 +131,7 @@ impl<'a> Verifier<'a> {
         #[cfg(feature = "crypto")]
         {
             use crate::Error;
-            use crate::backends::page::EncryptedPage;
+            use crate::backends::page::{EncryptedPage, page_number};
             use forensic_image::ReadAt as _;
             use sha2::{Digest as _, Sha256};
 
@@ -163,13 +163,9 @@ impl<'a> Verifier<'a> {
                 // Important: AFFLIB hashes only the bytes returned by `af_get_page()`, which may be
                 // less than `page_size` for the final (partial) page. Do **not** include any
                 // implicit zero-padding in the hash input.
-                let page_index = segname
-                    .strip_prefix("page")
-                    .or_else(|| segname.strip_prefix("seg"))
-                    .and_then(|r| r.parse::<u64>().ok())
-                    .ok_or_else(|| Error::InvalidData {
-                        message: format!("MODE1 signature for non-page segment: {segname}"),
-                    })?;
+                let page_index = page_number(segname).ok_or_else(|| Error::InvalidData {
+                    message: format!("MODE1 signature for non-page segment: {segname}"),
+                })?;
 
                 let page_size = self.img.page_size() as u64;
                 let base = page_index.saturating_mul(page_size);

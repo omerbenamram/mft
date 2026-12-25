@@ -68,6 +68,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `NotDecrypted`, where it said `MissingCertificate`, `MissingSegment` or `Bad`. A build of the
   `aff` crate without its `crypto` feature read the encrypted bytes as content and ignored a
   passphrase or a key file. It now refuses both.
+- `aff-cat`, `aff-info` and `aff-verify` open an AFF image that AFFLIB encrypted with its default
+  settings, which also compress the pages. They refused it, even with the right passphrase or key:
+  "cannot infer imagesize from encrypted+compressed last page". Without the passphrase or key such
+  an image still does not open, and the error now says that the page is encrypted.
+- The `aff` crate reads the pages of an image in one way, with and without its `crypto` feature. When
+  a file has both `page0` and `seg0`, the old name of the same segment, `page0` is read. Names such as
+  `page007` are not pages. The pages of an AFM image come from its raw files only, not from a page
+  segment in the `.afm` file. A page of zeros whose segment is damaged is an error, and the last page
+  adds at most one page to the size of an image that does not store its size. When a file stores
+  `pagesize` or `imagesize` both plain and encrypted, an image that decrypts uses the encrypted one
+  and any other image the plain one, as it does for every segment.
 - `aff-verify` and `AffImage::read_segment` decrypt segments whose names are longer than 15 bytes
   correctly. The 16th byte of such a segment was wrong: `acquisition_date` and
   `acquisition_commandline` had one wrong character, and `aff-verify` said `Bad` for their

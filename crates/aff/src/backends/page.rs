@@ -1,4 +1,4 @@
-//! Page decoding shared by the page-based readers.
+//! Decoding pages, and the cache of decoded ones.
 //!
 //! A decoded page is kept as the bytes its segment really holds, which may be fewer than the page
 //! size (a short last page, or a page that compresses a prefix). The rest of the page reads as
@@ -8,6 +8,7 @@
 use crate::format;
 use flate2::read::ZlibDecoder;
 use lru::LruCache;
+use std::borrow::Cow;
 use std::io::{self, Read};
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
@@ -18,6 +19,30 @@ const STANDARD_PAGE_BYTES: usize = 16 * 1024 * 1024;
 
 /// Deflate cannot expand its input by more than about 1032:1.
 const MAX_DEFLATE_EXPANSION: usize = 1040;
+
+/// Returns the number of the page that a segment holds: `page<N>`, or `seg<N>`, the name that early
+/// AFF writers used.
+///
+/// Only the form that AFFLIB writes names a page: `page007` and `page+7` are other segments.
+pub(crate) fn page_number(name: &str) -> Option<u64> {
+    let digits = name
+        .strip_prefix("page")
+        .or_else(|| name.strip_prefix("seg"))?;
+    let number = digits.parse::<u64>().ok()?;
+    (number.to_string() == digits).then_some(number)
+}
+
+/// Returns the length of the data in an encrypted segment of `len` bytes.
+///
+/// AFFLIB pads the data to whole blocks, and then appends as many bytes as the last block had
+/// before the padding.
+pub(crate) fn decrypted_len(len: usize) -> io::Result<usize> {
+    if len.is_multiple_of(16) {
+        return Ok(len);
+    }
+    len.checked_sub(16)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "encrypted segment too small"))
+}
 
 /// The cause of a failed read of a page that is stored encrypted and was not decrypted.
 ///
@@ -113,23 +138,31 @@ pub(crate) fn copy_page_bytes(page: &[u8], within: usize, buf: &mut [u8]) {
     buf[take..].fill(0);
 }
 
-/// Decodes a compressed page segment (`flags` has `AF_PAGE_COMPRESSED` set).
+/// Decodes the data of a page segment, whose `arg` is `flags`.
 ///
-/// Returns the bytes the page holds, at most `page_size`. The buffer is sized by what the stored
-/// bytes can decode to, never by `page_size` alone.
-pub(crate) fn decode_compressed_page(
+/// Returns the bytes the page holds, at most `page_size`. They are borrowed when that took no work.
+/// A buffer is sized by what the data can decode to, never by `page_size` alone.
+pub(crate) fn decode_page(
     flags: u32,
-    stored: &[u8],
+    data: Cow<'_, [u8]>,
     page_size: usize,
-) -> io::Result<Vec<u8>> {
-    match flags & format::AF_PAGE_COMP_ALG_MASK {
-        // The page is all zeros.
-        format::AF_PAGE_COMP_ALG_ZERO => Ok(Vec::new()),
+) -> io::Result<Cow<'_, [u8]>> {
+    let Some(compression) = compression(flags) else {
+        return Ok(match data {
+            Cow::Borrowed(data) => Cow::Borrowed(&data[..data.len().min(page_size)]),
+            Cow::Owned(mut data) => {
+                data.truncate(page_size);
+                Cow::Owned(data)
+            }
+        });
+    };
+    match compression {
+        format::AF_PAGE_COMP_ALG_ZERO => zero_page_len(&data).map(|_| Cow::Borrowed(&[][..])),
         format::AF_PAGE_COMP_ALG_ZLIB => {
             // A page normally decodes to exactly `page_size`: reserve that, as far as the stored
             // bytes can account for it, so the buffer neither grows in steps nor ends up with
             // spare capacity.
-            let reserve = stored
+            let reserve = data
                 .len()
                 .saturating_mul(MAX_DEFLATE_EXPANSION)
                 .min(page_size);
@@ -140,20 +173,19 @@ pub(crate) fn decode_compressed_page(
                     "AFF page is too large to decode",
                 )
             })?;
-            ZlibDecoder::new(stored)
+            ZlibDecoder::new(&*data)
                 .take(page_size as u64)
                 .read_to_end(&mut out)?;
-            Ok(out)
+            Ok(Cow::Owned(out))
         }
         format::AF_PAGE_COMP_ALG_LZMA => {
             #[cfg(feature = "lzma")]
             {
-                let mut input = io::Cursor::new(stored);
                 let mut output = CappedWriter::new(page_size);
-                lzma_rs::lzma_decompress(&mut input, &mut output).map_err(|e| {
+                lzma_rs::lzma_decompress(&mut &*data, &mut output).map_err(|e| {
                     io::Error::new(io::ErrorKind::InvalidData, format!("LZMA: {e}"))
                 })?;
-                Ok(output.buf)
+                Ok(Cow::Owned(output.buf))
             }
             #[cfg(not(feature = "lzma"))]
             {
@@ -170,20 +202,36 @@ pub(crate) fn decode_compressed_page(
     }
 }
 
-/// Returns how many bytes a ZLIB or LZMA page segment decodes to (at most `page_size`), without
-/// keeping the decoded bytes.
-pub(crate) fn decoded_len_of_compressed_page(
-    flags: u32,
-    stored: &[u8],
-    page_size: usize,
-) -> io::Result<u64> {
-    match flags & format::AF_PAGE_COMP_ALG_MASK {
-        format::AF_PAGE_COMP_ALG_ZLIB => io::copy(
-            &mut ZlibDecoder::new(stored).take(page_size as u64),
-            &mut io::sink(),
-        ),
-        _ => decode_compressed_page(flags, stored, page_size).map(|page| page.len() as u64),
+/// Returns the length of the page in a page segment, at most `page_size`.
+///
+/// Unlike [`decode_page`] this knows how many zeros a ZERO page stands for, and does not keep the
+/// bytes of a ZLIB page.
+pub(crate) fn decoded_len(flags: u32, data: &[u8], page_size: usize) -> io::Result<u64> {
+    match compression(flags) {
+        Some(format::AF_PAGE_COMP_ALG_ZERO) => {
+            Ok(u64::from(zero_page_len(data)?).min(page_size as u64))
+        }
+        Some(format::AF_PAGE_COMP_ALG_ZLIB) => {
+            let mut page = ZlibDecoder::new(data).take(page_size as u64);
+            io::copy(&mut page, &mut io::sink())
+        }
+        _ => decode_page(flags, Cow::Borrowed(data), page_size).map(|page| page.len() as u64),
     }
+}
+
+/// The compression of a page segment whose `arg` is `flags`, if its data is compressed.
+pub(crate) fn compression(flags: u32) -> Option<u32> {
+    (flags & format::AF_PAGE_COMPRESSED != 0).then_some(flags & format::AF_PAGE_COMP_ALG_MASK)
+}
+
+/// The number of zeros that the data of a ZERO page stands for.
+fn zero_page_len(data: &[u8]) -> io::Result<u32> {
+    data.try_into().map(u32::from_be_bytes).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "AFF ZERO-compressed page must have 4 bytes of data",
+        )
+    })
 }
 
 /// A growing buffer that refuses to hold more than `cap` bytes.
@@ -266,15 +314,18 @@ mod tests {
         enc.write_all(&vec![7u8; page_size]).unwrap();
         let stored = enc.finish().unwrap();
 
-        let page =
-            decode_compressed_page(format::AF_PAGE_COMP_ALG_ZLIB, &stored, page_size).unwrap();
+        let decode = |page_size| {
+            let flags = format::AF_PAGE_COMPRESSED | format::AF_PAGE_COMP_ALG_ZLIB;
+            decode_page(flags, Cow::Borrowed(&stored), page_size)
+                .unwrap()
+                .into_owned()
+        };
+        let page = decode(page_size);
         assert_eq!(page.len(), page_size);
         assert!(page.iter().all(|&b| b == 7));
         assert_eq!(page.capacity(), page_size);
 
         // A huge declared page size does not size the buffer.
-        let page =
-            decode_compressed_page(format::AF_PAGE_COMP_ALG_ZLIB, &stored, usize::MAX).unwrap();
-        assert_eq!(page.len(), page_size);
+        assert_eq!(decode(usize::MAX).len(), page_size);
     }
 }

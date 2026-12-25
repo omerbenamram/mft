@@ -1,14 +1,26 @@
-use crate::Result;
-use crate::backends::backend::Backend;
-use crate::backends::{ContainerKind, Segment};
+use crate::backends::aff1::Aff1File;
+use crate::backends::page::page_number;
+use crate::backends::reader::{PageReader, page_size};
+use crate::backends::segments::{Segment, Segments};
+use crate::backends::{afd, afm};
+use crate::{Error, Result};
 use forensic_image::ReadAt;
-use std::io::Read as _;
+use std::fs::File;
+use std::io::{self, Read as _};
+use std::num::NonZeroUsize;
 use std::path::Path;
 use std::sync::Arc;
 
-use crate::backends::afd::AfdImage;
-use crate::backends::aff1::Aff1Image;
-use crate::backends::afm::AfmImage;
+/// The kind of container that an [`AffImage`] was opened from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContainerKind {
+    /// AFF1 single-file (`.aff`).
+    Aff1,
+    /// AFM metadata file (`.afm`) + split-raw payload.
+    Afm,
+    /// AFD directory container.
+    Afd,
+}
 
 /// Open options for AFF containers.
 ///
@@ -22,7 +34,8 @@ pub struct AffOpenOptions {
     /// `affkey_evp%d` segments. The file can hold certificates and other text too.
     pub unseal_keyfile: Option<std::path::PathBuf>,
 
-    /// If true, enable auto-decryption of `/aes256` segments (when a key is available).
+    /// If true, enable auto-decryption of `/aes256` segments (when a key is available). The size of
+    /// the image is decrypted in any case.
     pub auto_decrypt: bool,
 
     /// Number of decompressed pages to cache in memory for page-based containers (AFF1/AFD).
@@ -76,10 +89,14 @@ impl Default for AffOpenOptions {
 
 /// A read-only random-access view over an AFF-like container.
 ///
-/// The concrete backend is selected automatically on open.
+/// The kind of container is found automatically on open.
 #[derive(Clone)]
 pub struct AffImage {
-    inner: Arc<dyn Backend>,
+    kind: ContainerKind,
+    page_size: usize,
+    segments: Arc<Segments>,
+    /// The content of the disk: the page segments, or the raw files of an AFM container.
+    content: Arc<dyn ReadAt>,
 }
 
 impl std::fmt::Debug for AffImage {
@@ -111,6 +128,9 @@ impl AffImage {
 
     /// Opens an AFF-like container from a path using [`AffOpenOptions`].
     ///
+    /// An encrypted image also opens without its key when its size can be told without it. That is
+    /// not so for an image that AFFLIB encrypted with its default settings.
+    ///
     /// ## Example
     ///
     /// ```no_run
@@ -123,61 +143,30 @@ impl AffImage {
     /// ```
     pub fn open_with(path: impl AsRef<Path>, opts: &AffOpenOptions) -> Result<Self> {
         let path = path.as_ref();
-
-        let data: Arc<dyn Backend> = if path.is_dir() {
-            Arc::new(AfdImage::open_with(path, opts.page_cache_pages)?)
+        let (kind, files) = if path.is_dir() {
+            (ContainerKind::Afd, afd::open_files(path)?)
         } else {
-            // Prefer content sniffing when possible.
-            let mut header = [0u8; 8];
-            let mut f = std::fs::File::open(path)?;
-            let n = f.read(&mut header)?;
-            drop(f);
-
-            if n == header.len() && header == *crate::format::AFF1_HEADER {
-                // `.afm` is also an AFF1 container, but AFM has additional split-raw semantics.
-                // Use extension as a disambiguator if present.
-                match path
-                    .extension()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or_default()
-                {
-                    "afm" | "AFM" => Arc::new(AfmImage::open_with(path, opts.page_cache_pages)?),
-                    _ => Arc::new(Aff1Image::open_with(path, opts.page_cache_pages)?),
-                }
-            } else {
-                match path
-                    .extension()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or_default()
-                {
-                    "afm" | "AFM" => Arc::new(AfmImage::open_with(path, opts.page_cache_pages)?),
-                    "aff" | "AFF" => Arc::new(Aff1Image::open_with(path, opts.page_cache_pages)?),
-                    other => {
-                        return Err(crate::Error::Unsupported {
-                            what: format!("unknown AFF container extension: {other}"),
-                        });
-                    }
-                }
-            }
+            (file_kind(path)?, vec![Aff1File::open(path)?])
         };
+        // The key comes first: AFFLIB encrypts what the size of the image is read from too.
+        let segments = Arc::new(Segments::new(files, opts)?);
+        let page_size = page_size(&segments)?;
+        let cache_pages =
+            NonZeroUsize::new(opts.page_cache_pages).ok_or_else(|| Error::InvalidData {
+                message: "page_cache_pages cannot be 0".to_string(),
+            })?;
 
-        // Wrap with crypto layer if enabled (feature-gated).
-        #[cfg(feature = "crypto")]
-        {
-            let data = crate::crypto::wrap_backend(data, opts)?;
-            Ok(Self { inner: data })
-        }
-        #[cfg(not(feature = "crypto"))]
-        {
-            if opts.passphrase.is_some() || opts.unseal_keyfile.is_some() {
-                return Err(crate::Error::Unsupported {
-                    what: "a passphrase or an unseal key file needs the `crypto` feature, \
-                           which this build of `aff` does not have"
-                        .to_string(),
-                });
-            }
-            Ok(Self { inner: data })
-        }
+        let content: Arc<dyn ReadAt> = if kind == ContainerKind::Afm {
+            Arc::new(afm::open_raw(path, &segments.files)?)
+        } else {
+            Arc::new(PageReader::new(segments.clone(), page_size, cache_pages)?)
+        };
+        Ok(Self {
+            kind,
+            page_size,
+            segments,
+            content,
+        })
     }
 
     /// Returns the container kind backing this image.
@@ -192,7 +181,7 @@ impl AffImage {
     /// # Ok::<(), aff::Error>(())
     /// ```
     pub fn kind(&self) -> ContainerKind {
-        self.inner.kind()
+        self.kind
     }
 
     /// Returns the natural page size for this container, if applicable.
@@ -207,7 +196,7 @@ impl AffImage {
     /// # Ok::<(), aff::Error>(())
     /// ```
     pub fn page_size(&self) -> usize {
-        self.inner.page_size()
+        self.page_size
     }
 
     /// Returns `true` if a segment exists.
@@ -223,8 +212,8 @@ impl AffImage {
     /// }
     /// # Ok::<(), aff::Error>(())
     /// ```
-    pub fn has_segment(&self, name: &str) -> std::io::Result<bool> {
-        self.inner.has_segment(name)
+    pub fn has_segment(&self, name: &str) -> io::Result<bool> {
+        Ok(self.raw_page_number(name).is_some() || self.segments.contains(name))
     }
 
     /// Lists segment names present in this container.
@@ -243,7 +232,7 @@ impl AffImage {
     /// # Ok::<(), aff::Error>(())
     /// ```
     pub fn segment_names(&self) -> Vec<String> {
-        self.inner.segment_names()
+        self.segments.names()
     }
 
     /// Reads a segment by name.
@@ -262,17 +251,60 @@ impl AffImage {
     /// }
     /// # Ok::<(), aff::Error>(())
     /// ```
-    pub fn read_segment(&self, name: &str) -> std::io::Result<Option<Segment>> {
-        self.inner.read_segment(name)
+    pub fn read_segment(&self, name: &str) -> io::Result<Option<Segment>> {
+        let Some(number) = self.raw_page_number(name) else {
+            return self.segments.read(name);
+        };
+        // The page up to the end of the image, which is nothing for a page past it.
+        let page_size = self.page_size as u64;
+        let start = number.saturating_mul(page_size).min(self.len());
+        let mut data = vec![0; (self.len() - start).min(page_size) as usize];
+        self.content.read_exact_at(start, &mut data)?;
+        Ok(Some(Segment {
+            name: name.to_string(),
+            arg: 0,
+            data,
+        }))
+    }
+
+    /// The page that the segment name `page<N>` stands for in an AFM container, whose raw files
+    /// hold every page.
+    fn raw_page_number(&self, name: &str) -> Option<u64> {
+        if self.kind != ContainerKind::Afm || !name.starts_with("page") {
+            return None;
+        }
+        page_number(name)
     }
 }
 
 impl ReadAt for AffImage {
     fn len(&self) -> u64 {
-        self.inner.len()
+        self.content.len()
     }
 
-    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
-        self.inner.read_exact_at(offset, buf)
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        self.content.read_exact_at(offset, buf)
+    }
+}
+
+/// Tells the kind of a container that is a file: by its extension, or else by its AFF1 header.
+///
+/// An `.afm` file has that header too, so only the extension tells that its pages are elsewhere.
+fn file_kind(path: &Path) -> Result<ContainerKind> {
+    let extension = path.extension().and_then(|s| s.to_str());
+    match extension.unwrap_or_default() {
+        "afm" | "AFM" => Ok(ContainerKind::Afm),
+        "aff" | "AFF" => Ok(ContainerKind::Aff1),
+        other => {
+            let mut head = Vec::new();
+            let header_len = crate::format::AFF1_HEADER.len() as u64;
+            File::open(path)?.take(header_len).read_to_end(&mut head)?;
+            if !crate::probe(&head) {
+                return Err(Error::Unsupported {
+                    what: format!("unknown AFF container extension: {other}"),
+                });
+            }
+            Ok(ContainerKind::Aff1)
+        }
     }
 }
