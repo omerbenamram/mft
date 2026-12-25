@@ -6,6 +6,9 @@
 # profile.
 set -euo pipefail
 
+# The shell of the caller must not change what is built. build_pgo.sh sets RUSTFLAGS itself.
+unset MACOSX_DEPLOYMENT_TARGET
+
 # release.yml builds the other binaries with `stable` too: change the two together.
 export RUSTUP_TOOLCHAIN=${RUSTUP_TOOLCHAIN:-stable}
 
