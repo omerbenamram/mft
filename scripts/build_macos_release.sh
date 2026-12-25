@@ -7,8 +7,10 @@
 # profile.
 set -euo pipefail
 
-# The shell of the caller must not change what is built. build_pgo.sh sets RUSTFLAGS itself.
+# The shell of the caller must not change what is built. An empty RUSTFLAGS also makes cargo
+# pass over the flags of its config files. build_pgo.sh sets its own for mft_dump.
 unset MACOSX_DEPLOYMENT_TARGET
+export RUSTFLAGS=
 
 # A folder of its own for the profile, so that two builds at once on one Mac do not share one.
 PGO_DATA_DIR=$(mktemp -d)
