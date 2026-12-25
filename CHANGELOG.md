@@ -8,199 +8,67 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.12.0] - 2026-12-25
 
-`mft_dump` reads more of a damaged or reused `$MFT`. `--slack-names` lists the names of deleted,
-renamed and moved files that are left in the slack of the records. An `$MFT` whose start was wiped
-is read when an intact record is in its first 4 MiB.
+`mft_dump` reads more of an `$MFT`. Its new option `--slack-names` lists the file names that are left in the slack of the records: names of deleted, renamed and moved files, and old copies of names that still exist. An `$MFT` whose start is wiped or damaged is read when an intact record is in its first 4 MiB.
 
-`mft_dump` no longer empties its own input, and a dump whose last write fails exits with 1.
+`evtx-recover` is a new tool, and the release has its binaries beside the `mft_dump` ones. It recovers Windows event logs from a disk image: allocated logs, deleted ones, and what is left of logs anywhere else in the image.
 
-Each release now has the binaries of `evtx-recover` too. The tool recovers Windows event logs from
-a disk image: allocated logs, deleted ones, and what is left of them in free space.
+`mft_dump -f` refuses to overwrite a file that the same run reads. It emptied its input when `-f` named it and the overwrite was confirmed. A dump whose last write fails now exits with 1. It exited with 0.
 
-Three changes can break a script. The files that `mft_dump -e` exports have other names. A second
-export into the same directory exits with 1, where it wrote second copies. `mft_dump -f` refuses a
-symbolic link to a file that does not exist. In the library, only the feature `simplelog` is gone,
-which `mft_dump` used for its log.
+Three changes to `mft_dump` can break a script. `mft_dump -e` gives the files that it exports new names, with the numbers of the record in place of random digits. A second export into the same directory now fails with exit status 1. It used to write a second copy of each file. `mft_dump -f` refuses an output path that is a symbolic link to a file that does not exist. The library has one breaking change: six Cargo features that were named after dependencies of `mft_dump`, such as `clap`, are gone.
 
-The entries about `ntfs-info`, `ntfs-mount`, the `aff` tools, `ewfinfo` and the NTFS explorer are
-about programs that you build from the repository. The release has no binaries of them.
+The release has binaries of `mft_dump` and `evtx-recover`, and crates.io has the `mft` crate. The last heading lists the changes to the other tools and crates of the repository.
 
 ### Added
-- The workspace's `ntfs` tools (`ntfs-info`, `ntfs-mount`) and the NTFS explorer GUI open VMware VMDK disks (flat, sparse, `streamOptimized` and snapshots) and Hyper-V VHDX and VHD disks (fixed, dynamic and differencing, with a VHDX log replayed in memory), read by the new `vmdk` and `vhdx` crates. `Image::open` moved to the new `disk-image` crate, which `ntfs::image` re-exports.
-- Each release has `evtx-recover` binaries beside the `mft_dump` ones. The tool has the version of
-  the release.
-- `evtx-recover disk.E01 -o recovered` reads allocated and deleted event logs from NTFS
-  and carves the whole image, including compressed and fragmented chunks, isolated records
-  and templates. It accepts raw, E01, AFF, VMDK, VHD and VHDX images. Use `--no-carve`
-  for files only or `--no-recover-records` to skip chunk slack in both paths.
-- `recover-report.json` and `--json` give the same result. `recover` lists the volumes,
-  files, MFT records and carve results. `rebuild.logs` lists completed files, missing IDs,
-  chosen sources and records found by both methods. Recovery exits with 3 after partial
-  success and 1 on failure. A stopped rebuild keeps its partial report.
-- Recovery bounds file reads to the volume, partition and image. It gives allocated files
-  priority over deleted ones, checks deleted runs against the allocation bitmap and counts
-  fragments in file order even when a stream cannot open. An incomplete map leaves carved
-  location counts unknown. A damaged GPT with no backup or usable MBR, an invalid
-  boot indicator on a populated entry in a recognized partition table, or an MFT
-  record marked `BAAD` makes recovery incomplete. The report puts `reason` and `fault`
-  directly on the affected entries.
-  Output replacement requires `--overwrite` and protects the image and its hard links.
-- `forensic-image` adds `ReadAtCursor` for `Read + Seek` access and implements `ReadAt`
-  for `Arc<T>`. The `ntfs` crate adds `FileSystem::open_data_stream_from_records` to open a
-  deleted stream from known extents. Unmapped clusters read as zeros and are counted in
-  `RecordsStream::missing_clusters`. `end_vcn` marks the end of the last known extent.
-- `mft_dump --slack-names` writes the file names left in the slack of the records of an `$MFT`, with
-  their parent, sizes and timestamps, as CSV, JSON or JSONL: names of deleted, renamed and moved files,
-  from index entries and `$FILE_NAME` attributes that a record held before. A row has the record that
-  holds the name, and the same columns for the name as an `$I30` row. `ParentEntryId` is 0 when the
-  end marker of the attributes was written over the parent. A record whose slack cannot be told from
-  its attributes in use, and a `BAAD` record, are reported on stderr and skipped. The Narcos `$MFT` gives 12,893 names from
-  6,937 of its 127,480 records, and 1,569 of them are in no `$FILE_NAME` attribute of that `$MFT`. In
-  the library, `MftEntry::slack_file_names` gives the names of a record or a `SlackError`, and
-  `FlatSlackFileName` is the CSV row. Yamato Security added such a scan to their fork of this crate
-  first, and the checks of the record's sizes come from there.
+- `mft_dump --slack-names` writes the file names left in the slack of the records of an `$MFT`, with their parent, sizes and timestamps, as CSV, JSON or JSONL: names of deleted, renamed and moved files, from index entries and `$FILE_NAME` attributes that a record held before. A row has the record that holds the name, and the same columns for the name as an `$I30` row. `ParentEntryId` is 0 when the end marker of the attributes was written over the parent. A record whose slack cannot be told from its attributes in use, and a `BAAD` record, are reported on stderr and skipped. The Narcos `$MFT` gives 12,893 names from 6,937 of its 127,480 records, and 1,569 of them are in no `$FILE_NAME` attribute of that `$MFT`. In the library, `MftEntry::slack_file_names` gives the names of a record or a `SlackError`, and `FlatSlackFileName` is the CSV row. Yamato Security added such a scan to their fork of this crate first, and the checks of the record's sizes come from there.
+- `evtx-recover` is a new tool that recovers Windows event logs (EVTX) from a disk image. Each release has its binaries beside the `mft_dump` ones, and it has the version of the release.
+- `evtx-recover disk.E01 -o recovered` reads allocated and deleted event logs from NTFS and carves the whole image, including compressed and fragmented chunks, isolated records and templates. It accepts raw, E01, AFF, VMDK, VHD and VHDX images. Use `--no-carve` for files only or `--no-recover-records` to skip chunk slack in both paths.
+- `evtx-recover` writes `recover-report.json` to the output directory, and `--json` prints the same report. `recover` lists the volumes, files, MFT records and carve results. `rebuild.logs` lists completed files, missing IDs, chosen sources and records found by both methods. Recovery exits with 3 after partial success and 1 on failure. A stopped rebuild keeps its partial report.
+- `evtx-recover` bounds file reads to the volume, partition and image. It gives allocated files priority over deleted ones, checks deleted runs against the allocation bitmap and counts fragments in file order even when a stream cannot open. An incomplete map leaves carved location counts unknown. A damaged GPT with no backup or usable MBR, an invalid boot indicator on a populated entry in a recognized partition table, or an MFT record marked `BAAD` makes recovery incomplete. If the later extents of a fragmented `$MFT` cannot be opened, recovery scans the runs in record 0 and reports unscanned records. When a batch of records fails to read, recovery reads the records of that batch one by one. The report puts `reason` and `fault` directly on the affected entries. Output replacement requires `--overwrite` and protects the image and its hard links.
 
 ### Changed
-- The `mft` library no longer depends on `itertools`, `rand`, `serde_json` and `csv`, and `mft_dump`
-  no longer on `simplelog`, which brought the `time` crate. A clean build on Linux compiles 61
-  crates in place of 82 with the default features, and 22 in place of 38 with
-  `default-features = false`.
-  In the `mft_dump` logs, debug and trace lines (`-vv`, `-vvv`) no longer show the thread's number,
-  which was always `(1)`. `evtx-recover -v` no longer colors the log level.
-- The tools of the workspace's `ewf` crate (`ewfinfo`) and `aff` crate (`aff-cat`, `aff-info`,
-  `aff-verify`) are behind a new default feature of each, `cli`. `disk-image` turns both off, so a
-  build of `ntfs` or `evtx-recover` alone no longer compiles their command-line crates. A build of
-  the whole workspace still compiles them.
-- The `ewf` crate decodes E01, S01 and Ex01 chunks in parallel for long reads and
-  `EwfReader::verify`. Callers share a limited number of helper threads. Each caller can
-  also decode on its own. The reader shares decoded bytes with its cache and starts
-  decompressing with at most 32 KiB per chunk.
-- `Image::open` in the workspace's `ntfs` crate chooses the format by the file's content, and by the extension only when no signature matches. An EWF or AFF image under another name, or a fixed VHD named `.img`, used to be read as raw bytes (the VHD with its 512-byte footer at the end); it is now read as its format.
-- The `ntfs` and `aff` crates do their cryptography in Rust. They no longer compile OpenSSL from its
-  C sources, which took most of the time of a clean build. `EfsRsaKeyBag` in the `ntfs` crate gives
-  keys of the `rsa` crate in place of `openssl` ones.
-  With this and the `cli` features above, the dependency tree of `ntfs` goes from 173 crates to 99,
-  and a clean debug build of the crate on a 4-core Linux machine from about 110 seconds to about 25.
-- `ntfs-info` and `ntfs-mount` refuse a `--pfx` file that uses scrypt, which OpenSSL read, and
-  iteration counts over 10,000,000. The error names the reason.
-- A build of the `aff` crate without its `crypto` feature has no `Verifier` and no `aff-verify`, which
-  could only say `CryptoDisabled` for each segment there.
-- `aff-cat`, `aff-info` and `aff-verify` refuse an encrypted `--unseal-keyfile` with an error in place
-  of asking for its passphrase on the terminal.
-- `build_pgo.sh` keeps its profile in `target/<target>/pgo-data`, where it used `/tmp/mft-pgo-data`,
-  so two checkouts on one machine no longer share it. It no longer reads `PGO_DATA_DIR`, and it
-  uses the `llvm-profdata` of rustup's `llvm-tools` component when that is installed.
-- **Breaking:** `mft_dump -e` gives an exported stream the same file name on every run:
-  `{path}__{entry}-{sequence}_{stream_number}_{stream_name}.dontrun`, with the entry and sequence
-  numbers of the file's record in decimal. The name was
-  `{path}__{random}_{stream_number}_{stream_name}.dontrun`, with 12 random hex digits, so a script that
-  reads the names must change. Two exports can now be compared with `diff -r`, and a name says
-  which record the stream came from. The idea is from Yamato Security's fork of this crate, which
-  has used this form since October 2026.
-  A second run into the same directory reports each stream that is already there and exits with 1,
-  where it wrote a second copy: give each run a directory of its own. A record that `--ranges` names
-  twice is exported once.
+- **Breaking:** The `mft` crate no longer has the features `anyhow`, `clap`, `dialoguer`, `indoc`, `simplelog` and `sonic-rs`. Cargo made each one from an optional dependency of `mft_dump`. Turning one on only compiled that crate: the library does not use it, and the tool needs `mft_dump`. Remove the name from a `features` list or a `--features` flag that has it. The features that remain are `default` and `mft_dump`, so a dependency of the tool can now change without such a break.
+- **Breaking:** `mft_dump -e` gives an exported stream the same file name on every run: `{path}__{entry}-{sequence}_{stream_number}_{stream_name}.dontrun`, with the entry and sequence numbers of the file's record in decimal. The name was `{path}__{random}_{stream_number}_{stream_name}.dontrun`, with 12 random hex digits, so a script that reads the names must change. Two exports can now be compared with `diff -r`, and a name says which record the stream came from. The idea is from Yamato Security's fork of this crate, which has used this form since October 2026. A second run into the same directory reports each stream that is already there and exits with 1, where it wrote a second copy: give each run a directory of its own. A record that `--ranges` names twice is exported once.
+- **Breaking:** `mft_dump -f` no longer writes through a symbolic link to a file that does not exist: the run fails. Give `-f` the path that the link leads to. This follows from the fix below, in which `-f` refuses to overwrite a file that it reads.
+- The `mft` library no longer depends on `itertools`, `rand`, `serde_json` and `csv`, and `mft_dump` no longer on `simplelog`, which brought the `time` crate. A clean build on Linux compiles 61 crates in place of 82 with the default features, and 22 in place of 38 with `default-features = false`. In the `mft_dump` logs, debug and trace lines (`-vv`, `-vvv`) no longer show the thread's number, which was always `(1)`.
 
 ### Fixed
-- `ntfs-info` and `ntfs-mount` use every RSA key of a `--pfx` file, each with its own certificate.
-  They used only the first key. For each key or certificate that they cannot use, they print a
-  warning that says why, and `EfsRsaKeyBag::skipped` lists the reasons.
-- `aff-cat`, `aff-info` and `aff-verify` open an image that is sealed for several recipients with the
-  key of any of them, also when the keys differ in size, and accept an `--unseal-keyfile` of more
-  than 2048 bits, which made them panic.
-- An encrypted AFF image that is opened without its passphrase or key no longer reads as zeros:
-  a read of an encrypted page is an error that says why. `aff-cat` printed the zeros and exited
-  with 0. `aff-verify` reports a signature that it cannot check without the key as
-  `NotDecrypted`, where it said `MissingCertificate`, `MissingSegment` or `Bad`. A build of the
-  `aff` crate without its `crypto` feature read the encrypted bytes as content and ignored a
-  passphrase or a key file. It now refuses both.
-- `aff-cat`, `aff-info` and `aff-verify` open an AFF image that AFFLIB encrypted with its default
-  settings, which also compress the pages. They refused it, even with the right passphrase or key:
-  "cannot infer imagesize from encrypted+compressed last page". Without the passphrase or key such
-  an image still does not open, and the error now says that the page is encrypted.
-- The `aff` crate reads the pages of an image in one way, with and without its `crypto` feature. When
-  a file has both `page0` and `seg0`, the old name of the same segment, `page0` is read. Names such as
-  `page007` are not pages. The pages of an AFM image come from its raw files only, not from a page
-  segment in the `.afm` file. A page of zeros whose segment is damaged is an error, and the last page
-  adds at most one page to the size of an image that does not store its size. When a file stores
-  `pagesize` or `imagesize` both plain and encrypted, an image that decrypts uses the encrypted one
-  and any other image the plain one, as it does for every segment.
-- `aff-verify` and `AffImage::read_segment` decrypt segments whose names are longer than 15 bytes
-  correctly. The 16th byte of such a segment was wrong: `acquisition_date` and
-  `acquisition_commandline` had one wrong character, and `aff-verify` said `Bad` for their
-  signatures.
-- `aff-verify` fails when a page of a signed AFF image has no signature, as AFFLIB's `affverify` does.
-  It checked only the signatures that were there, so an image passed after someone changed a page
-  and removed its signature. It also fails when `pagesize`, `segsize` or `imagesize` has no
-  signature, which `affverify` accepts: a changed size changes the content too. It lists every other
-  segment without a signature, and accepts them. `SignatureStatus::fails` gives users of the `aff`
-  crate the same verdict.
-- `aff-verify` no longer says `Bad` for signatures that AFFLIB gets wrong itself, those of the encrypted
-  form of a segment (`cert-sha256/aes256`). `affverify` does not check them either.
-- `aff-verify` no longer holds a whole page in memory to check its signature. The page size is a field
-  of the file, so a file of 2 KB could take 4 GiB. A page-style signature (mode 1) now covers the
-  bytes that the page segment holds, as in AFFLIB. It covered the page up to the page size or the
-  end of the image, so a page that stores fewer bytes was `Bad` where AFFLIB's `affverify` accepts
-  it, and each signature of a crafted image could cost 4 GiB of hashing. The signature of a page
-  that the image does not store is `MissingSegment`, where it was `Bad` after a check against
-  zeros. A mode 1 signature of a segment that is not a page is checked like any other, where it
-  stopped the tool.
-- `aff-verify` checks every copy of a segment in a signed AFD image, which is a directory of AFF files.
-  It checked only the copy of the first file, while the size of the image is the largest size that any
-  of its files gives: a file with a larger size could be added to the directory, and the image still
-  passed. A copy that is stored encrypted, in an image that is opened without its key, makes the
-  segment `NotDecrypted` also when another file has a good copy. It also no longer says `Bad` for
-  `aff_file_type` in an AFD that AFFLIB signed, where the files differ in that segment and the signed
-  copy can be in any of them.
-- `aff-verify` reports a page or another segment that was deleted from a signed AFF image together with
-  its signature. The image passed, and the page read as zeros; AFFLIB's `affverify` still accepts it.
-  `affsign` also stores a signed list of all segments and their hashes, the bill of materials
-  (`affbom0`). `aff-verify` now checks the signature of the list, and the image against the list: a
-  deleted page is `MissingSegment page1 listed in affbom0`. A list by someone else, which `affcopy -k`
-  adds to a copy, is `OtherSigner` and does not fail the image. One thing the list cannot show is an
-  image that was put back to an earlier state that its signer signed: a segment that was added
-  later can be removed together with the later list.
-- `aff-verify` fails a signed AFF image that has no bill of materials by its own signer, as
-  `NoBillOfMaterials`, because nothing else shows whether segments were removed from it. AFFLIB's
-  `affverify` accepts such an image. `affsign` and `affcopy -k` always write the list.
-- `aff-verify` goes on when it cannot check a segment: a damaged page that does not decompress, a
-  segment that does not decrypt, or a bill of materials that is not in the form that AFFLIB writes
-  or whose certificate has no RSA key. It prints `Error(<the reason>)` for that segment, checks the
-  others, and fails the image. It stopped at a segment that does not decrypt, and at a damaged
-  page with a page-style signature (mode 1). `Verifier::verify_all` in the `aff` crate gives each
-  result as a `Verification`, which has the status or the error and names the list, and
-  `Verification::fails` is the verdict. It fails at once only when the certificate of the image
-  cannot be used.
-- `aff-verify` and `aff-info --segments` print the name of a segment with its control characters,
-  characters that are not ASCII, backslashes and quotes escaped. A name with a line break could add
-  a line that reads as the result of another segment.
-- `AffImage::read_segment` and `has_segment` find no page past the end of the raw files of an AFM image.
-  `read_segment` gave an empty one, and `has_segment` said that it exists.
-- EWF reads past `u64::MAX` return `UnexpectedEof`. EWF readers reject oversized stored
-  chunks before allocating buffers for them and avoid wrapping the limit for large sectors.
-- The `ntfs` crate reads fragmented `$MFT` data across extension records. If later
-  extents cannot be opened, recovery scans the runs in record 0 and reports unscanned
-  records. A failed batch read falls back to individual records in that range.
-- A data run whose offset leads before the first cluster of the volume makes the attribute an error, like
-  any other malformed run list. It wrapped to a cluster number near 2^64. The offset of the first run is
-  read as signed, as the Linux driver does: the bytes `11 01 ff` gave cluster 255, and mean
-  cluster -1. Yamato Security found this in their fork of this crate.
-- An `$MFT` whose start is wiped or damaged is read when an intact record is in its first 4 MiB. The search
-  for the record size stopped after 64 KiB, so nothing of such a file could be read. Yamato Security
-  widened this search in their fork of this crate.
-- `mft_dump -f` refuses to overwrite a file that it reads: the input or the `--mft` file, also under
-  another name (a hard link, a symbolic link or another spelling of the path). With
-  `--no-confirm-overwrite`, or after a "yes" to its question, it emptied that file and then failed.
-  Yamato Security's fork of this crate refuses to overwrite its input, which is what led us to this.
-  Where no file was at the `-f` path when the options were checked, the run only creates a new file.
-  So `-f new/../x.mft`, which leads to an existing file once the run has created `new`, is an error,
-  and so is a symbolic link to a file that does not exist.
-- `mft_dump -f` creates the output file, which empties an existing one, only when the input is open and
-  the options are checked. A bad `--ranges`, a missing input or an option that does not apply to the
-  input emptied an existing file before the error.
-- `mft_dump` exits with 1 and says "Failed to write the output" when the last write of an `$MFT` dump
-  fails, for example on a full disk or into a pipe whose reader has gone. It exited with 0, and up to
-  64 KiB of the output were missing without a word. An earlier write that failed was an error already.
+- `mft_dump -f` refuses to overwrite a file that it reads: the input or the `--mft` file, also under another name (a hard link, a symbolic link or another spelling of the path). With `--no-confirm-overwrite`, or after a "yes" to its question, it emptied that file and then failed. Yamato Security's fork of this crate refuses to overwrite its input, which is what led us to this. Where no file was at the `-f` path when the options were checked, the run only creates a new file. So `-f new/../x.mft`, which leads to an existing file once the run has created `new`, is an error, and so is a symbolic link to a file that does not exist.
+- `mft_dump -f` creates the output file, which empties an existing one, only when the input is open and the options are checked. A bad `--ranges`, a missing input or an option that does not apply to the input emptied an existing file before the error.
+- `mft_dump` exits with 1 and says "Failed to write the output" when the last write of an `$MFT` dump fails, for example on a full disk or into a pipe whose reader has gone. It exited with 0, and up to 64 KiB of the output were missing without a word. An earlier write that failed was an error already.
+- An `$MFT` whose start is wiped or damaged is read when an intact record is in its first 4 MiB. The search for the record size stopped after 64 KiB, so nothing of such a file could be read. Yamato Security widened this search in their fork of this crate.
+- A data run whose offset leads before the first cluster of the volume makes the attribute an error, like any other malformed run list. It wrapped to a cluster number near 2^64. The offset of the first run is read as signed, as the Linux driver does: the bytes `11 01 ff` gave cluster 255, and mean cluster -1. Yamato Security found this in their fork of this crate.
+
+### Other tools and crates of the repository
+
+The release has no binaries of these tools, and these crates are not on crates.io. To use one, build it from the repository. The crates named `ntfs`, `ewf`, `vmdk` and `vhdx` on crates.io are other projects.
+
+- The workspace's `ntfs` tools (`ntfs-info`, `ntfs-mount`) and the NTFS explorer GUI open VMware VMDK disks (flat, sparse, `streamOptimized` and snapshots) and Hyper-V VHDX and VHD disks (fixed, dynamic and differencing, with a VHDX log replayed in memory), read by the new `vmdk` and `vhdx` crates. `Image::open` moved to the new `disk-image` crate, which `ntfs::image` re-exports.
+- `forensic-image` adds `ReadAtCursor` for `Read + Seek` access and implements `ReadAt` for `Arc<T>`. The `ntfs` crate adds `FileSystem::open_data_stream_from_records` to open a deleted stream from known extents. Unmapped clusters read as zeros and are counted in `RecordsStream::missing_clusters`. `end_vcn` marks the end of the last known extent.
+- The tools of the workspace's `ewf` crate (`ewfinfo`) and `aff` crate (`aff-cat`, `aff-info`, `aff-verify`) are behind a new default feature of each, `cli`. `disk-image` turns both off, so a build of `ntfs` or of `evtx-recover` alone does not compile their command-line crates. A build of the whole workspace still compiles them.
+- The `ewf` crate decodes E01, S01 and Ex01 chunks in parallel for long reads and `EwfReader::verify`. Callers share a limited number of helper threads. Each caller can also decode on its own. The reader shares decoded bytes with its cache and starts decompressing with at most 32 KiB per chunk.
+- `Image::open` chooses the format by the file's content, and by the extension only when no signature matches. An EWF or AFF image under another name, or a fixed VHD named `.img`, used to be read as raw bytes (the VHD with its 512-byte footer at the end); it is now read as its format.
+- The `ntfs` and `aff` crates do their cryptography in Rust. They no longer compile OpenSSL from its C sources, which took most of the time of a clean build. `EfsRsaKeyBag` in the `ntfs` crate gives keys of the `rsa` crate in place of `openssl` ones. With this and the `cli` features above, the dependency tree of `ntfs` goes from 173 crates to 99, and a clean debug build of the crate on a 4-core Linux machine from about 110 seconds to about 25.
+- `ntfs-info` and `ntfs-mount` refuse a `--pfx` file that uses scrypt, which OpenSSL read, and iteration counts over 10,000,000. The error names the reason.
+- A build of the `aff` crate without its `crypto` feature has no `Verifier` and no `aff-verify`, which could only say `CryptoDisabled` for each segment there.
+- `aff-cat`, `aff-info` and `aff-verify` refuse an encrypted `--unseal-keyfile` with an error in place of asking for its passphrase on the terminal.
+- `build_pgo.sh` keeps its profile in `target/<target>/pgo-data`, where it used `/tmp/mft-pgo-data`, so two checkouts on one machine no longer share it. It no longer reads `PGO_DATA_DIR`, and it uses the `llvm-profdata` of rustup's `llvm-tools` component when that is installed.
+- `ntfs-info` and `ntfs-mount` use every RSA key of a `--pfx` file, each with its own certificate. They used only the first key. For each key or certificate that they cannot use, they print a warning that says why, and `EfsRsaKeyBag::skipped` lists the reasons.
+- `aff-cat`, `aff-info` and `aff-verify` open an image that is sealed for several recipients with the key of any of them, also when the keys differ in size, and accept an `--unseal-keyfile` of more than 2048 bits, which made them panic.
+- An encrypted AFF image that is opened without its passphrase or key no longer reads as zeros: a read of an encrypted page is an error that says why. `aff-cat` printed the zeros and exited with 0. `aff-verify` reports a signature that it cannot check without the key as `NotDecrypted`, where it said `MissingCertificate`, `MissingSegment` or `Bad`. A build of the `aff` crate without its `crypto` feature read the encrypted bytes as content and ignored a passphrase or a key file. It now refuses both.
+- `aff-cat`, `aff-info` and `aff-verify` open an AFF image that AFFLIB encrypted with its default settings, which also compress the pages. They refused it, even with the right passphrase or key: "cannot infer imagesize from encrypted+compressed last page". Without the passphrase or key such an image still does not open, and the error now says that the page is encrypted.
+- The `aff` crate reads the pages of an image in one way, with and without its `crypto` feature. When a file has both `page0` and `seg0`, the old name of the same segment, `page0` is read. Names such as `page007` are not pages. The pages of an AFM image come from its raw files only, not from a page segment in the `.afm` file. A page of zeros whose segment is damaged is an error, and the last page adds at most one page to the size of an image that does not store its size. When a file stores `pagesize` or `imagesize` both plain and encrypted, an image that decrypts uses the encrypted one and any other image the plain one, as it does for every segment.
+- `aff-verify` and `AffImage::read_segment` decrypt segments whose names are longer than 15 bytes correctly. The 16th byte of such a segment was wrong: `acquisition_date` and `acquisition_commandline` had one wrong character, and `aff-verify` said `Bad` for their signatures.
+- `aff-verify` fails when a page of a signed AFF image has no signature, as AFFLIB's `affverify` does. It checked only the signatures that were there, so an image passed after someone changed a page and removed its signature. It also fails when `pagesize`, `segsize` or `imagesize` has no signature, which `affverify` accepts: a changed size changes the content too. It lists every other segment without a signature, and accepts them. `SignatureStatus::fails` gives users of the `aff` crate the same verdict.
+- `aff-verify` no longer says `Bad` for signatures that AFFLIB gets wrong itself, those of the encrypted form of a segment (`cert-sha256/aes256`). `affverify` does not check them either.
+- `aff-verify` no longer holds a whole page in memory to check its signature. The page size is a field of the file, so a file of 2 KB could take 4 GiB. A page-style signature (mode 1) now covers the bytes that the page segment holds, as in AFFLIB. It covered the page up to the page size or the end of the image, so a page that stores fewer bytes was `Bad` where AFFLIB's `affverify` accepts it, and each signature of a crafted image could cost 4 GiB of hashing. The signature of a page that the image does not store is `MissingSegment`, where it was `Bad` after a check against zeros. A mode 1 signature of a segment that is not a page is checked like any other, where it stopped the tool.
+- `aff-verify` checks every copy of a segment in a signed AFD image, which is a directory of AFF files. It checked only the copy of the first file, while the size of the image is the largest size that any of its files gives: a file with a larger size could be added to the directory, and the image still passed. A copy that is stored encrypted, in an image that is opened without its key, makes the segment `NotDecrypted` also when another file has a good copy. It also no longer says `Bad` for `aff_file_type` in an AFD that AFFLIB signed, where the files differ in that segment and the signed copy can be in any of them.
+- `aff-verify` reports a page or another segment that was deleted from a signed AFF image together with its signature. The image passed, and the page read as zeros; AFFLIB's `affverify` still accepts it. `affsign` also stores a signed list of all segments and their hashes, the bill of materials (`affbom0`). `aff-verify` now checks the signature of the list, and the image against the list: a deleted page is `MissingSegment page1 listed in affbom0`. A list by someone else, which `affcopy -k` adds to a copy, is `OtherSigner` and does not fail the image. One thing the list cannot show is an image that was put back to an earlier state that its signer signed: a segment that was added later can be removed together with the later list.
+- `aff-verify` fails a signed AFF image that has no bill of materials by its own signer, as `NoBillOfMaterials`, because nothing else shows whether segments were removed from it. AFFLIB's `affverify` accepts such an image. `affsign` and `affcopy -k` always write the list.
+- `aff-verify` goes on when it cannot check a segment: a damaged page that does not decompress, a segment that does not decrypt, or a bill of materials that is not in the form that AFFLIB writes or whose certificate has no RSA key. It prints `Error(<the reason>)` for that segment, checks the others, and fails the image. It stopped at a segment that does not decrypt, and at a damaged page with a page-style signature (mode 1). `Verifier::verify_all` in the `aff` crate gives each result as a `Verification`, which has the status or the error and names the list, and `Verification::fails` is the verdict. It fails at once only when the certificate of the image cannot be used.
+- `aff-verify` and `aff-info --segments` print the name of a segment with its control characters, characters that are not ASCII, backslashes and quotes escaped. A name with a line break could add a line that reads as the result of another segment.
+- `AffImage::read_segment` and `has_segment` find no page past the end of the raw files of an AFM image. `read_segment` gave an empty one, and `has_segment` said that it exists.
+- EWF reads past `u64::MAX` return `UnexpectedEof`. EWF readers reject oversized stored chunks before allocating buffers for them.
+- The `ntfs` crate reads fragmented `$MFT` data across extension records.
 
 ## [0.11.0] - 2026-12-05
 
