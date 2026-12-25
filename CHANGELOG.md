@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - The workspace's `ntfs` tools (`ntfs-info`, `ntfs-mount`) and the NTFS explorer GUI open VMware VMDK disks (flat, sparse, `streamOptimized` and snapshots) and Hyper-V VHDX and VHD disks (fixed, dynamic and differencing, with a VHDX log replayed in memory), read by the new `vmdk` and `vhdx` crates. `Image::open` moved to the new `disk-image` crate, which `ntfs::image` re-exports.
+- Each release has `evtx-recover` binaries beside the `mft_dump` ones. The tool has the version of
+  the release.
 - `evtx-recover disk.E01 -o recovered` reads allocated and deleted event logs from NTFS
   and carves the whole image, including compressed and fragmented chunks, isolated records
   and templates. It accepts raw, E01, AFF, VMDK, VHD and VHDX images. Use `--no-carve`

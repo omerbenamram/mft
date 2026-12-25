@@ -28,7 +28,7 @@ The crate has no `unsafe` code and runs wherever Rust's standard library does. T
 
 ## Install
 
-- Download `mft_dump` for Windows, macOS or Linux (64-bit) from the [releases page](https://github.com/omerbenamram/mft/releases).
+- Download `mft_dump` for Windows, macOS or Linux (64-bit) from the [releases page](https://github.com/omerbenamram/mft/releases). It also has [`evtx-recover`](https://github.com/omerbenamram/mft/tree/master/crates/evtx-recover), which rebuilds Windows event logs from a disk image.
 - Or build it: `cargo install mft`.
 
 ## `mft_dump`

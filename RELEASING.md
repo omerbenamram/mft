@@ -1,6 +1,7 @@
 # Releasing
 
-`mft` is published to crates.io, with `mft_dump` binaries attached to a GitHub release.
+`mft` is published to crates.io, with `mft_dump` and `evtx-recover` binaries attached to a GitHub
+release. `evtx-recover` has the version of `mft` and is not published to crates.io.
 
 ## One-time setup
 
@@ -10,8 +11,8 @@
 
 1. Pick the version. While on 0.x, a breaking change or a new feature bumps the minor version
    and fixes alone bump the patch version. `cargo semver-checks check-release` flags API breaks.
-2. Open a `chore(release): X.Y.Z` PR that bumps `version` in `Cargo.toml` and the `mft`
-   requirement in `crates/ntfs/Cargo.toml` (`Cargo.lock` is not tracked), and adds a
+2. Open a `chore(release): X.Y.Z` PR that bumps `version` under `[workspace.package]` in
+   `Cargo.toml` (`Cargo.lock` is not tracked), and adds a
    `## [X.Y.Z] - YYYY-MM-DD` heading under `## [Unreleased]` in `CHANGELOG.md`, so that
    `## [Unreleased]` stays, empty, for the next pull request. The new section becomes the
    GitHub release's notes, followed by GitHub's list of merged PRs, and CI fails the PR
@@ -43,7 +44,7 @@ the version is on crates.io without its macOS binaries.
 ## When GitHub has no Mac
 
 GitHub sometimes has no Mac for a job. The job stays in the queue, and in the end GitHub cancels
-it, with no steps and no logs. The release goes out without that Mac's binary. A binary that is
+it, with no steps and no logs. The release goes out without that Mac's binaries. A file that is
 on the release is never replaced, so each of these steps adds only what is missing.
 
 1. If a macOS job is still in the queue an hour after everything else has finished, cancel the
