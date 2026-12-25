@@ -1,5 +1,4 @@
-use aff::format::decides_content;
-use aff::{AffOpenOptions, SignatureStatus, Verifier};
+use aff::{AffOpenOptions, Verifier};
 use clap::Parser;
 use std::path::PathBuf;
 
@@ -42,14 +41,7 @@ fn main() -> anyhow::Result<()> {
     for result in results {
         let (name, status) = result?;
         println!("{status:?}\t{name}");
-        bad |= match status {
-            SignatureStatus::Good | SignatureStatus::BillOfMaterials => false,
-            // Of the segments without a signature, AFFLIB's `affverify` rejects only the pages.
-            // The sizes count here too: a page size or an image size that someone changed, and
-            // whose signature they removed, changes the content and would show nowhere else.
-            SignatureStatus::MissingSignature => decides_content(&name),
-            _ => true,
-        };
+        bad |= status.fails(&name);
     }
 
     if bad {

@@ -147,6 +147,22 @@ fn a_raw_page_without_a_signature_is_reported() {
     );
 }
 
+/// `affverify` rejects an image for a page without a signature. The sizes decide the content too.
+#[test]
+fn a_missing_signature_fails_the_image_for_what_decides_its_content() {
+    let missing = SignatureStatus::MissingSignature;
+    for name in ["page0", "seg7", "pagesize", "segsize", "imagesize"] {
+        assert!(missing.fails(name), "{name}");
+    }
+    for name in ["md5", "page007", SIGN256_CERT] {
+        assert!(!missing.fails(name), "{name}");
+    }
+    assert!(!SignatureStatus::Good.fails("page0"));
+    assert!(!SignatureStatus::BillOfMaterials.fails("affbom0"));
+    assert!(SignatureStatus::Bad.fails("md5"));
+    assert!(SignatureStatus::NotDecrypted.fails("md5"));
+}
+
 #[test]
 fn an_image_that_is_not_signed_has_no_results() {
     let file = common::temp_file(&common::aff1(&[("page0", b"ABCDEFGH", 0)]));

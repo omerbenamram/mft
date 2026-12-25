@@ -87,15 +87,9 @@ pub fn page_number(name: &str) -> Option<u64> {
     let digits = name
         .strip_prefix("page")
         .or_else(|| name.strip_prefix("seg"))?;
-    let number = digits.parse::<u64>().ok()?;
-    (number.to_string() == digits).then_some(number)
-}
-
-/// Tells whether a segment decides which bytes the image reads: a page, the page size or the image
-/// size. A signed image protects its content only when each of these has a signature.
-pub fn decides_content(name: &str) -> bool {
-    page_number(name).is_some()
-        || [SEG_PAGESIZE, SEG_SEGSIZE_DEPRECATED, SEG_IMAGESIZE].contains(&name)
+    let canonical = digits == "0" || !digits.starts_with('0');
+    let is_number = canonical && digits.bytes().all(|b| b.is_ascii_digit());
+    is_number.then(|| digits.parse().ok())?
 }
 
 /// Tells whether a segment is a chain-of-custody bill of materials (`affbom<N>`), which `affsign`
@@ -103,4 +97,29 @@ pub fn decides_content(name: &str) -> bool {
 pub fn is_bill_of_materials(name: &str) -> bool {
     name.strip_prefix(AF_BOM_SEG_PREFIX)
         .is_some_and(|number| !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_form_that_afflib_writes_names_a_page() {
+        assert_eq!(page_number("page0"), Some(0));
+        assert_eq!(page_number("seg10"), Some(10));
+        assert_eq!(page_number("page18446744073709551615"), Some(u64::MAX));
+        for name in [
+            "page",
+            "page007",
+            "page00",
+            "page+7",
+            "page-1",
+            "page1 ",
+            "page18446744073709551616",
+            "pagesize",
+            "segsize",
+        ] {
+            assert_eq!(page_number(name), None, "{name}");
+        }
+    }
 }
