@@ -142,8 +142,9 @@ decompression).
 - [x] Public-key sealed key segments: `affkey_evp%d` — used for unsealing (rev-1 only)
 - [x] Signature suffix: `*/sha256` — verified (MODE0 + MODE1)
 - [x] Signing certificate: `cert-sha256` (PEM X.509) — used for signature verification
-- [ ] Chain-of-custody BOM segments: `affbom%d` — not parsed/verified (`aff-verify` lists them as `BillOfMaterials`)
-- [ ] BOM XML schema elements (`affbom`, `date`, `signingcert`, `segmenthash`) — not parsed/verified
+- [x] Chain-of-custody BOM segments: `affbom%d` — signature verified with the certificate in the BOM, and every listed segment compared with the image
+- [x] BOM elements `signingcertificate`, `affsegments`, `segmenthash` — parsed as AFFLIB's `aff_bom.cpp` writes them (it does not escape segment names)
+- [ ] BOM elements `date`, `program`, `notes` — not exposed
 
 ### Acquisition metadata (common AFFLIB segment names)
 
@@ -228,9 +229,11 @@ decompression).
   - [x] MODE1: `(segname + NUL + 0 + uncompressed page bytes)`: the bytes that the page segment holds, as `af_get_page` counts them, with the zeros of a ZERO page and without zeros up to the page size
   - [x] Pages without a signature in a signed image fail the check, as in `affverify`. So do `pagesize`, `segsize` and `imagesize` without one, which `affverify` accepts: they decide the content as much as the pages do. Other segments without a signature do not fail it
   - [x] Signatures of the encrypted form of a segment (`*/aes256/sha256`) are not checked, as in `affverify`: AFFLIB computes them over freed memory
+  - [x] AFD: every copy of a segment in the files of the directory must fit its signature. `affverify` checks only the copy of the file that the system lists first. Of `afflib_version`, `aff_file_type` and `badsectors` one copy is enough, because AFFLIB does not keep them alike
   - [ ] Signing certificates whose key is not RSA — refused with an error
 - [ ] Write signatures (`af_set_sign_files`, `af_sign_seg*`, `af_sign_all_unsigned_segments`)
-- [ ] Chain-of-custody / BOM segments (`affbom%d`) generation/verification
+- [x] Chain-of-custody / BOM segments (`affbom%d`) verification
+- [ ] Chain-of-custody / BOM segments (`affbom%d`) generation
 
 ## Integrity metadata & hashes
 
@@ -274,6 +277,7 @@ decompression).
   - [ ] Identify-only mode (`-i`)
 - [x] `affverify` (subset): `aff-verify`
   - [x] Verify `*/sha256` signature segments (MODE0 + MODE1)
+  - [x] Verify BOM segments. Stricter than `affverify`, which ignores the listed segments that are missing or changed, and accepts a signed image without a BOM
   - [ ] Verbose / “print all segments” modes matching AFFLIB
 - [ ] `affsign` (sign existing image + write BOM segments)
 - [ ] `affcrypto` (encrypt/decrypt, change passphrase, sealing/unsealing, password cracking helpers)

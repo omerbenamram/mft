@@ -102,6 +102,7 @@ fn test_afm_ignores_a_page_segment_in_its_metadata() {
     let afm = aff1(&[
         (aff::format::AF_RAW_IMAGE_FILE_EXTENSION, b"000", 0),
         ("page0", b"metadata", 0),
+        ("page1", b"metadata", 0),
     ]);
     let dir = common::afm(&afm, b"raw file");
 
@@ -109,9 +110,10 @@ fn test_afm_ignores_a_page_segment_in_its_metadata() {
     assert_eq!(common::read_all(&img).unwrap(), b"raw file");
     let read = |name| img.read_segment(name).unwrap().map(|segment| segment.data);
     assert_eq!(read("page0").unwrap(), b"raw file");
-    // A page past the end, and a name that is not one of a page.
-    assert_eq!(read("page1").unwrap(), b"");
-    assert_eq!(read("page00"), None);
     assert!(img.has_segment("page0").unwrap());
-    assert!(!img.has_segment("page00").unwrap());
+    // A page past the end of the raw files, and a name that is not one of a page.
+    for name in ["page1", "page00"] {
+        assert_eq!(read(name), None, "{name}");
+        assert!(!img.has_segment(name).unwrap(), "{name}");
+    }
 }
