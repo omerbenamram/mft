@@ -52,6 +52,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and a clean debug build of the crate on a 4-core Linux machine from about 110 seconds to about 25.
 - `ntfs-info` and `ntfs-mount` refuse a `--pfx` file that uses RC4 or scrypt, which OpenSSL read, and
   iteration counts over 10,000,000. The error names the reason.
+- A build of the `aff` crate without its `crypto` feature has no `Verifier` and no `aff-verify`, which
+  could only say `CryptoDisabled` for each segment there.
 - `aff-cat`, `aff-info` and `aff-verify` refuse an encrypted `--unseal-keyfile` with an error in place
   of asking for its passphrase on the terminal.
 
@@ -100,6 +102,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that the image does not store is `MissingSegment`, where it was `Bad` after a check against
   zeros. A mode 1 signature of a segment that is not a page is checked like any other, where it
   stopped the tool.
+- `aff-verify` checks every copy of a segment in a signed AFD image, which is a directory of AFF files.
+  It checked only the copy of the first file, while the size of the image is the largest size that any
+  of its files gives: a file with a larger size could be added to the directory, and the image still
+  passed. It also no longer says `Bad` for `aff_file_type` in an AFD that AFFLIB signed, where
+  the files differ in that segment and the signed copy can be in any of them.
 - EWF reads past `u64::MAX` return `UnexpectedEof`. EWF readers reject oversized stored
   chunks before allocating buffers for them and avoid wrapping the limit for large sectors.
 - The `ntfs` crate reads fragmented `$MFT` data across extension records. If later

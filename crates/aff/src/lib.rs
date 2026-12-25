@@ -49,12 +49,14 @@ pub mod crypto;
 pub mod error;
 pub mod format;
 mod key;
+#[cfg(feature = "crypto")]
 pub mod verify;
 
 pub use backends::AffImage;
 pub use backends::AffOpenOptions;
 pub use backends::{ContainerKind, Segment};
 pub use error::{Error, Result};
+#[cfg(feature = "crypto")]
 pub use verify::{SignatureStatus, Verifier};
 
 /// Tells whether `head`, the first bytes of a file, start an AFF1 single-file container (its

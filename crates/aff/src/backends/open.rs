@@ -93,13 +93,13 @@ impl Default for AffOpenOptions {
 #[derive(Clone)]
 pub struct AffImage {
     kind: ContainerKind,
-    page_size: usize,
-    segments: Arc<Segments>,
-    content: Arc<Content>,
+    pub(super) page_size: usize,
+    pub(super) segments: Arc<Segments>,
+    pub(super) content: Arc<Content>,
 }
 
 /// Where the content of the disk comes from.
-enum Content {
+pub(super) enum Content {
     /// The page segments of an AFF1 file or an AFD directory.
     Pages(PageReader),
     /// The raw files of an AFM container.
@@ -229,7 +229,7 @@ impl AffImage {
     /// # Ok::<(), aff::Error>(())
     /// ```
     pub fn has_segment(&self, name: &str) -> io::Result<bool> {
-        Ok(self.raw_page_number(name).is_some() || self.segments.contains(name))
+        Ok(self.raw_page(name).is_some() || self.segments.contains(name))
     }
 
     /// Lists segment names present in this container.
@@ -268,11 +268,11 @@ impl AffImage {
     /// # Ok::<(), aff::Error>(())
     /// ```
     pub fn read_segment(&self, name: &str) -> io::Result<Option<Segment>> {
-        let Some(number) = self.raw_page_number(name) else {
+        let Some((raw, number)) = self.raw_page(name) else {
             return self.segments.read(name);
         };
         let mut data = Vec::new();
-        self.visit_page(number, &mut |part| data.extend_from_slice(part))?;
+        raw.visit(number, &mut |part| data.extend_from_slice(part))?;
         Ok(Some(Segment {
             name: name.to_string(),
             arg: 0,
@@ -280,33 +280,13 @@ impl AffImage {
         }))
     }
 
-    /// Gives `visit` the bytes that page `number` holds, in parts, and returns `false` when the
-    /// image has no page that it can read under this number.
-    ///
-    /// This is the page of AFFLIB's `af_get_page`, which a mode 1 signature covers: the bytes that
-    /// the page segment decodes to, which can be fewer than a page anywhere in the image. In an
-    /// AFM container it is the page up to the end of the raw files.
-    pub(crate) fn visit_page(&self, number: u64, visit: &mut dyn FnMut(&[u8])) -> io::Result<bool> {
+    /// The raw files of an AFM container, which hold every page, and the number of the page that the
+    /// segment name `page<N>` stands for in them.
+    pub(super) fn raw_page(&self, name: &str) -> Option<(&afm::RawPages, u64)> {
         match &*self.content {
-            Content::Pages(pages) => pages.visit_page(number, visit),
-            Content::Raw(raw) => raw.visit(number, visit).map(|()| true),
+            Content::Raw(raw) if name.starts_with("page") => Some((raw, page_number(name)?)),
+            _ => None,
         }
-    }
-
-    /// The number of pages that only [`AffImage::read_segment`] knows, and not
-    /// [`AffImage::segment_names`]: those in the raw files of an AFM container.
-    pub(crate) fn raw_page_count(&self) -> u64 {
-        match &*self.content {
-            Content::Pages(_) => 0,
-            Content::Raw(raw) => raw.count(),
-        }
-    }
-
-    /// The page that the segment name `page<N>` stands for in an AFM container, whose raw files
-    /// hold every page.
-    fn raw_page_number(&self, name: &str) -> Option<u64> {
-        let is_raw = matches!(*self.content, Content::Raw(_)) && name.starts_with("page");
-        is_raw.then(|| page_number(name))?
     }
 }
 

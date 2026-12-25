@@ -33,6 +33,7 @@ impl RawPages {
     }
 
     /// The number of pages up to the end of the raw files.
+    #[cfg(feature = "crypto")]
     pub(crate) fn count(&self) -> u64 {
         self.files.len().div_ceil(self.page_size)
     }

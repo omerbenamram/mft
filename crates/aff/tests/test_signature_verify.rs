@@ -7,6 +7,7 @@
 
 use aff::format::{self, AF_SIGNATURE_MODE0, AF_SIGNATURE_MODE1, SIGN256_CERT};
 use aff::{AffImage, AffOpenOptions, SignatureStatus, Verifier};
+use forensic_image::ReadAt as _;
 
 mod common;
 
@@ -74,6 +75,78 @@ fn verifies_an_image_signed_by_afflib() {
             let good = (segment.to_string(), SignatureStatus::Good);
             assert_eq!(all.iter().filter(|&s| *s == good).count(), 1, "{segment}");
         }
+    }
+}
+
+/// The files of an AFD directory that AFFLIB signed, with the segments of `signed.bin`. AFFLIB starts
+/// each file with segments of its own, and in the first one it changes the type to `AFD`.
+///
+/// `added` goes to the end of the second file.
+fn signed_afd(added: &[common::Segment]) -> tempfile::TempDir {
+    let signed = common::aff_fixture("signed.bin");
+    let segments = common::aff1_segments(&signed);
+    let of_each_file = [
+        "badflag",
+        "badsectors",
+        "afflib_version",
+        "aff_file_type",
+        "pagesize",
+        "sectorsize",
+        "imagesize",
+    ];
+    let (own, others): (Vec<_>, Vec<_>) = segments
+        .into_iter()
+        .partition(|(name, ..)| of_each_file.contains(name));
+    let (first, second) = others.split_at(others.len() / 2);
+
+    let mut own_of_first = own.clone();
+    for segment in &mut own_of_first {
+        if segment.0 == "aff_file_type" {
+            segment.1 = b"AFD";
+        }
+    }
+    common::afd(&[
+        common::aff1_file(&[&own_of_first, first].concat()),
+        common::aff1_file(&[&own, second, added].concat()),
+    ])
+}
+
+fn not_good_in_afd(added: &[common::Segment]) -> Vec<(String, SignatureStatus)> {
+    let dir = signed_afd(added);
+    let mut all = not_good(&AffImage::open(dir.path()).unwrap());
+    all.retain(|(_, status)| *status != SignatureStatus::BillOfMaterials);
+    all
+}
+
+/// `affverify` accepts such an image. The signature of `aff_file_type` is the one of `AFF`, because
+/// AFFLIB signs the file that the system lists first, and that need not be `file_000.aff`.
+#[test]
+fn verifies_a_signed_afd() {
+    assert_eq!(not_good_in_afd(&[]), []);
+
+    // An imaging program counts the bad sectors in one of the files only.
+    let bad_sectors = common::aff_quad(3);
+    assert_eq!(not_good_in_afd(&[("badsectors", &bad_sectors, 2)]), []);
+}
+
+/// The size of an AFD is the largest `imagesize` of its files, so a changed copy changes the image
+/// also when another file still has the signed one.
+#[test]
+fn a_changed_copy_in_another_file_of_an_afd_is_reported() {
+    let larger = common::aff_quad(1 << 20);
+    let dir = signed_afd(&[("imagesize", &larger, 2)]);
+    assert_eq!(AffImage::open(dir.path()).unwrap().len(), 1 << 20);
+
+    for changed in [
+        ("imagesize", &larger[..], 2),
+        ("page0", b"tampered", 0),
+        ("md5", b"tampered", 0),
+        ("cert-sha256", b"tampered", 0),
+        // Neither copy is the signed one then.
+        ("aff_file_type", b"AFM", 0),
+    ] {
+        let bad = (changed.0.to_string(), SignatureStatus::Bad);
+        assert_eq!(not_good_in_afd(&[changed]), [bad]);
     }
 }
 

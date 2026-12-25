@@ -75,9 +75,9 @@ impl Segments {
         found.min_by_key(|&(_, encrypted)| self.precedence(encrypted))
     }
 
-    /// The segment that [`Segments::read`] reads for `name`, and whether it is encrypted.
-    fn readable(&self, name: &str) -> Option<(StoredSegment<'_>, bool)> {
-        let found = self.lookup(&self.files, name);
+    /// The segment that is read for `name` from `files`, and whether it is encrypted.
+    fn readable<'a>(&self, files: &'a [Aff1File], name: &str) -> Option<(StoredSegment<'a>, bool)> {
+        let found = self.lookup(files, name);
         found.filter(|&(_, encrypted)| !encrypted || self.decrypts())
     }
 
@@ -92,13 +92,18 @@ impl Segments {
     /// Tells whether [`Segments::read`] would find a segment of this name, without reading its
     /// data: a page segment can hold megabytes.
     pub(crate) fn contains(&self, name: &str) -> bool {
-        self.readable(name).is_some()
+        self.readable(&self.files, name).is_some()
     }
 
     /// Reads segment `name` as AFFLIB's `af_get_seg` does: an image that decrypts takes an encrypted
     /// segment of any file before a plain one.
     pub(crate) fn read(&self, name: &str) -> io::Result<Option<Segment>> {
-        let Some((stored, encrypted)) = self.readable(name) else {
+        self.read_from(&self.files, name)
+    }
+
+    /// Reads segment `name` from `files`, which are the files of the image or one of them.
+    pub(super) fn read_from(&self, files: &[Aff1File], name: &str) -> io::Result<Option<Segment>> {
+        let Some((stored, encrypted)) = self.readable(files, name) else {
             return Ok(None);
         };
         let data = match self.decryption_key() {

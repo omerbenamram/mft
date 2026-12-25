@@ -7,6 +7,8 @@
 mod afd;
 pub(crate) mod aff1;
 mod afm;
+#[cfg(feature = "crypto")]
+mod copies;
 mod open;
 pub(crate) mod page;
 mod reader;
