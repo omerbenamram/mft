@@ -217,8 +217,9 @@ struct MftDump {
     filepath: PathBuf,
     /// The `-f` file, or `None` for standard output.
     output: Option<PathBuf>,
-    /// Whether to ask before an existing `-f` file is overwritten.
-    confirm_overwrite: bool,
+    /// Whether the `-f` file was there when the options were checked. It is then none of the
+    /// inputs, and the user has agreed to lose its content.
+    overwrite_output: bool,
     data_streams_output: Option<PathBuf>,
     verbosity_level: Option<Level>,
     output_format: OutputFormat,
@@ -289,14 +290,14 @@ impl MftDump {
         let output = matches
             .get_one::<String>("output-target")
             .map(PathBuf::from);
-        let confirm_overwrite = !matches.get_flag("no-confirm-overwrite");
-        if let Some(output) = &output {
-            Self::check_output_file(
+        let overwrite_output = match &output {
+            Some(output) => Self::check_output_file(
                 output,
-                confirm_overwrite,
+                !matches.get_flag("no-confirm-overwrite"),
                 std::iter::once(&filepath).chain(&paths_mft),
-            )?;
-        }
+            )?,
+            None => false,
+        };
 
         let data_streams_output = if let Some(path) = data_streams_target {
             let path = PathBuf::from(path);
@@ -309,7 +310,7 @@ impl MftDump {
         Ok(MftDump {
             filepath,
             output,
-            confirm_overwrite,
+            overwrite_output,
             data_streams_output,
             verbosity_level,
             output_format,
@@ -342,12 +343,12 @@ impl MftDump {
 
     /// Refuses an output file that this run can't or mustn't write, without touching it. `inputs`
     /// are the files the run reads. If `prompt` is passed, will display a confirmation prompt
-    /// before overwriting a file.
+    /// before overwriting a file. Returns whether a file is there to overwrite.
     fn check_output_file<'a>(
         p: &Path,
         prompt: bool,
         inputs: impl IntoIterator<Item = &'a PathBuf>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         if p.is_dir() {
             return Err(anyhow!(
                 "There is a directory at {}, refusing to overwrite",
@@ -358,7 +359,7 @@ impl MftDump {
             return Err(anyhow!("Output file cannot be root."));
         }
         if !p.exists() {
-            return Ok(());
+            return Ok(false);
         }
         for input in inputs {
             if is_same_file(input, p) {
@@ -387,24 +388,30 @@ impl MftDump {
                 }
             }
         }
-        Ok(())
+        Ok(true)
     }
 
-    /// Creates (or empties) an output file that `check_output_file` has accepted.
+    /// Creates the output file, or empties the one that `check_output_file` has accepted.
     fn create_output_file(&self, p: &Path) -> Result<File> {
         if let Some(parent) = p.parent()
             && !parent.exists()
         {
             fs::create_dir_all(parent)?;
-            // Without its directory, the path named no file. With it, the path can lead to an
-            // existing one: `new/../input` is the input.
-            Self::check_output_file(
-                p,
-                self.confirm_overwrite,
-                std::iter::once(&self.filepath).chain(&self.paths_mft),
-            )?;
         }
-        Ok(File::create(p)?)
+        if self.overwrite_output {
+            return Ok(File::create(p)?);
+        }
+        // The check found no file here, so it compared none with the inputs. One can be here now:
+        // `new/../input` is the input once anything has created `new`.
+        File::create_new(p).map_err(|e| match e.kind() {
+            io::ErrorKind::AlreadyExists => anyhow!(
+                "{} was no file when the options were checked, and something is there now (a \
+                 file that appeared since, or a symbolic link that leads nowhere): refusing to \
+                 overwrite it",
+                p.display()
+            ),
+            _ => e.into(),
+        })
     }
 
     /// Main entry point for `EvtxDump`
@@ -547,14 +554,7 @@ impl MftDump {
             }
         }
 
-        if let Err(e) = sink.flush()
-            // A reader that closed the pipe before the last block, as `head` can, has what it
-            // wanted.
-            && e.downcast_ref::<io::Error>()
-                .is_none_or(|e| e.kind() != io::ErrorKind::BrokenPipe)
-        {
-            return Err(e);
-        }
+        sink.flush()?;
 
         if failed_streams > 0 {
             return Err(anyhow!(
@@ -857,20 +857,21 @@ impl Sink {
     }
 }
 
-/// Whether `a` and `b` are one file, under any of its names (a link, another spelling).
+/// Whether `a` and `b` are one file, under any of its names (a link, another spelling). A file
+/// that can't be examined can't be read either: the run then stops at its input, before it
+/// creates the output.
 fn is_same_file(a: &Path, b: &Path) -> bool {
-    // `same_file` opens both files, and opening a named pipe waits until something writes to it.
+    // Unix gives a file's identity without opening it. Opening would wait on a named pipe.
     #[cfg(unix)]
     {
-        use std::os::unix::fs::FileTypeExt as _;
-        let is_pipe = |p: &Path| fs::metadata(p).is_ok_and(|m| m.file_type().is_fifo());
-        if is_pipe(a) || is_pipe(b) {
-            return false;
-        }
+        use std::os::unix::fs::MetadataExt as _;
+        let identity = |p: &Path| fs::metadata(p).ok().map(|m| (m.dev(), m.ino()));
+        identity(a).is_some_and(|a| identity(b) == Some(a))
     }
-    // When one file under two names can't be opened, the run stops at its input, before it
-    // creates the output.
-    same_file::is_same_file(a, b).unwrap_or(false)
+    #[cfg(not(unix))]
+    {
+        same_file::is_same_file(a, b).unwrap_or(false)
+    }
 }
 
 /// Writes `value` as one JSON (pretty) or JSONL line, through `buf`.
