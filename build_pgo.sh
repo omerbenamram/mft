@@ -43,11 +43,18 @@ echo "Using llvm-profdata at: $(which llvm-profdata) ($(llvm-profdata --version 
 echo "Cleaning up previous profile data"
 rm -rf "$PGO_DATA_DIR"
 
+# Both builds are this command, with a different flag for rustc and nothing else. A profile names
+# each function by its symbol, and the symbols of a crate change with its features: a profile from
+# a build with other features matches no function of `mft`.
+#
 # Cargo splits RUSTFLAGS at spaces, which the path of the checkout may have. It does not split
 # CARGO_ENCODED_RUSTFLAGS there.
+build() {
+    CARGO_ENCODED_RUSTFLAGS="$1" cargo build --release --bin mft_dump --target "$TARGET"
+}
+
 echo "Building instrumented binary"
-CARGO_ENCODED_RUSTFLAGS="-Cprofile-generate=$PGO_DATA_DIR" \
-    cargo build --release --bin mft_dump --target "$TARGET"
+build "-Cprofile-generate=$PGO_DATA_DIR"
 
 echo "Running instrumented binary"
 for format in jsonl json csv bodyfile; do
@@ -58,7 +65,6 @@ echo "Merging profile data"
 llvm-profdata merge -o "$PGO_DATA_DIR/merged.profdata" "$PGO_DATA_DIR"
 
 echo "Building binary with profile data"
-CARGO_ENCODED_RUSTFLAGS="-Cprofile-use=$PGO_DATA_DIR/merged.profdata" \
-    cargo build --release --bin mft_dump --target "$TARGET"
+build "-Cprofile-use=$PGO_DATA_DIR/merged.profdata"
 
 echo "PGO-optimized binary written to: $BIN"
