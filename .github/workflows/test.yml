@@ -144,3 +144,21 @@ jobs:
 
       - name: Check
         run: cargo check --workspace --exclude ntfs-explorer-gui --all-targets
+
+  # The release builds mft_dump for Linux and macOS with build_pgo.sh, which runs the tool over
+  # samples/MFT. A renamed flag or a moved sample fails here, in the pull request that did it, and
+  # not in the dry run of the next release pull request.
+  release-build:
+    name: Check the release build script
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools
+
+      # No cache: the release builds from nothing too.
+      - name: Build mft_dump as the release does
+        run: ./build_pgo.sh
