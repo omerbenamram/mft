@@ -56,9 +56,14 @@ indoc = { version = "2.0", optional = true }
 sonic-rs = { version = "0.5.10", optional = true }
 utf16-simd = "0.1.1"
 
+# `mft_dump` compares its output file with its inputs. On Unix, the standard library gives a
+# file's identity.
+[target.'cfg(not(unix))'.dependencies]
+same-file = { version = "1", optional = true }
+
 [features]
 default = ["mft_dump"]
-mft_dump = ["anyhow", "csv", "dialoguer", "indoc", "clap", "sonic-rs", "log/release_max_level_debug"]
+mft_dump = ["anyhow", "csv", "dialoguer", "indoc", "clap", "same-file", "sonic-rs", "log/release_max_level_debug"]
 
 [dev-dependencies]
 criterion = "0.8"

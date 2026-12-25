@@ -147,6 +147,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An `$MFT` whose start is wiped or damaged is read when an intact record is in its first 4 MiB. The search
   for the record size stopped after 64 KiB, so nothing of such a file could be read. Yamato Security
   widened this search in their fork of this crate.
+- `mft_dump -f` refuses to overwrite a file that it reads: the input or the `--mft` file, also under
+  another name (a hard link, a symbolic link or another spelling of the path). With
+  `--no-confirm-overwrite`, or after a "yes" to its question, it emptied that file and then failed.
+  Yamato Security's fork of this crate refuses to overwrite its input, which is what led us to this.
+  Where no file was at the `-f` path when the options were checked, the run only creates a new file.
+  So `-f new/../x.mft`, which leads to an existing file once the run has created `new`, is an error,
+  and so is a symbolic link to a file that does not exist.
+- `mft_dump -f` creates the output file, which empties an existing one, only when the input is open and
+  the options are checked. A bad `--ranges`, a missing input or an option that does not apply to the
+  input emptied an existing file before the error.
+- `mft_dump` exits with 1 and says "Failed to write the output" when the last write of an `$MFT` dump
+  fails, for example on a full disk or into a pipe whose reader has gone. It exited with 0, and up to
+  64 KiB of the output were missing without a word. An earlier write that failed was an error already.
 
 ## [0.11.0] - 2026-12-05
 
