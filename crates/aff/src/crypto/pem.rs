@@ -109,16 +109,16 @@ fn encrypted_key() -> Error {
     }
 }
 
-/// Reads the RSA public key of the first certificate.
-pub(crate) fn certificate_public_key(pem: &[u8]) -> Result<PublicKey> {
+/// Reads the RSA public key of the first certificate in the text of the segment `segment`.
+pub(crate) fn certificate_public_key(pem: &[u8], segment: &str) -> Result<PublicKey> {
     let text = String::from_utf8_lossy(pem);
     let block = Blocks(text.lines())
         .find(|block| matches!(block.label.as_str(), "CERTIFICATE" | "X509 CERTIFICATE"))
         .ok_or_else(|| Error::InvalidData {
-            message: "cert-sha256 has no PEM certificate".to_string(),
+            message: format!("{segment} has no PEM certificate"),
         })?;
     rsa_keys::public_key_from_certificate(&block.decode()?)
-        .map_err(|e| key_error("the certificate in cert-sha256", e))
+        .map_err(|e| key_error(&format!("the certificate in {segment}"), e))
 }
 
 fn key_error(what: &str, error: rsa_keys::Error) -> Error {

@@ -81,6 +81,19 @@ fn test_aff_verify_exits_nonzero_on_a_page_deleted_with_its_signature() {
         .failure()
         .stdout(predicate::str::contains("NoBillOfMaterials\tcert-sha256\n"));
 
+    // A segment that cannot be read does not stop the check, and a name cannot forge a line.
+    let damaged_page = ("page1", &b"not a zlib stream"[..], 1);
+    let name = ("x\rGood\tpage1", &b""[..], 0);
+    aff_verify(&common::signed_with(&["page1"], &[damaged_page, name]))
+        .failure()
+        .stdout(predicate::str::contains(
+            "Error(I/O error: corrupt deflate stream)\tpage1\tlisted in affbom0\n",
+        ))
+        .stdout(predicate::str::contains("Good\tpage2\n"))
+        .stdout(predicate::str::contains(
+            "MissingSignature\tx\\rGood\\tpage1\n",
+        ));
+
     // The bill of materials of the person who copied the image is no reason to fail.
     aff_verify(&common::aff_fixture("copied.bin"))
         .success()

@@ -54,8 +54,12 @@ pub(crate) struct Entry {
 impl Bill {
     /// Reads the content of the segment `name`. Returns `None` when it has no signature that fits
     /// its text and its certificate.
+    ///
+    /// Fails when the certificate has a key that this crate cannot verify with, such as one that is
+    /// not RSA, and when the signature is good and the list is not in the form that AFFLIB writes:
+    /// whatever is in the list was signed then, so it may not be skipped.
     pub(crate) fn read(name: &str, data: &[u8]) -> Result<Option<Self>> {
-        let Some((text, signer)) = signed_text(data) else {
+        let Some((text, signer)) = signed_text(name, data)? else {
             return Ok(None);
         };
         // Only the notes can have other bytes than UTF-8: the names of an image cannot.
@@ -68,18 +72,30 @@ impl Bill {
 }
 
 /// Splits a bill of materials into its text and its signature, and checks the signature.
-fn signed_text(data: &[u8]) -> Option<(&[u8], PublicKey)> {
-    let len = find(data, END)? + END.len();
-    let (text, signature) = data.split_at(len);
+fn signed_text<'a>(name: &str, data: &'a [u8]) -> Result<Option<(&'a [u8], PublicKey)>> {
+    let Some(end) = find(data, END) else {
+        return Ok(None);
+    };
+    let (text, signature) = data.split_at(end + END.len());
     // The notes come first, and they can hold a certificate too.
-    let certificate = &text[find(text, b"<signingcertificate>")?..];
-    let signer = certificate_public_key(certificate).ok()?;
+    let Some(certificate) = find(text, b"<signingcertificate>") else {
+        return Ok(None);
+    };
+    let signer = match certificate_public_key(&text[certificate..], name) {
+        Ok(signer) => signer,
+        Err(e @ Error::Unsupported { .. }) => return Err(e),
+        Err(_) => return Ok(None),
+    };
 
     let mut base64 = signature.to_vec();
     base64.retain(|byte| !byte.is_ascii_whitespace());
-    let signature = Base64::decode_vec(std::str::from_utf8(&base64).ok()?).ok()?;
-    signer.pkcs1v15_verify::<Sha256>(text, &signature).ok()?;
-    Some((text, signer))
+    let signature = std::str::from_utf8(&base64).ok();
+    let signature = signature.and_then(|base64| Base64::decode_vec(base64).ok());
+    let verified = signature.is_some_and(|signature| {
+        let verified = signer.pkcs1v15_verify::<Sha256>(text, &signature);
+        verified.is_ok()
+    });
+    Ok(verified.then_some((text, signer)))
 }
 
 fn find(data: &[u8], part: &[u8]) -> Option<usize> {
@@ -90,12 +106,13 @@ fn find(data: &[u8], part: &[u8]) -> Option<usize> {
 /// writes there.
 fn entries(text: &str) -> Option<Vec<Entry>> {
     let (_, list) = text.split_once("\n  <affsegments>\n")?;
-    let mut lines = list.lines();
+    let mut lines = list.split('\n');
     let mut entries = Vec::new();
     loop {
         let line = lines.next()?;
         if line == "</affsegments>" {
-            return lines.eq(["</affbom>"]).then_some(entries);
+            // The last line ends the text.
+            return lines.eq(["</affbom>", ""]).then_some(entries);
         }
         let (segment, mode) = line
             .strip_prefix("<segmenthash segname='")?

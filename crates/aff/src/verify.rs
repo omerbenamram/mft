@@ -9,15 +9,18 @@
 //! the segment `affbom<N>`. [`Verifier::verify_all`] checks the image against it. AFFLIB's
 //! `affverify` checks only the signature of the list, and accepts an image that lacks a listed page.
 //!
+//! A bill of materials shows what was removed or changed since it was signed. It cannot show that
+//! an image was put back to an earlier state that its signer had signed: a segment that was added
+//! later, with a later bill, can be removed together with that bill.
+//!
 //! ## Example
 //!
 //! ```no_run
 //! use aff::{AffOpenOptions, Verifier};
 //!
 //! let img = AffOpenOptions::new().open("image.aff")?;
-//! for result in Verifier::new(&img).verify_all()? {
-//!     let check = result?;
-//!     if check.status.fails(&check.segment) {
+//! for check in Verifier::new(&img).verify_all()? {
+//!     if check.fails() {
 //!         println!("{:?}\t{}", check.status, check.segment);
 //!     }
 //! }
@@ -27,7 +30,7 @@
 use crate::backends::SegmentCopy;
 use crate::crypto::bill::{Bill, Entry};
 use crate::crypto::pem::certificate_public_key;
-use crate::{AffImage, Result, format};
+use crate::{AffImage, Error, Result, format};
 use rsa::PublicKey;
 use sha2::{Digest as _, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -71,8 +74,7 @@ pub enum SignatureStatus {
     MissingCertificate,
     /// The segment being verified is missing.
     MissingSegment,
-    /// The signature did not verify, the segment is not the one that a bill of materials lists, or
-    /// the page is damaged and does not decode.
+    /// The signature did not verify, or the segment is not the one that a bill of materials lists.
     Bad,
     /// Unsupported signature mode (unknown arg in the `*/sha256` segment).
     UnsupportedMode(u32),
@@ -107,18 +109,31 @@ impl SignatureStatus {
 }
 
 /// The result of one check of [`Verifier::verify_all`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct Verification {
     /// The segment, under the name that it has when it is decrypted.
     pub segment: String,
     /// The bill of materials (`affbom<N>`) that lists the segment, when the check was against its
     /// hash there, and `None` when it was against the signature of the segment itself.
     pub bill: Option<String>,
-    /// The outcome.
-    pub status: SignatureStatus,
+    /// The outcome, or the reason why the segment could not be checked: it cannot be read, or it
+    /// is in a form that this crate does not support.
+    pub status: Result<SignatureStatus>,
+}
+
+impl Verification {
+    /// Tells whether this result means that the image does not verify. An error does, and a status
+    /// does when [`SignatureStatus::fails`] says so.
+    pub fn fails(&self) -> bool {
+        match &self.status {
+            Ok(status) => status.fails(&self.segment),
+            Err(_) => true,
+        }
+    }
 }
 
 /// Signature verification helper bound to a specific [`AffImage`].
+#[derive(Clone, Copy)]
 pub struct Verifier<'a> {
     img: &'a AffImage,
 }
@@ -163,6 +178,7 @@ impl<'a> Verifier<'a> {
     pub fn verify_segment(&self, segname: &str) -> Result<SignatureStatus> {
         let signer = self.signer()?;
         let bills = self.bills(segname, signer.as_ref())?;
+        let bills: Vec<_> = bills.iter().map(|bill| bill.status).collect();
         self.signature_status(signer.as_ref(), &bills, &mut Hashes::new(self.img, segname))
     }
 
@@ -178,9 +194,14 @@ impl<'a> Verifier<'a> {
     /// A segment that is not as a bill of materials lists it comes once more for each such bill,
     /// which [`Verification::bill`] names. It is `MissingSegment` when it was deleted, and `Bad` when
     /// it was changed. The segments that are as listed do not come again: the status of the bill
-    /// itself, `Good` or `OtherSigner`, stands for them. The list of a bill whose own signature is
-    /// `Bad` is not used. An image without a bill of its own signer has the status
-    /// `NoBillOfMaterials`, because `affsign` always adds one.
+    /// itself, `Good` or `OtherSigner`, stands for them. Every bill counts, also an older one and
+    /// one of another signer: AFFLIB's tools add bills and never sign a segment again, and
+    /// `affsign -Z` removes the bills with the signatures. The list of a bill whose own signature
+    /// is `Bad` is not used. An image that has no bill, or only bills of other signers, has the
+    /// status `NoBillOfMaterials`: `affsign` always adds one.
+    ///
+    /// A segment that cannot be read, or that is in a form that this crate does not support, has
+    /// the error as its result, and the other results still come.
     ///
     /// A signature of the encrypted form of a segment (`cert-sha256/aes256/sha256`) is not checked,
     /// and nothing says so in the results, because it is no evidence: AFFLIB computes it over
@@ -189,8 +210,7 @@ impl<'a> Verifier<'a> {
     ///
     /// ## Errors
     ///
-    /// Fails when the certificate of the image cannot be used, or when a bill of materials has a
-    /// good signature and a list that is not in the form that AFFLIB writes.
+    /// Fails when the certificate of the image cannot be used: no signature can be checked then.
     ///
     /// ## Example
     ///
@@ -198,13 +218,14 @@ impl<'a> Verifier<'a> {
     /// use aff::{AffImage, Verifier};
     ///
     /// let img = AffImage::open("image.aff")?;
-    /// for result in Verifier::new(&img).verify_all()? {
-    ///     let check = result?;
+    /// let mut verifies = true;
+    /// for check in Verifier::new(&img).verify_all()? {
     ///     println!("{:?}\t{}", check.status, check.segment);
+    ///     verifies &= !check.fails();
     /// }
     /// # Ok::<(), aff::Error>(())
     /// ```
-    pub fn verify_all(&self) -> Result<impl Iterator<Item = Result<Verification>>> {
+    pub fn verify_all(&self) -> Result<impl Iterator<Item = Verification> + use<'a>> {
         let mut is_signed = false;
         let mut subjects = BTreeMap::<String, Subject>::new();
         for stored in self.img.segment_names() {
@@ -222,29 +243,40 @@ impl<'a> Verifier<'a> {
 
         let signer = self.signer()?;
         let mut raw_pages = 0..self.img.raw_page_count();
-        let mut bills = Vec::new();
-        if is_signed {
-            for name in subjects.keys() {
-                bills.extend(self.bills(name, signer.as_ref())?);
-            }
-        } else {
+        if !is_signed {
             subjects.clear();
             raw_pages = 0..0;
         }
-        for (index, bill) in bills.iter_mut().enumerate() {
-            for entry in std::mem::take(&mut bill.entries) {
-                let subject = subjects.entry(entry.segment).or_default();
-                subject.listed.insert((index, entry.mode, entry.sha256));
+
+        // The bills of materials, and what they list.
+        let mut bill_names = Vec::new();
+        let mut listed = Vec::new();
+        let mut has_own_bill = false;
+        for (name, subject) in &mut subjects {
+            let bills = self.bills(name, signer.as_ref()).unwrap_or_else(|error| {
+                subject.bill_error = Some(error);
+                Vec::new()
+            });
+            // A bill that fails the image shows already that something is wrong with the bills.
+            has_own_bill |= subject.bill_error.is_some();
+            for bill in bills {
+                has_own_bill |= bill.status != SignatureStatus::OtherSigner;
+                subject.bills.push(bill.status);
+                for entry in bill.entries {
+                    listed.push((entry.segment, (bill_names.len(), entry.mode, entry.sha256)));
+                }
+            }
+            if format::is_bill_of_materials(name) {
+                bill_names.push(name.clone());
             }
         }
-
-        let has_own_bill = bills
-            .iter()
-            .any(|bill| bill.status != SignatureStatus::OtherSigner);
+        for (segment, entry) in listed {
+            subjects.entry(segment).or_default().listed.insert(entry);
+        }
         let no_bill = (is_signed && !has_own_bill).then(|| Verification {
             segment: format::SIGN256_CERT.to_string(),
             bill: None,
-            status: SignatureStatus::NoBillOfMaterials,
+            status: Ok(SignatureStatus::NoBillOfMaterials),
         });
 
         // The page size is a field of the file, so there can be any number of raw pages: they are
@@ -265,67 +297,64 @@ impl<'a> Verifier<'a> {
                 };
                 (format!("page{number}"), subject)
             });
+        let verifier = *self;
         let checks = subjects
             .into_iter()
             .chain(raw_pages)
             .flat_map(move |(name, subject)| {
-                let mut checks = Vec::new();
-                let done = self.check(&name, &subject, signer.as_ref(), &bills, &mut checks);
-                checks.into_iter().map(Ok).chain(done.err().map(Err))
+                verifier.check(name, subject, signer.as_ref(), &bill_names)
             });
-        Ok(no_bill.map(Ok).into_iter().chain(checks))
+        Ok(no_bill.into_iter().chain(checks))
     }
 
-    /// Adds the results for one segment to `checks`.
+    /// The results for one segment.
     fn check(
         &self,
-        name: &str,
-        subject: &Subject,
+        name: String,
+        subject: Subject,
         signer: Option<&PublicKey>,
-        bills: &[SignedBill],
-        checks: &mut Vec<Verification>,
-    ) -> Result<()> {
-        let mut hashes = Hashes::new(self.img, name);
+        bill_names: &[String],
+    ) -> Vec<Verification> {
+        let mut hashes = Hashes::new(self.img, &name);
+        let mut checks = Vec::new();
         if subject.is_stored {
-            checks.push(Verification {
-                segment: name.to_string(),
-                bill: None,
-                status: self.signature_status(signer, bills, &mut hashes)?,
-            });
+            let status = match subject.bill_error {
+                Some(error) => Err(error),
+                None => self.signature_status(signer, &subject.bills, &mut hashes),
+            };
+            checks.push((None, status));
         }
         for (bill, mode, sha256) in &subject.listed {
-            let status = self.listed_status(*mode, sha256, &mut hashes)?;
-            if status != SignatureStatus::Good {
-                checks.push(Verification {
-                    segment: name.to_string(),
-                    bill: Some(bills[*bill].name.clone()),
-                    status,
-                });
+            let status = self.listed_status(*mode, sha256, &mut hashes);
+            if !matches!(status, Ok(SignatureStatus::Good)) {
+                checks.push((Some(bill_names[*bill].clone()), status));
             }
         }
-        Ok(())
+        let checks = checks.into_iter().map(|(bill, status)| Verification {
+            segment: name.clone(),
+            bill,
+            status,
+        });
+        checks.collect()
     }
 
-    /// The status of a segment by its own signature.
+    /// The status of a segment by its own signature. `bills` has the status of each copy of the
+    /// segment that is a bill of materials.
     fn signature_status(
         &self,
         signer: Option<&PublicKey>,
-        bills: &[SignedBill],
+        bills: &[SignatureStatus],
         hashes: &mut Hashes,
     ) -> Result<SignatureStatus> {
         let segment = self.signature_segment_status(signer, hashes)?;
-        // A bill has its signature in its content. It has a signature segment too when someone
-        // removed all signatures (`affsign -Z`) and signed the image again.
-        let own = bills.iter().filter(|bill| bill.name == hashes.name);
-        let worst =
-            own.map(|bill| bill.status)
-                .chain([segment])
-                .max_by_key(|status| match status {
-                    SignatureStatus::MissingSignature => 0,
-                    SignatureStatus::Good => 1,
-                    SignatureStatus::OtherSigner => 2,
-                    _ => 3,
-                });
+        // A bill has its signature in its content. When it has a signature segment too, both count.
+        let statuses = bills.iter().copied().chain([segment]);
+        let worst = statuses.max_by_key(|status| match status {
+            SignatureStatus::MissingSignature => 0,
+            SignatureStatus::Good => 1,
+            SignatureStatus::OtherSigner => 2,
+            _ => 3,
+        });
         Ok(worst.unwrap_or(segment))
     }
 
@@ -399,7 +428,7 @@ impl<'a> Verifier<'a> {
     ) -> Result<SignatureStatus> {
         let name = hashes.name;
         let statuses = hashes.of(form)?.iter().map(|copy| match copy {
-            SegmentCopy::Read(Some(hash)) if fits(hash) => SignatureStatus::Good,
+            SegmentCopy::Read(hash) if fits(hash) => SignatureStatus::Good,
             SegmentCopy::Read(_) => SignatureStatus::Bad,
             _ => SignatureStatus::NotDecrypted,
         });
@@ -420,7 +449,7 @@ impl<'a> Verifier<'a> {
     fn signer(&self) -> Result<Option<PublicKey>> {
         let certificate = self.img.read_segment(format::SIGN256_CERT)?;
         certificate
-            .map(|segment| certificate_public_key(&segment.data))
+            .map(|segment| certificate_public_key(&segment.data, format::SIGN256_CERT))
             .transpose()
     }
 
@@ -447,11 +476,7 @@ impl<'a> Verifier<'a> {
                     Some(bill) => (SignatureStatus::OtherSigner, bill.entries),
                 },
             };
-            bills.push(SignedBill {
-                name: name.to_string(),
-                status,
-                entries,
-            });
+            bills.push(SignedBill { status, entries });
         }
         Ok(bills)
     }
@@ -462,14 +487,17 @@ impl<'a> Verifier<'a> {
 struct Subject {
     /// Whether the image stores the segment, or a signature of it.
     is_stored: bool,
-    /// The bills of materials that list the segment, by their index, with the mode and the hash
-    /// that they give for it.
+    /// When the segment is a bill of materials: the status of each different copy of it.
+    bills: Vec<SignatureStatus>,
+    /// Why the segment could not be read as a bill of materials.
+    bill_error: Option<Error>,
+    /// The bills of materials that list the segment, by the index of their names, with the mode and
+    /// the hash that they give for it.
     listed: BTreeSet<(usize, u32, [u8; 32])>,
 }
 
-/// A bill of materials of the image.
+/// One copy of a bill of materials.
 struct SignedBill {
-    name: String,
     status: SignatureStatus,
     /// What it lists, when its signature is good.
     entries: Vec<Entry>,
@@ -486,12 +514,12 @@ enum Form {
 }
 
 /// What a signature or a bill of materials can cover of a segment: for each different copy that the
-/// files of the image have, its SHA-256 hash, `None` for a page that is damaged and does not decode,
-/// or that the image does not decrypt the copy. Each form is computed once, when it is needed.
+/// files of the image have, its SHA-256 hash, or that the image does not decrypt the copy. Each form
+/// is computed once, when it is needed.
 struct Hashes<'a> {
     img: &'a AffImage,
     name: &'a str,
-    known: BTreeMap<Form, BTreeSet<SegmentCopy<Option<[u8; 32]>>>>,
+    known: BTreeMap<Form, BTreeSet<SegmentCopy<[u8; 32]>>>,
     /// The arg of the page segment, once a hash of [`Form::Page`] was computed.
     page_arg: Option<u32>,
 }
@@ -520,7 +548,7 @@ impl<'a> Hashes<'a> {
 
     /// AFFLIB hashes the name with the zero that ends it, the arg in network byte order, and the
     /// data.
-    fn of(&mut self, form: Form) -> Result<&BTreeSet<SegmentCopy<Option<[u8; 32]>>>> {
+    fn of(&mut self, form: Form) -> Result<&BTreeSet<SegmentCopy<[u8; 32]>>> {
         if !self.known.contains_key(&form) {
             let named = Sha256::new().chain_update(self.name).chain_update([0]);
             let mut hashes = BTreeSet::new();
@@ -530,20 +558,16 @@ impl<'a> Hashes<'a> {
                     Form::Stored => self.img.read_copy(file, self.name)?.map(|(arg, data)| {
                         hash.update(arg.to_be_bytes());
                         hash.update(&data);
-                        Some(())
                     }),
                     Form::Page { arg } => {
                         hash.update(arg.to_be_bytes());
                         let mut visit = |part: &[u8]| hash.update(part);
                         let copy = self.img.visit_page_copy(file, self.name, &mut visit)?;
-                        copy.map(|stored_arg| {
-                            self.page_arg = stored_arg.or(self.page_arg);
-                            stored_arg.map(|_| ())
-                        })
+                        copy.map(|stored_arg| self.page_arg = Some(stored_arg))
                     }
                 };
                 if copy != SegmentCopy::Absent {
-                    hashes.insert(copy.map(|decoded| decoded.map(|()| hash.finalize().into())));
+                    hashes.insert(copy.map(|()| hash.finalize().into()));
                 }
             }
             self.known.insert(form, hashes);

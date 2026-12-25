@@ -7,8 +7,7 @@ use super::page::{compression, decode_page, decoded_len};
 use super::segments::SegmentCopy;
 use crate::format;
 use std::borrow::Cow;
-use std::io::{self, ErrorKind};
-use std::slice;
+use std::{io, slice};
 
 impl AffImage {
     /// The number of files that store segments: one, or those of an AFD directory.
@@ -32,9 +31,8 @@ impl AffImage {
         self.segments.copy_in(file, name)
     }
 
-    /// Gives `visit` the bytes that a file's copy of the page segment `name` decodes to, in parts.
-    /// Returns the arg of the segment, or `None` for a copy that is damaged and does not decode:
-    /// it has no content.
+    /// Gives `visit` the bytes that a file's copy of the page segment `name` decodes to, in parts,
+    /// and returns the arg of the segment.
     ///
     /// This is the page of AFFLIB's `af_get_page`, which a mode 1 signature covers. The bytes can be
     /// fewer than a page anywhere in the image. In an AFM container they are the page up to the end
@@ -44,25 +42,22 @@ impl AffImage {
         file: usize,
         name: &str,
         visit: &mut dyn FnMut(&[u8]),
-    ) -> io::Result<SegmentCopy<Option<u32>>> {
+    ) -> io::Result<SegmentCopy<u32>> {
         if let Some((raw, number)) = self.raw_page(name) {
             return Ok(if raw.visit(number, visit)? {
-                SegmentCopy::Read(Some(0))
+                SegmentCopy::Read(0)
             } else {
                 SegmentCopy::Absent
             });
         }
-        let (arg, data) = match self.read_copy(file, name)? {
-            SegmentCopy::Read(page) => page,
-            SegmentCopy::Absent => return Ok(SegmentCopy::Absent),
-            SegmentCopy::NotDecrypted => return Ok(SegmentCopy::NotDecrypted),
-        };
-        match visit_page(arg, &data, self.page_size(), visit) {
-            Ok(()) => Ok(SegmentCopy::Read(Some(arg))),
-            // These say nothing about the page: this build cannot decode it, or not on this machine.
-            Err(e) if matches!(e.kind(), ErrorKind::Unsupported | ErrorKind::OutOfMemory) => Err(e),
-            Err(_) => Ok(SegmentCopy::Read(None)),
-        }
+        Ok(match self.read_copy(file, name)? {
+            SegmentCopy::Read((arg, data)) => {
+                visit_page(arg, &data, self.page_size(), visit)?;
+                SegmentCopy::Read(arg)
+            }
+            SegmentCopy::Absent => SegmentCopy::Absent,
+            SegmentCopy::NotDecrypted => SegmentCopy::NotDecrypted,
+        })
     }
 }
 

@@ -33,16 +33,44 @@ fn not_good(image: &AffImage) -> Vec<(String, SignatureStatus)> {
 /// The status of every segment of an image. A check of `page1` against the bill of materials
 /// `affbom0` has the name `page1 in affbom0`.
 fn verify_all(image: &AffImage) -> Vec<(String, SignatureStatus)> {
-    let verifier = Verifier::new(image);
-    let named = verifier.verify_all().unwrap().map(|result| {
-        let check = result.unwrap();
+    let checked = checks(image).into_iter();
+    checked
+        .map(|(name, status)| (name, status.unwrap()))
+        .collect()
+}
+
+/// [`verify_all`] for an image with segments that cannot be checked: each of those has its error.
+fn checks(image: &AffImage) -> Vec<(String, Result<SignatureStatus, String>)> {
+    let named = Verifier::new(image).verify_all().unwrap().map(|check| {
         let name = match check.bill {
             Some(bill) => format!("{} in {bill}", check.segment),
             None => check.segment,
         };
-        (name, check.status)
+        (name, check.status.map_err(|e| common::message(&e)))
     });
     named.collect()
+}
+
+/// The results of an image that are neither `Good` nor errors.
+fn not_good_besides_errors(image: &AffImage) -> Vec<(String, SignatureStatus)> {
+    let checked = checks(image).into_iter();
+    let mut statuses: Vec<_> = checked
+        .filter_map(|(name, s)| Some((name, s.ok()?)))
+        .collect();
+    statuses.retain(|(_, status)| *status != SignatureStatus::Good);
+    statuses
+}
+
+/// Tells whether the check went on to the last segment of `signed.bin`.
+fn reaches_the_last_segment(image: &AffImage) -> bool {
+    checks(image).last() == Some(&("sha1".to_string(), Ok(SignatureStatus::Good)))
+}
+
+/// The results of an image that are errors.
+fn errors(image: &AffImage) -> Vec<(String, String)> {
+    let checked = checks(image).into_iter();
+    let errors = checked.filter_map(|(name, status)| Some((name, status.err()?)));
+    errors.collect()
 }
 
 /// Expected results.
@@ -66,7 +94,12 @@ fn sha256(name: &str, arg: u32, data: &[u8]) -> [u8; 32] {
 /// `recipient-<bits>`.
 fn bill_with_list(bits: u32, list: &str) -> Vec<u8> {
     let certificate = common::aff_fixture(&format!("recipient-{bits}.crt"));
-    let certificate = String::from_utf8(certificate).unwrap();
+    bill_with_certificate(bits, &certificate, list)
+}
+
+/// [`bill_with_list`] with any certificate.
+fn bill_with_certificate(bits: u32, certificate: &[u8], list: &str) -> Vec<u8> {
+    let certificate = std::str::from_utf8(certificate).unwrap();
     let text = format!(
         "<affbom version=\"1\">\n  <date type='ISO 8601'>2026-12-25T05:42:53</date>\n  \
          <program>afcopy</program>\n  <signingcertificate>\n{certificate}  </signingcertificate>\n  \
@@ -393,28 +426,38 @@ fn a_changed_bill_of_materials_is_bad() {
     );
 }
 
-/// Whatever is in the list then was signed, so it may not be skipped.
+/// Whatever is in the list then was signed, so it may not be skipped. It is the result of that
+/// bill, and the other results still come.
 #[test]
-fn a_signed_list_in_another_form_is_an_error() {
+fn a_signed_list_in_another_form_is_an_error_of_its_bill() {
     let entry = |line: &str, hash: &str, end: &str| format!("{line}\n{hash}\n{end}\n");
     let line = "<segmenthash segname='md5' sigmode='0' alg='sha256'>";
     let hash = Base64::encode_string(&[7; 32]);
     let end = "</segmenthash>";
     let check = |list: &str| {
-        let bill = bill_with_list(2048, list);
+        let bill = bill_with_list(4096, list);
         let image = common::signed_with(&[], &[("affbom1", &bill, 0)]);
         let image = common::open(&image).unwrap();
-        let result = Verifier::new(&image).verify_all().map(|_| ());
-        result.map_err(|e| e.to_string())
+        assert!(reaches_the_last_segment(&image));
+        (errors(&image), not_good_besides_errors(&image))
     };
 
-    assert_eq!(check(&entry(line, &hash, end)), Ok(()));
-    let error =
-        "Invalid AFF data: affbom1 does not list its segments in the form that AFFLIB writes";
+    let other_signer = ("affbom1", SignatureStatus::OtherSigner);
+    let bad = ("md5 in affbom1", SignatureStatus::Bad);
+    assert_eq!(
+        check(&entry(line, &hash, end)),
+        (vec![], results(&[other_signer, bad]))
+    );
+    assert_eq!(check(""), (vec![], results(&[other_signer])));
+
+    let message = "Invalid AFF data: affbom1 does not list its segments in the form that AFFLIB \
+                   writes";
+    let error = vec![("affbom1".to_string(), message.to_string())];
     for list in [
         entry(&line.replace("sha256", "sha1"), &hash, end),
         entry(&line.replace("'0'", "'x'"), &hash, end),
         entry(&line.replace(" sigmode='0'", ""), &hash, end),
+        entry(&line.replace('>', ">\r"), &hash, end),
         entry(line, &hash[1..], end),
         entry(line, &Base64::encode_string(&[7; 31]), end),
         entry(line, &hash, "</segment>"),
@@ -422,8 +465,30 @@ fn a_signed_list_in_another_form_is_an_error() {
         format!("{line}\n{hash}\n"),
         "</affsegments>\n".to_string(),
     ] {
-        assert_eq!(check(&list), Err(error.to_string()), "{list}");
+        let (errors, statuses) = check(&list);
+        assert_eq!(errors, error, "{list}");
+        assert_eq!(statuses, [], "{list}");
     }
+}
+
+/// This crate verifies with RSA keys only. A bill of materials with another certificate is not
+/// `Bad`: its signature was not checked.
+#[test]
+fn a_bill_of_materials_with_a_certificate_that_cannot_verify_is_an_error_of_its_own() {
+    let bill = bill_with_certificate(2048, &common::aff_fixture("ec.crt"), "");
+    let image = common::signed_with(&[], &[("affbom1", &bill, 0)]);
+    let image = common::open(&image).unwrap();
+    let message = "Unsupported: the certificate in affbom1 cannot be used: \
+                   not an RSA key (its algorithm is 1.2.840.10045.2.1)";
+    assert_eq!(
+        errors(&image),
+        [("affbom1".to_string(), message.to_string())]
+    );
+    assert_eq!(not_good_besides_errors(&image), []);
+
+    let verifier = Verifier::new(&image);
+    let error = verifier.verify_segment("affbom1").unwrap_err();
+    assert_eq!(error.to_string(), message);
 }
 
 /// A file without `imagesize` gives the end of its last page as the size, also when the image cannot
@@ -546,28 +611,64 @@ fn an_image_that_is_not_signed_has_no_results() {
     assert_eq!(verify_all(&image), []);
 }
 
-/// A damaged page is a result like any other: the check of the other segments goes on.
+/// A damaged page has the error as its result, and the check of the other segments goes on.
 #[test]
-fn a_page_that_does_not_decode_is_bad() {
+fn a_page_that_does_not_decode_is_an_error_of_its_own() {
     let signature = common::aff_fixture("page0-2048.sig");
     let zlib = format::AF_PAGE_COMPRESSED;
-    for (page, arg) in [
-        (&b"not a zlib stream"[..], zlib),
-        (b"", zlib),
-        (b"\0\0", zlib | format::AF_PAGE_COMP_ALG_ZERO),
-        (b"ABCDEFGH", zlib | format::AF_PAGE_COMP_ALG_MASK),
+    for (page, arg, message) in [
+        (&b"not a zlib stream"[..], zlib, "corrupt deflate stream"),
+        (
+            b"\0\0",
+            zlib | format::AF_PAGE_COMP_ALG_ZERO,
+            "ZERO-compressed",
+        ),
+        (
+            b"ABCDEFGH",
+            zlib | format::AF_PAGE_COMP_ALG_MASK,
+            "unsupported",
+        ),
     ] {
         let signature = ("page0/sha256", &signature[..], AF_SIGNATURE_MODE1);
-        assert_eq!(
-            not_good_in_signed(
-                &["page0", "page0/sha256"],
-                &[("page0", page, arg), signature]
-            ),
-            results(&[
-                ("page0", SignatureStatus::Bad),
-                ("page0 in affbom0", SignatureStatus::Bad),
-            ])
+        let image = common::signed_with(
+            &["page0", "page0/sha256"],
+            &[("page0", page, arg), signature],
         );
+        let image = common::open(&image).unwrap();
+
+        let errors = errors(&image);
+        let names: Vec<_> = errors.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(names, ["page0", "page0 in affbom0"]);
+        for (_, error) in errors {
+            assert!(error.contains(message), "{error}");
+        }
+        assert_eq!(not_good_besides_errors(&image), []);
+        assert!(reaches_the_last_segment(&image));
+    }
+}
+
+/// So does a segment that does not decrypt.
+#[test]
+fn a_segment_that_does_not_decrypt_is_an_error_of_its_own() {
+    let signed = common::aff_fixture("encrypted-signed.bin");
+    let mut opts = AffOpenOptions::new();
+    opts.passphrase = Some("password".to_string());
+    for damaged in ["affbom0", "page1", "md5"] {
+        let stored = format!("{damaged}/aes256");
+        let mut segments = common::aff1_segments(&signed);
+        let segment = segments.iter_mut().find(|s| s.0 == stored).unwrap();
+        segment.1 = &segment.1[..8];
+        let file = common::temp_file(&common::aff1_file(&segments));
+        let image = opts.open(file.path()).unwrap();
+
+        let errors = errors(&image);
+        assert_eq!(errors[0].0, damaged);
+        for (name, error) in &errors {
+            assert!(name.starts_with(damaged), "{name}");
+            assert!(error.contains("encrypted segment"), "{error}");
+        }
+        assert_eq!(not_good_besides_errors(&image), [], "{damaged}");
+        assert!(reaches_the_last_segment(&image));
     }
 }
 
@@ -765,6 +866,22 @@ fn a_mode1_signature_costs_no_more_than_the_page_that_is_stored() {
         for (name, status) in pages {
             assert_eq!(status, expected, "{name}");
         }
+    }
+}
+
+/// Each segment is checked against the bills that list it, and not against every bill of the
+/// image: a file can have any number of segments with the name of a bill.
+#[test]
+fn many_bills_of_materials_cost_no_more_than_their_number() {
+    let names: Vec<_> = (0..60_000).map(|n| format!("affbom{}", n + 1)).collect();
+    let bills: Vec<common::Segment> = names.iter().map(|n| (n.as_str(), &b""[..], 0)).collect();
+    let image = common::open(&common::signed_with(&[], &bills)).unwrap();
+
+    let not_good = not_good(&image);
+    assert_eq!(not_good.len(), 60_000);
+    for (name, status) in not_good {
+        assert!(name.starts_with("affbom"), "{name}");
+        assert_eq!(status, SignatureStatus::Bad, "{name}");
     }
 }
 
