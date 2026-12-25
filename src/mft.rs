@@ -229,7 +229,9 @@ impl<T: Read + Seek> MftParser<T> {
     fn guess_entry_size(data: &mut T, size: u64) -> Result<u32> {
         // Entry sizes are 1024 or 4096 in practice, both multiples of the probe stride.
         const PROBE_STRIDE: u64 = 1024;
-        const MAX_PROBES: u64 = 64;
+        // The first 4 MiB: enough for an MFT with a wiped start, and a large file that isn't an
+        // MFT isn't read to its end.
+        const MAX_PROBES: u64 = 4096;
 
         fn is_plausible(entry_size: u32) -> bool {
             crate::ntfs::is_valid_page_size(entry_size as usize)
@@ -1177,6 +1179,17 @@ mod tests {
 
         let parser = MftParser::from_buffer(mft).unwrap();
         assert_eq!(parser.get_entry_count(), 2);
+    }
+
+    #[test]
+    fn an_mft_whose_first_mebibytes_are_wiped_is_read() {
+        let mut mft = vec![0u8; 3 * 1024 * ENTRY_SIZE];
+        mft.extend(synthetic_entry(false, Some(("f.txt", 5))));
+
+        let mut parser = MftParser::from_buffer(mft).unwrap();
+        assert_eq!(parser.get_entry_count(), 3 * 1024 + 1);
+        let entry = parser.get_entry(3 * 1024).unwrap();
+        assert_eq!(entry.find_best_name_attribute().unwrap().name, "f.txt");
     }
 
     #[test]
