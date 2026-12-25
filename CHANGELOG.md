@@ -17,8 +17,10 @@ is read when an intact record is in its first 4 MiB.
 Each release now has the binaries of `evtx-recover` too. The tool recovers Windows event logs from
 a disk image: allocated logs, deleted ones, and what is left of them in free space.
 
-One change can break a script: the files that `mft_dump -e` exports have other names. In the
-library, only the feature `simplelog` is gone, which `mft_dump` used for its log.
+Three changes can break a script. The files that `mft_dump -e` exports have other names. A second
+export into the same directory exits with 1, where it wrote second copies. `mft_dump -f` refuses a
+symbolic link to a file that does not exist. In the library, only the feature `simplelog` is gone,
+which `mft_dump` used for its log.
 
 The entries about `ntfs-info`, `ntfs-mount`, the `aff` tools, `ewfinfo` and the NTFS explorer are
 about programs that you build from the repository. The release has no binaries of them.
