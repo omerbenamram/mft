@@ -11,7 +11,7 @@ use bitflags::bitflags;
 use serde::Serialize;
 use serde::ser::{self, SerializeSeq, SerializeStruct, Serializer};
 
-use crate::attribute::header::{MftAttributeHeader, ResidentialHeader};
+use crate::attribute::header::{END_MARKER, MftAttributeHeader, ResidentialHeader};
 use crate::attribute::x30::{FileNameAttr, FileNamespace, NameInParent};
 use crate::attribute::{MftAttribute, MftAttributeContent, MftAttributeType};
 use crate::indx::{IndxEntry, SlackOf, scan_slack};
@@ -24,9 +24,6 @@ use std::io::{self, Cursor, Read};
 pub const ZERO_HEADER: &[u8; 4] = b"\x00\x00\x00\x00";
 pub const BAAD_HEADER: &[u8; 4] = b"BAAD";
 pub const FILE_HEADER: &[u8; 4] = b"FILE";
-
-/// Ends the attributes of a record, in place of the type code of another one.
-pub(crate) const END_MARKER: u32 = 0xFFFF_FFFF;
 
 #[derive(Debug, Clone)]
 pub struct MftEntry {
@@ -366,8 +363,8 @@ impl MftEntry {
         )
     }
 
-    /// The file names left in the record's slack: the bytes past its size in use, which still hold
-    /// what the record held before. These are index entries of a small directory, `$FILE_NAME`
+    /// The file names left in the record's slack: the bytes after its last attribute, which still
+    /// hold what the record held before. These are index entries of a small directory, `$FILE_NAME`
     /// attributes that were removed or shortened, and attributes of an earlier file, so they name
     /// deleted, renamed and moved files. They are found like the
     /// [slack entries](crate::indx::IndxRecord::slack_entries) of an index record.
@@ -387,17 +384,12 @@ impl MftEntry {
             record_number: self.header.record_number,
             detail,
         })?;
-        // The first name in the slack often starts at the end marker, 8 bytes earlier: when an
-        // index entry is removed, the marker can land on the parent of the name after it.
-        Ok(scan_slack(
-            &self.data[..end],
-            start - 8,
-            0,
-            SlackOf::FileRecord,
-        ))
+        Ok(scan_slack(&self.data[..end], start, 0, SlackOf::FileRecord))
     }
 
-    /// Where the record's slack starts and ends, or why that can't be told.
+    /// Where the record's slack starts and ends, or why that can't be told. It starts at the end
+    /// marker of the attributes, not after it: when an index entry is removed, the marker can
+    /// land on the parent of the name after it.
     fn slack_bounds(&self) -> std::result::Result<(usize, usize), String> {
         let header = &self.header;
         if !header.is_valid() {
@@ -449,7 +441,7 @@ impl MftEntry {
                 "its size in use ({used}) ends before its attributes do ({attributes_end})"
             ));
         }
-        Ok((used, allocated))
+        Ok((at, allocated))
     }
 
     pub fn is_allocated(&self) -> bool {
@@ -673,7 +665,7 @@ pub(crate) mod tests {
     use crate::attribute::{MftAttribute, MftAttributeType};
     use crate::err::{Error, Result};
     use crate::indx::tests::entry as index_entry;
-    use crate::tests::fixtures::mft_sample;
+    use crate::tests::fixtures::{apply_update_sequence, mft_sample};
     use crate::{MftParser, MftReference};
     use std::io::Cursor;
 
@@ -962,12 +954,7 @@ pub(crate) mod tests {
         r[FIRST_ATTRIBUTE..used].copy_from_slice(&in_use);
         r[used..used + slack.len()].copy_from_slice(slack);
 
-        r[0x30] = 7;
-        for sector in 1..=2 {
-            let end = sector * 512;
-            r.copy_within(end - 2..end, 0x30 + 2 * sector);
-            r[end - 2..end].copy_from_slice(&[7, 0]);
-        }
+        apply_update_sequence(&mut r, 0x30, 7);
         r
     }
 

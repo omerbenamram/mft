@@ -31,9 +31,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `mft_dump --slack-names` writes the file names left in the slack of the records of an `$MFT`, with
   their parent, sizes and timestamps, as CSV, JSON or JSONL: names of deleted, renamed and moved files,
   from index entries and `$FILE_NAME` attributes that a record held before. A row has the record that
-  holds the name, and the same columns for the name as an `$I30` row. `ParentEntryId` is 0 when the end marker of the
-  attributes was written over the parent. A record whose slack cannot be told from its attributes in use,
-  and a `BAAD` record, are reported on stderr and skipped. The Narcos `$MFT` gives 12,893 names from
+  holds the name, and the same columns for the name as an `$I30` row. `ParentEntryId` is 0 when the
+  end marker of the attributes was written over the parent. A record whose slack cannot be told from
+  its attributes in use, and a `BAAD` record, are reported on stderr and skipped. The Narcos `$MFT` gives 12,893 names from
   6,937 of its 127,480 records, and 1,569 of them are in no `$FILE_NAME` attribute of that `$MFT`. In
   the library, `MftEntry::slack_file_names` gives the names of a record or a `SlackError`, and
   `FlatSlackFileName` is the CSV row. Yamato Security added such a scan to their fork of this crate

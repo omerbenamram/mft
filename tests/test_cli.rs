@@ -807,10 +807,9 @@ fn it_dumps_the_names_in_the_slack_of_records() {
 
 #[test]
 fn slack_names_skips_and_reports_a_record_with_a_damaged_size() {
-    let sample = fs::read(mft_sample()).unwrap();
     let d = tempdir().unwrap();
     let path = d.path().join("$MFT");
-    let mut damaged = sample.clone();
+    let mut damaged = fs::read(mft_sample()).unwrap();
     // A size in use of zero, which would make the record's own names look like slack.
     damaged[12995 * 1024 + 0x18..][..4].fill(0);
     fs::write(&path, damaged).unwrap();
@@ -843,9 +842,7 @@ fn slack_names_rejects_what_does_not_apply() {
             .arg(&out)
             .args(args)
             .arg(mft_sample());
-        let output = cmd.output().unwrap();
-        assert!(!output.status.success(), "{args:?}");
-        let stderr = String::from_utf8(output.stderr).unwrap();
+        let stderr = stderr_of_failed_run(&mut cmd);
         assert!(stderr.contains("`--slack-names` doesn't apply"), "{stderr}");
         assert_eq!(fs::read_to_string(&out).unwrap(), "kept");
         assert!(!streams.exists());

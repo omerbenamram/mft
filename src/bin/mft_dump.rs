@@ -682,14 +682,19 @@ impl MftDump {
                 eprintln!("{error}");
             }
             for entry in live.iter().chain(&record.slack_entries()) {
-                let full_path = parser
-                    .as_mut()
-                    .map(|parser| index_entry_path(parser, entry));
                 match &mut sink {
                     Sink::Csv(writer) => {
-                        writer.serialize(FlatIndxEntry::from_entry(&record, entry, full_path))?
+                        let mut row = FlatIndxEntry::from_entry(&record, entry, None);
+                        row.full_path = parser
+                            .as_mut()
+                            .map(|parser| index_entry_path(parser, entry, &row.name));
+                        writer.serialize(row)?
                     }
                     Sink::Text(out) => {
+                        let full_path = parser.as_mut().map(|parser| {
+                            let name = entry.file_name.name.to_utf8_string();
+                            index_entry_path(parser, entry, &name)
+                        });
                         let json_entry = JsonWithPath {
                             full_path,
                             value: &JsonIndxEntry {
@@ -867,12 +872,16 @@ impl MftDump {
 }
 
 /// The full path of the file that an index entry names, in the directory its `$FILE_NAME` gives.
-fn index_entry_path<T: Read + Seek>(parser: &mut MftParser<T>, entry: &IndxEntry<'_>) -> PathBuf {
+/// `name` is the entry's name, which the caller has as text.
+fn index_entry_path<T: Read + Seek>(
+    parser: &mut MftParser<T>,
+    entry: &IndxEntry<'_>,
+    name: &str,
+) -> PathBuf {
     // A slack entry whose header was overwritten names no record; `u64::MAX` is never a real
     // record number, so it never matches the parent.
     let entry_id = entry.mft_reference.map_or(u64::MAX, |r| r.entry);
-    let file_name = &entry.file_name;
-    parser.get_full_path_in_directory(entry_id, &file_name.name.to_utf8_string(), file_name.parent)
+    parser.get_full_path_in_directory(entry_id, name, entry.file_name.parent)
 }
 
 /// Writes the file names left in the slack of `entry`, for `--slack-names`.
@@ -891,14 +900,16 @@ fn write_slack_names<T: Read + Seek>(
         }
     };
     for name in &names {
-        let full_path = Some(index_entry_path(parser, name));
         match sink {
             Sink::Csv(writer) => {
-                writer.serialize(FlatSlackFileName::from_entry(entry, name, full_path))?
+                let mut row = FlatSlackFileName::from_entry(entry, name, None);
+                row.full_path = Some(index_entry_path(parser, name, &row.name));
+                writer.serialize(row)?
             }
             Sink::Text(out) => {
+                let text = name.file_name.name.to_utf8_string();
                 let json_name = JsonWithPath {
-                    full_path,
+                    full_path: Some(index_entry_path(parser, name, &text)),
                     value: &JsonSlackFileName {
                         record_entry_id: entry.header.record_number,
                         record_sequence: entry.header.sequence,

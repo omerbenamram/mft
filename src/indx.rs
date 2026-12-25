@@ -19,9 +19,9 @@ use jiff::Timestamp;
 use serde::Serialize;
 
 use crate::attribute::FileAttributeFlags;
+use crate::attribute::header::END_MARKER;
 use crate::attribute::x30::{FileNameAttr, FileNamespace};
 use crate::attribute::x90::IndexEntryFlags;
-use crate::entry::END_MARKER;
 use crate::err::{Error, Result};
 use crate::impl_serialize_for_bitflags;
 use crate::utils::{read_u16, read_u32, read_u64};
@@ -292,9 +292,16 @@ pub(crate) fn scan_slack(
     record_offset: u64,
     slack_of: SlackOf,
 ) -> Vec<IndxEntry<'_>> {
+    // Slack that was never written is zeros, and no name is found in zeros: a name has a length
+    // and characters. So the scan stops at the last byte that isn't zero.
+    let end = record
+        .iter()
+        .rposition(|&b| b != 0)
+        .map_or(0, |last| last + 1);
+
     let mut entries = Vec::new();
     let mut at = start.next_multiple_of(8);
-    while at + FILE_NAME_HEADER_SIZE <= record.len() {
+    while at + FILE_NAME_HEADER_SIZE <= end {
         if let Some((mut entry, length)) = slack_entry_at(record, at, slack_of) {
             entry.offset += record_offset;
             entries.push(entry);
@@ -515,8 +522,8 @@ impl<R: Read> Iterator for IndxFile<R> {
 
 /// Defines the CSV row of an [`IndxEntry`]: its offset, the given columns for the record that
 /// holds it, and the entry's own columns, which are the same in every such row. This is a macro
-/// because the `csv` crate can't flatten a shared struct into a row, and moving the public fields
-/// of [`FlatIndxEntry`] into one would break its users.
+/// because the entry's columns are public fields of [`FlatIndxEntry`]: moving them into a struct
+/// that both rows hold would break its users.
 macro_rules! flat_indx_entry {
     (
         $(#[$row_attribute:meta])*
@@ -614,6 +621,7 @@ flat_indx_entry! {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::tests::fixtures::apply_update_sequence;
     use std::io::Cursor;
 
     /// A `$FILE_NAME` index entry for `name` in directory 5, created in 2019.
@@ -660,16 +668,23 @@ pub(crate) mod tests {
         r[0x18..0x1C].copy_from_slice(&(0x40u32 - 0x18).to_le_bytes());
         r[0x1C..0x20].copy_from_slice(&((at - 0x18) as u32).to_le_bytes());
         r[0x20..0x24].copy_from_slice(&(4096u32 - 0x18).to_le_bytes());
-        // Update sequence 0x0001: each sector's last two bytes move to the array.
-        r[0x28..0x2A].copy_from_slice(&1u16.to_le_bytes());
-        for sector in 0..8 {
-            let end = (sector + 1) * 512 - 2;
-            let (a, b) = (r[end], r[end + 1]);
-            r[0x2A + 2 * sector] = a;
-            r[0x2B + 2 * sector] = b;
-            r[end..end + 2].copy_from_slice(&1u16.to_le_bytes());
-        }
+        apply_update_sequence(&mut r, 0x28, 1);
         r
+    }
+
+    /// The scan stops at the last byte that isn't zero, which is in the last name.
+    #[test]
+    fn finds_a_bare_name_of_one_character_before_unwritten_slack() {
+        for name in ["a", "\u{100}"] {
+            let bare = entry(0x0002_0000_0000_0041, name, 0).split_off(ENTRY_HEADER_SIZE);
+            let record = IndxRecord::from_buffer(record(&[], &bare), 4096).unwrap();
+            let slack = record.slack_entries();
+            let names: Vec<_> = slack
+                .iter()
+                .map(|e| e.file_name.name.to_utf8_string())
+                .collect();
+            assert_eq!(names, [name]);
+        }
     }
 
     #[test]
