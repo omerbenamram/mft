@@ -41,7 +41,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 - The `mft` library no longer depends on `itertools`, `rand`, `serde_json` and `csv`, and `mft_dump`
-  no longer on `simplelog`, which brought the `time` crate. A clean build on Linux compiles 62
+  no longer on `simplelog`, which brought the `time` crate. A clean build on Linux compiles 61
   crates in place of 82 with the default features, and 22 in place of 38 with
   `default-features = false`.
   In the `mft_dump` logs, debug and trace lines (`-vv`, `-vvv`) no longer show the thread's number,
@@ -136,12 +136,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   another name (a hard link, a symbolic link or another spelling of the path). With
   `--no-confirm-overwrite`, or after a "yes" to its question, it emptied that file and then failed.
   Yamato Security's fork of this crate refuses to overwrite its input, which is what led us to this.
+  Where no file was at the `-f` path when the options were checked, the run only creates a new file.
+  So `-f new/../x.mft`, which leads to an existing file once the run has created `new`, is an error,
+  and so is a symbolic link to a file that does not exist.
 - `mft_dump -f` creates the output file, which empties an existing one, only when the input is open and
   the options are checked. A bad `--ranges`, a missing input or an option that does not apply to the
   input emptied an existing file before the error.
 - `mft_dump` exits with 1 and says "Failed to write the output" when the last write of an `$MFT` dump
-  fails, for example on a full disk. It exited with 0, and up to 64 KiB of the output were missing
-  without a word.
+  fails, for example on a full disk or into a pipe whose reader has gone. It exited with 0, and up to
+  64 KiB of the output were missing without a word. An earlier write that failed was an error already.
 
 ## [0.11.0] - 2026-12-05
 

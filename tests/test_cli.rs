@@ -45,10 +45,10 @@ fn test_it_refuses_to_overwrite_directory() {
     cmd.assert().failure().code(1);
 }
 
-/// Runs `mft_dump` with `args`, checks that it exits with 1, and gives what it printed to stderr.
-fn stderr_of_failed_run(args: &[&OsStr]) -> String {
-    let output = cargo_bin_cmd!("mft_dump").args(args).output().unwrap();
-    assert_eq!(output.status.code(), Some(1), "{args:?}: {output:?}");
+/// Runs `cmd`, checks that it exits with 1, and gives what it printed to stderr.
+fn stderr_of_failed_run(cmd: &mut assert_cmd::Command) -> String {
+    let output = cmd.output().unwrap();
+    assert_eq!(output.status.code(), Some(1), "{cmd:?}: {output:?}");
     String::from_utf8(output.stderr).unwrap()
 }
 
@@ -85,7 +85,7 @@ fn it_refuses_to_overwrite_a_file_it_reads() {
                 &["-f".as_ref()],
             ] {
                 let args = [flags, &[output], inputs].concat();
-                let stderr = stderr_of_failed_run(&args);
+                let stderr = stderr_of_failed_run(cargo_bin_cmd!("mft_dump").args(&args));
                 assert!(
                     stderr.contains("which this run reads: refusing to overwrite it"),
                     "{args:?}: {stderr}"
@@ -96,37 +96,48 @@ fn it_refuses_to_overwrite_a_file_it_reads() {
     }
 }
 
-/// On Unix, `new/../x.mft` names no file until `new` exists, so the first check of the output
-/// can't see what it leads to.
+/// On Unix, `new/../x.mft` names no file until `new` exists, so the check of the output can't
+/// see what it leads to.
 #[test]
-fn it_refuses_a_file_behind_a_directory_that_it_creates() {
+fn it_refuses_a_file_behind_a_directory_that_the_run_creates() {
     let d = tempdir().unwrap();
     let mft = d.path().join("x.mft");
     let evidence = fs::read(mft_sample()).unwrap()[..0x10000].to_vec();
     fs::write(&mft, &evidence).unwrap();
-    let earlier = d.path().join("earlier.csv");
-    fs::write(&earlier, "earlier results").unwrap();
 
-    let through = |new_dir: &str, file: &str| d.path().join(new_dir).join("..").join(file);
-    let arg = OsStr::new;
+    // The run creates the directory for its output, or for the streams that `-e` exports.
+    for (new_dir, export) in [("a", false), ("b", true)] {
+        let new_dir = d.path().join(new_dir);
+        let mut cmd = cargo_bin_cmd!("mft_dump");
+        cmd.args(["--no-confirm-overwrite", "-f"])
+            .arg(new_dir.join("..").join("x.mft"));
+        if export {
+            cmd.arg("-e").arg(&new_dir);
+        }
+        let stderr = stderr_of_failed_run(cmd.arg(&mft));
+        assert!(stderr.contains("refusing to overwrite it"), "{stderr}");
+        assert!(fs::read(&mft).unwrap() == evidence, "{stderr}");
+    }
+}
 
-    let output = through("a", "x.mft");
-    let stderr = stderr_of_failed_run(&[
-        arg("--no-confirm-overwrite"),
-        arg("-f"),
-        output.as_os_str(),
-        mft.as_os_str(),
-    ]);
+/// The run creates a file only where it saw none, and opening through a link would create one
+/// at a place that it has not compared with its inputs.
+#[test]
+#[cfg(unix)]
+fn it_refuses_a_symbolic_link_that_leads_nowhere() {
+    let d = tempdir().unwrap();
+    let target = d.path().join("target.csv");
+    let link = d.path().join("link.csv");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+
+    let mut cmd = cargo_bin_cmd!("mft_dump");
+    cmd.args(["--no-confirm-overwrite", "-f"]).arg(&link);
+    let stderr = stderr_of_failed_run(cmd.arg(mft_sample()));
     assert!(
-        stderr.contains("which this run reads: refusing to overwrite it"),
+        stderr.contains("a symbolic link that leads nowhere"),
         "{stderr}"
     );
-    assert!(fs::read(&mft).unwrap() == evidence);
-
-    // Another existing file is not overwritten without the question, which a test can't answer.
-    let output = through("b", "earlier.csv");
-    stderr_of_failed_run(&[arg("-f"), output.as_os_str(), mft.as_os_str()]);
-    assert_eq!(fs::read_to_string(&earlier).unwrap(), "earlier results");
+    assert!(!target.exists());
 }
 
 #[test]
@@ -154,8 +165,9 @@ fn it_keeps_an_existing_output_when_the_run_cannot_start() {
         &[arg("--input-type"), arg("mft"), arg("--mft"), mft, mft],
     ] {
         for output in [&existing, &new] {
-            let output = [arg("--no-confirm-overwrite"), arg("-f"), output.as_os_str()];
-            stderr_of_failed_run(&[&output, args].concat());
+            let mut cmd = cargo_bin_cmd!("mft_dump");
+            cmd.args(["--no-confirm-overwrite", "-f"]).arg(output);
+            stderr_of_failed_run(cmd.args(args));
         }
         assert_eq!(
             fs::read_to_string(&existing).unwrap(),
@@ -196,13 +208,14 @@ fn it_fails_when_the_last_write_fails() {
 
 #[test]
 #[cfg(unix)]
-fn a_reader_that_stopped_before_the_last_write_is_no_error() {
+fn it_fails_when_the_reader_has_gone_before_the_last_write() {
     for format in ["csv", "json", "jsonl", "bodyfile"] {
         let (reader, writer) = std::io::pipe().unwrap();
         drop(reader);
         let output = short_dump(format).stdout(writer).output().unwrap();
-        assert!(output.status.success(), "{format}: {output:?}");
-        assert!(output.stderr.is_empty(), "{format}: {output:?}");
+        assert_eq!(output.status.code(), Some(1), "{format}: {output:?}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.contains("Failed to write the output"), "{stderr}");
     }
 }
 
@@ -303,8 +316,8 @@ fn a_second_export_does_not_overwrite_the_first() {
     let stream = d.path().join(ZONE_IDENTIFIER);
     fs::write(&stream, "changed since").unwrap();
 
-    let export = ["-e".as_ref(), d.path().as_os_str()];
-    let stderr = stderr_of_failed_run(&[&export[..], &args].concat());
+    let mut cmd = cargo_bin_cmd!("mft_dump");
+    let stderr = stderr_of_failed_run(cmd.arg("-e").arg(d.path()).args(args));
     assert!(
         stderr.contains(&format!("Failed to write stream to {}", stream.display())),
         "{stderr}"
