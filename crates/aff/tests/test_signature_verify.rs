@@ -8,6 +8,7 @@
 use aff::format::{self, AF_SIGNATURE_MODE0, AF_SIGNATURE_MODE1, SIGN256_CERT};
 use aff::{AffImage, AffOpenOptions, SignatureStatus, Verifier};
 use forensic_image::ReadAt as _;
+use std::path::Path;
 
 mod common;
 
@@ -112,8 +113,12 @@ fn signed_afd(added: &[common::Segment]) -> tempfile::TempDir {
 }
 
 fn not_good_in_afd(added: &[common::Segment]) -> Vec<(String, SignatureStatus)> {
-    let dir = signed_afd(added);
-    let mut all = not_good(&AffImage::open(dir.path()).unwrap());
+    not_good_in_dir(signed_afd(added).path())
+}
+
+/// The results of an AFD directory that are not `Good`, and not the one of its bill of materials.
+fn not_good_in_dir(dir: &Path) -> Vec<(String, SignatureStatus)> {
+    let mut all = not_good(&AffImage::open(dir).unwrap());
     all.retain(|(_, status)| *status != SignatureStatus::BillOfMaterials);
     all
 }
@@ -154,23 +159,21 @@ fn a_changed_copy_in_another_file_of_an_afd_is_reported() {
 /// decrypt that page. The image reads the signed copy of the page, and it is longer all the same.
 #[test]
 fn a_copy_that_is_not_decrypted_in_another_file_of_an_afd_is_reported() {
-    let last_page = ("page2/aes256", &[0xAB; 4096][..], 0);
-    let dir = signed_afd(&[]);
-    let another = common::aff1(&[last_page]);
-    std::fs::write(dir.path().join("file_002.aff"), another).unwrap();
+    let with_third_file = |segment: common::Segment| {
+        let dir = signed_afd(&[]);
+        let third = dir.path().join("file_002.aff");
+        std::fs::write(third, common::aff1(&[segment])).unwrap();
+        dir
+    };
 
-    let image = AffImage::open(dir.path()).unwrap();
-    assert_eq!(image.len(), 3 * 4096);
+    let dir = with_third_file(("page2/aes256", &[0xAB; 4096], 0));
+    assert_eq!(AffImage::open(dir.path()).unwrap().len(), 3 * 4096);
     let not_decrypted = ("page2".to_string(), SignatureStatus::NotDecrypted);
-    let mut all = not_good(&image);
-    all.retain(|(_, status)| *status != SignatureStatus::BillOfMaterials);
-    assert_eq!(all, [not_decrypted]);
+    assert_eq!(not_good_in_dir(dir.path()), [not_decrypted]);
 
     // One good copy is enough of a segment that AFFLIB does not keep alike in the files.
-    assert_eq!(
-        not_good_in_afd(&[("badsectors/aes256", &[0xAB; 16], 0)]),
-        []
-    );
+    let dir = with_third_file(("badsectors/aes256", &[0xAB; 16], 0));
+    assert_eq!(not_good_in_dir(dir.path()), []);
 }
 
 /// Without its signature a page can hold anything. The other signatures do not show that.

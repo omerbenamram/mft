@@ -3,9 +3,8 @@
 //! [`AffImage::read_segment`] gives one copy, and each file of an AFD directory can have its own.
 
 use super::AffImage;
-use super::open::Content;
 use super::page::{compression, decode_page, decoded_len};
-use super::segments::Segment;
+use super::segments::SegmentCopy;
 use crate::format;
 use std::borrow::Cow;
 use std::{io, slice};
@@ -16,26 +15,23 @@ impl AffImage {
         self.segments.files.len()
     }
 
-    /// Reads the copy of a segment that the file of this index has.
-    pub(crate) fn read_copy(&self, file: usize, name: &str) -> io::Result<Option<Segment>> {
+    /// Reads the copy of a segment that the file of this index has: its arg and its data.
+    pub(crate) fn read_copy(
+        &self,
+        file: usize,
+        name: &str,
+    ) -> io::Result<SegmentCopy<(u32, Cow<'_, [u8]>)>> {
         if self.raw_page(name).is_some() {
-            return self.read_segment(name);
+            return Ok(match self.read_segment(name)? {
+                Some(page) => SegmentCopy::Read((page.arg, Cow::Owned(page.data))),
+                None => SegmentCopy::Absent,
+            });
         }
         let file = slice::from_ref(&self.segments.files[file]);
-        self.segments.read_from(file, name)
+        self.segments.copy_in(file, name)
     }
 
-    /// Tells whether the file of this index stores the segment `name` only encrypted, while the image
-    /// does not decrypt it. [`AffImage::read_copy`] finds no copy then, and the size of the image
-    /// can still come from that file.
-    pub(crate) fn has_unread_copy(&self, file: usize, name: &str) -> bool {
-        let file = slice::from_ref(&self.segments.files[file]);
-        let stored = self.segments.lookup(file, name).is_some();
-        stored && self.raw_page(name).is_none() && self.segments.readable(file, name).is_none()
-    }
-
-    /// Gives `visit` the bytes that a file's copy of the page segment `name` decodes to, in parts,
-    /// and returns `false` when the file has no copy that the image can read.
+    /// Gives `visit` the bytes that a file's copy of the page segment `name` decodes to, in parts.
     ///
     /// This is the page of AFFLIB's `af_get_page`, which a mode 1 signature covers. The bytes can be
     /// fewer than a page anywhere in the image. In an AFM container they are the page up to the end
@@ -45,25 +41,19 @@ impl AffImage {
         file: usize,
         name: &str,
         visit: &mut dyn FnMut(&[u8]),
-    ) -> io::Result<bool> {
+    ) -> io::Result<SegmentCopy<()>> {
         if let Some((raw, number)) = self.raw_page(name) {
             raw.visit(number, visit)?;
-            return Ok(true);
+            return Ok(SegmentCopy::Read(()));
         }
-        let Some(page) = self.read_copy(file, name)? else {
-            return Ok(false);
-        };
-        visit_page(page.arg, &page.data, self.page_size, visit)?;
-        Ok(true)
-    }
-
-    /// The number of pages that only [`AffImage::read_segment`] knows, and not
-    /// [`AffImage::segment_names`]: those in the raw files of an AFM container.
-    pub(crate) fn raw_page_count(&self) -> u64 {
-        match &*self.content {
-            Content::Pages(_) => 0,
-            Content::Raw(raw) => raw.count(),
-        }
+        Ok(match self.read_copy(file, name)? {
+            SegmentCopy::Read((arg, data)) => {
+                visit_page(arg, &data, self.page_size(), visit)?;
+                SegmentCopy::Read(())
+            }
+            SegmentCopy::Absent => SegmentCopy::Absent,
+            SegmentCopy::NotDecrypted => SegmentCopy::NotDecrypted,
+        })
     }
 }
 

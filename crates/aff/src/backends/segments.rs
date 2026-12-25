@@ -4,6 +4,7 @@ use super::aff1::{Aff1File, StoredSegment};
 use crate::format::AES256_SUFFIX;
 use crate::key::{AffKey, NO_KEY, find_key};
 use crate::{AffOpenOptions, Result};
+use std::borrow::Cow;
 use std::io;
 
 /// A segment of an image. Its data is decrypted when the image decrypts it.
@@ -15,6 +16,29 @@ pub struct Segment {
     pub arg: u32,
     /// Segment data bytes.
     pub data: Vec<u8>,
+}
+
+/// What files have of a segment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum SegmentCopy<T> {
+    /// They do not store the segment.
+    Absent,
+    /// They store the segment encrypted, and the image does not decrypt it.
+    NotDecrypted,
+    /// The segment was read.
+    Read(T),
+}
+
+impl<T> SegmentCopy<T> {
+    /// Applies `f` to what was read.
+    #[cfg(feature = "crypto")]
+    pub(crate) fn map<U>(self, f: impl FnOnce(T) -> U) -> SegmentCopy<U> {
+        match self {
+            Self::Absent => SegmentCopy::Absent,
+            Self::NotDecrypted => SegmentCopy::NotDecrypted,
+            Self::Read(read) => SegmentCopy::Read(f(read)),
+        }
+    }
 }
 
 /// The files of an image and the key to them.
@@ -75,16 +99,6 @@ impl Segments {
         found.min_by_key(|&(_, encrypted)| self.precedence(encrypted))
     }
 
-    /// The segment that is read for `name` from `files`, and whether it is encrypted.
-    pub(super) fn readable<'a>(
-        &self,
-        files: &'a [Aff1File],
-        name: &str,
-    ) -> Option<(StoredSegment<'a>, bool)> {
-        let found = self.lookup(files, name);
-        found.filter(|&(_, encrypted)| !encrypted || self.decrypts())
-    }
-
     /// The names of all stored segments, sorted.
     pub(crate) fn names(&self) -> Vec<String> {
         let mut names: Vec<_> = self.files.iter().flat_map(Aff1File::names).collect();
@@ -96,29 +110,39 @@ impl Segments {
     /// Tells whether [`Segments::read`] would find a segment of this name, without reading its
     /// data: a page segment can hold megabytes.
     pub(crate) fn contains(&self, name: &str) -> bool {
-        self.readable(&self.files, name).is_some()
+        let found = self.lookup(&self.files, name);
+        found.is_some_and(|(_, encrypted)| !encrypted || self.decrypts())
     }
 
     /// Reads segment `name` as AFFLIB's `af_get_seg` does: an image that decrypts takes an encrypted
     /// segment of any file before a plain one.
     pub(crate) fn read(&self, name: &str) -> io::Result<Option<Segment>> {
-        self.read_from(&self.files, name)
+        Ok(match self.copy_in(&self.files, name)? {
+            SegmentCopy::Read((arg, data)) => Some(Segment {
+                name: name.to_string(),
+                arg,
+                data: data.into_owned(),
+            }),
+            SegmentCopy::Absent | SegmentCopy::NotDecrypted => None,
+        })
     }
 
-    /// Reads segment `name` from `files`, which are the files of the image or one of them.
-    pub(super) fn read_from(&self, files: &[Aff1File], name: &str) -> io::Result<Option<Segment>> {
-        let Some((stored, encrypted)) = self.readable(files, name) else {
-            return Ok(None);
+    /// Reads segment `name` from `files`, which are the files of the image or one of them: its arg,
+    /// and its data, which is decrypted when the segment is stored encrypted.
+    pub(super) fn copy_in<'a>(
+        &self,
+        files: &'a [Aff1File],
+        name: &str,
+    ) -> io::Result<SegmentCopy<(u32, Cow<'a, [u8]>)>> {
+        let data = match (self.lookup(files, name), self.decryption_key()) {
+            (None, _) => return Ok(SegmentCopy::Absent),
+            (Some((stored, false)), _) => (stored.arg, Cow::Borrowed(stored.data)),
+            (Some((stored, true)), Ok(key)) => {
+                (stored.arg, Cow::Owned(key.decrypt(name, stored.data)?))
+            }
+            (Some((_, true)), Err(_)) => return Ok(SegmentCopy::NotDecrypted),
         };
-        let data = match self.decryption_key() {
-            Ok(key) if encrypted => key.decrypt(name, stored.data)?,
-            _ => stored.data.to_vec(),
-        };
-        Ok(Some(Segment {
-            name: name.to_string(),
-            arg: stored.arg,
-            data,
-        }))
+        Ok(SegmentCopy::Read(data))
     }
 }
 

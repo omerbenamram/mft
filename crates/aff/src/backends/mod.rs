@@ -17,3 +17,5 @@ mod split_raw;
 
 pub use open::{AffImage, AffOpenOptions, ContainerKind};
 pub use segments::Segment;
+#[cfg(feature = "crypto")]
+pub(crate) use segments::SegmentCopy;

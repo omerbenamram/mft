@@ -18,6 +18,7 @@
 //! # Ok::<(), aff::Error>(())
 //! ```
 
+use crate::backends::SegmentCopy;
 use crate::crypto::pem::certificate_public_key;
 use crate::{AffImage, Result, format};
 use sha2::{Digest as _, Sha256};
@@ -137,46 +138,42 @@ impl<'a> Verifier<'a> {
         }
 
         let Some(certseg) = self.img.read_segment(format::SIGN256_CERT)? else {
-            return self.status_without(format::SIGN256_CERT, SignatureStatus::MissingCertificate);
+            // AFFLIB encrypts the certificate of an encrypted image too.
+            let encrypted = format!("{}{}", format::SIGN256_CERT, format::AES256_SUFFIX);
+            return Ok(if self.img.has_segment(&encrypted)? {
+                SignatureStatus::NotDecrypted
+            } else {
+                SignatureStatus::MissingCertificate
+            });
         };
-
         let public_key = certificate_public_key(&certseg.data)?;
 
-        let digests = self.digests(segname, sigmode)?;
-        // One copy is enough for the segments that differ between files, so the others do not count.
-        let one_is_enough = DIFFERS_BETWEEN_FILES.contains(&segname) && !digests.is_empty();
-        let files = 0..self.img.file_count();
-        if !one_is_enough
-            && files
-                .into_iter()
-                .any(|file| self.img.has_unread_copy(file, segname))
-        {
-            return Ok(SignatureStatus::NotDecrypted);
-        }
-        if digests.is_empty() {
-            return Ok(SignatureStatus::MissingSegment);
-        }
-
-        // The only reason to fail is that the signature is not one of this key and digest: it
-        // can have any length and content.
-        let fits = |digest: &[u8; 32]| {
-            let verified = public_key.pkcs1v15_verify_prehash::<Sha256>(digest, &sig.data);
-            verified.is_ok()
+        let copies = self.digests(segname, sigmode)?;
+        let statuses = copies.into_iter().map(|copy| match copy {
+            // The only reason to fail is that the signature is not one of this key and digest: it
+            // can have any length and content.
+            SegmentCopy::Read(digest) => {
+                match public_key.pkcs1v15_verify_prehash::<Sha256>(&digest, &sig.data) {
+                    Ok(()) => SignatureStatus::Good,
+                    Err(_) => SignatureStatus::Bad,
+                }
+            }
+            _ => SignatureStatus::NotDecrypted,
+        });
+        let severity = |status: &SignatureStatus| match status {
+            SignatureStatus::Good => 0,
+            SignatureStatus::Bad => 1,
+            _ => 2,
         };
         // Every copy must fit. The image has the largest size that any of its files gives, and
         // another program can read another copy than this crate does. That goes for a copy that the
         // image cannot decrypt too: a file without `imagesize` gives the end of its last page.
-        let ok = if DIFFERS_BETWEEN_FILES.contains(&segname) {
-            digests.iter().any(fits)
+        let status = if DIFFERS_BETWEEN_FILES.contains(&segname) {
+            statuses.min_by_key(severity)
         } else {
-            digests.iter().all(fits)
+            statuses.max_by_key(severity)
         };
-
-        Ok(if ok {
-            SignatureStatus::Good
-        } else {
-            SignatureStatus::Bad
-        })
+        Ok(status.unwrap_or(SignatureStatus::MissingSegment))
     }
 
     /// Verifies the signature of every segment of a signed image, as AFFLIB's `affverify` does.
@@ -241,42 +238,30 @@ impl<'a> Verifier<'a> {
             .map(|name| self.verify_segment(&name).map(|status| (name, status)))
     }
 
-    /// The status of a signature when the image has no segment `name` to read: `NotDecrypted`
-    /// when it stores the segment encrypted, and else `missing`.
-    fn status_without(&self, name: &str, missing: SignatureStatus) -> Result<SignatureStatus> {
-        let encrypted = format!("{name}{}", format::AES256_SUFFIX);
-        Ok(if self.img.has_segment(&encrypted)? {
-            SignatureStatus::NotDecrypted
-        } else {
-            missing
-        })
-    }
-
-    /// The SHA-256 hashes that a signature of the segment `name` can cover, one for each different
-    /// copy that the files of the image have.
+    /// What a signature of the segment `name` can cover: for each different copy that the files of
+    /// the image have, its SHA-256 hash, or that the image does not decrypt it.
     ///
     /// AFFLIB signs the name with the zero that ends it, the arg in network byte order, and the
     /// data. In mode 1 the arg of a page is 0, and the data is the page as AFFLIB's `af_get_page`
     /// gives it. That is what the page segment holds: it has no zeros up to the page size.
-    fn digests(&self, name: &str, mode: u32) -> Result<BTreeSet<[u8; 32]>> {
+    fn digests(&self, name: &str, mode: u32) -> Result<BTreeSet<SegmentCopy<[u8; 32]>>> {
         let named = Sha256::new().chain_update(name).chain_update([0]);
         let is_page = mode == format::AF_SIGNATURE_MODE1 && format::page_number(name).is_some();
         let mut digests = BTreeSet::new();
         for file in 0..self.img.file_count() {
             let mut digest = named.clone();
-            let found = if is_page {
+            let copy = if is_page {
                 digest.update([0; 4]);
                 let mut hash = |part: &[u8]| digest.update(part);
                 self.img.visit_page_copy(file, name, &mut hash)?
-            } else if let Some(segment) = self.img.read_copy(file, name)? {
-                digest.update(segment.arg.to_be_bytes());
-                digest.update(&segment.data);
-                true
             } else {
-                false
+                self.img.read_copy(file, name)?.map(|(arg, data)| {
+                    digest.update(arg.to_be_bytes());
+                    digest.update(&data);
+                })
             };
-            if found {
-                digests.insert(digest.finalize().into());
+            if copy != SegmentCopy::Absent {
+                digests.insert(copy.map(|()| digest.finalize().into()));
             }
         }
         Ok(digests)
