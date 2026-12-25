@@ -56,7 +56,9 @@ The exit status also applies to `--json`.
   and completed files. `--json` prints that report even when it could not be saved.
 - **2** means the command-line arguments were invalid.
 - **3** means partial results were written. The scan skipped a volume or file, a read failed,
-  or the rebuild lost data. Check `recover.incomplete` for the whole run.
+  the rebuild lost data, or the carve gave up its search for the rest of a chunk in pieces.
+  `rebuild.inputs` counts those chunks as `searches_stopped`. Check `recover.incomplete` for
+  the whole run.
   `rebuild.incomplete` covers only the inputs passed to the rebuild.
 
 ## Library

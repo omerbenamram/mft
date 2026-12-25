@@ -197,8 +197,10 @@ pub struct Report {
 #[derive(Debug, Clone, Serialize)]
 #[non_exhaustive]
 pub struct RecoveryReport {
-    /// A volume, file or record was skipped or could not be read in full, or the rebuild
-    /// reported losses. Gaps in record IDs alone do not imply an incomplete recovery.
+    /// A volume, file or record was skipped or could not be read in full, the rebuild reported
+    /// losses, or the carve stopped looking for the rest of a cut chunk at a limit
+    /// ([`RebuildReport::searches_stopped`]). Gaps in record IDs alone do not imply an
+    /// incomplete recovery.
     pub incomplete: bool,
     /// The image's size in bytes.
     pub image_size: u64,

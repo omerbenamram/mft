@@ -1,6 +1,7 @@
 //! The `evtx-recover` command.
 
 use assert_cmd::Command;
+use forensic_image::ReadAt;
 
 mod common;
 use common::unpack;
@@ -96,6 +97,51 @@ fn prints_a_summary_and_writes_the_logs() {
     assert!(!stdout.contains("1 files,"), "{stdout}");
     assert!(!stdout.contains("rebuild-report.json"));
     assert!(out_dir.join("Security_temporal.evtx").exists());
+}
+
+#[test]
+fn a_carve_that_gives_up_on_a_cut_chunk_is_partial_and_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    // A chunk of `sysmon.evtx`, which the volume at 1 MiB holds in two halves outside any file
+    // (`make_fixtures.sh`).
+    let disk = disk_image::Image::open(unpack("disk.vmdk", dir.path())).unwrap();
+    let mut chunk = vec![0; 64 * 1024];
+    let (first, second) = chunk.split_at_mut(32 * 1024);
+    disk.read_exact_at((8 << 20) - (512 << 10), first).unwrap();
+    disk.read_exact_at((8 << 20) - (128 << 10), second).unwrap();
+    // Its first 8 KiB, then 48 pieces that each continue it a little and do not complete it. That
+    // is more than the carve tries.
+    let (start, rest) = chunk.split_at(8 * 1024);
+    let changed = rest.windows(4).position(|w| w == b"**\0\0").unwrap() + 16;
+    let mut image = vec![0; 4096];
+    image.extend_from_slice(start);
+    for n in 1..=48 {
+        image.resize(image.len().next_multiple_of(4096) + 4096, 0);
+        let piece = image.len();
+        image.extend_from_slice(&rest[..2048 + n * 600]);
+        image[piece + changed] ^= 0x20;
+    }
+    let path = dir.path().join("cut.raw");
+    std::fs::write(&path, image).unwrap();
+
+    let out_dir = dir.path().join("out");
+    let out = Command::cargo_bin("evtx-recover")
+        .unwrap()
+        .arg(&path)
+        .arg("-o")
+        .arg(&out_dir)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(3), "{stdout}");
+    assert!(
+        stdout.contains("The search for the rest of 1 cut chunk stopped at its limit"),
+        "{stdout}"
+    );
+    let report = std::fs::read(out_dir.join("recover-report.json")).unwrap();
+    let report: serde_json::Value = serde_json::from_slice(&report).unwrap();
+    assert_eq!(report["rebuild"]["inputs"][0]["searches_stopped"], 1);
+    assert_eq!(report["recover"]["incomplete"], true);
 }
 
 #[test]

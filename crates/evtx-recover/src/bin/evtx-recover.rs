@@ -396,6 +396,13 @@ fn summary(cli: &Cli, report: &Report) -> String {
             count(rebuild.unreadable_bytes(), "byte")
         );
     }
+    if rebuild.searches_stopped() > 0 {
+        let _ = writeln!(
+            w,
+            "  The search for the rest of {} stopped at its limit: the image can hold more records of it",
+            count(rebuild.searches_stopped(), "cut chunk")
+        );
+    }
     for log in logs {
         let name = match &log.name {
             Some(log) if log.channel.is_empty() => {
