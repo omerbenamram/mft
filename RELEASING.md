@@ -55,12 +55,12 @@ on the release is never replaced, so each of these steps adds only what is missi
    ```sh
    (
      set -e
-     VERSION=vX.Y.Z
-     GIT_LFS_SKIP_SMUDGE=1 git clone --depth 1 --branch "$VERSION" \
-       https://github.com/omerbenamram/mft "/tmp/mft-$VERSION"
-     cd "/tmp/mft-$VERSION"
+     TAG=vX.Y.Z
+     GIT_LFS_SKIP_SMUDGE=1 git clone --depth 1 --branch "$TAG" \
+       https://github.com/omerbenamram/mft "/tmp/mft-$TAG"
+     cd "/tmp/mft-$TAG"
      scripts/build_macos_release.sh aarch64-apple-darwin x86_64-apple-darwin
-     gh release upload "$VERSION" dist/*
+     gh release upload "$TAG" dist/*
    )
    ```
 
