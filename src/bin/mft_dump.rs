@@ -20,9 +20,9 @@ use anyhow::anyhow;
 use anyhow::{Context, Error, Result};
 use sonic_rs as sonic_json;
 use std::backtrace::Backtrace;
+use std::collections::HashSet;
 use std::fmt;
 use std::fs::File;
-use std::hash::{BuildHasher as _, RandomState};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
@@ -440,6 +440,7 @@ impl MftDump {
             None => Box::new(0..number_of_entries as usize) as Box<dyn Iterator<Item = usize>>,
         };
 
+        let mut exported = HashSet::new();
         let mut failed_streams = 0u64;
         for i in entries {
             let entry = parser.get_entry(i as u64);
@@ -469,6 +470,9 @@ impl MftDump {
             };
 
             if let Some(data_streams_dir) = &self.data_streams_output
+                // `--ranges` can name a record twice. Its streams are exported once: the second
+                // time, its own files would be in the way.
+                && (self.ranges.is_none() || exported.insert(i))
                 // An extension record's streams are exported with its base entry, under the
                 // file's path. Only an extension that its base entry doesn't list exports its own.
                 && (entry.header.is_base_record() || !is_listed_by_its_base(&mut parser, &entry))
@@ -476,7 +480,7 @@ impl MftDump {
             {
                 let sanitized_path = sanitized(&path.to_string_lossy());
 
-                for (i, (name, stream)) in std::iter::once(&entry)
+                for (stream_number, (name, stream)) in std::iter::once(&entry)
                     .chain(&extensions)
                     .flat_map(|record| record.iter_attributes())
                     .filter_map(|a| a.ok())
@@ -496,12 +500,18 @@ impl MftDump {
                     })
                     .enumerate()
                 {
-                    let file_name =
-                        stream_file_name(&sanitized_path, random_bits(), i, &name.to_utf8_string());
+                    let file_name = stream_file_name(
+                        &sanitized_path,
+                        entry.header.record_number,
+                        entry.header.sequence,
+                        stream_number,
+                        &name.to_utf8_string(),
+                    );
                     let data_stream_path = data_streams_dir.join(file_name);
 
                     // One stream that can't be written doesn't end the dump: the run goes on
-                    // and fails at its end. `create_new` never overwrites an earlier export.
+                    // and fails at its end. `create_new` never overwrites an earlier export, nor
+                    // the stream of another file whose crafted name gives the same file name.
                     if let Err(e) = File::create_new(&data_stream_path)
                         .and_then(|mut f| f.write_all(stream.data()))
                     {
@@ -908,12 +918,6 @@ impl log::Log for StderrLogger {
     fn flush(&self) {}
 }
 
-/// 48 random bits, which keep the names of exported streams apart. The standard library has no
-/// other source of random numbers than the keys of its hash maps.
-fn random_bits() -> u64 {
-    RandomState::new().hash_one(()) >> 16
-}
-
 /// Replaces what can't be part of a file name on some platform: path separators and the other
 /// characters Windows reserves (an NTFS volume written by another system can hold them), and
 /// control characters.
@@ -945,17 +949,20 @@ fn truncated(s: &str, max_len: usize) -> &str {
 }
 
 /// The file name an exported stream is written to:
-/// `{path}__{random}_{stream_number}_{stream_name}.dontrun`, with `random` as 12 hex digits. The
-/// path and the stream's name are cut so that the whole name fits in [`MAX_FILE_NAME_LEN`].
+/// `{path}__{entry}-{sequence}_{stream_number}_{stream_name}.dontrun`. `entry` and `sequence` are
+/// the numbers of the record that `stream_number` counts in, so they keep the names apart and are
+/// the same on every run. The path and the stream's name are cut so that the whole name fits in
+/// [`MAX_FILE_NAME_LEN`].
 fn stream_file_name(
     sanitized_path: &str,
-    random: u64,
+    entry: u64,
+    sequence: u16,
     stream_number: usize,
     stream_name: &str,
 ) -> String {
     let stream_name = sanitized(stream_name);
     let stream_name = truncated(&stream_name, MAX_STREAM_NAME_LEN);
-    let suffix = format!("__{random:012X}_{stream_number}_{stream_name}.dontrun");
+    let suffix = format!("__{entry}-{sequence}_{stream_number}_{stream_name}.dontrun");
     let path = truncated(
         sanitized_path,
         MAX_FILE_NAME_LEN.saturating_sub(suffix.len()),
@@ -1021,8 +1028,9 @@ fn main() -> Result<()> {
                 .short('e')
                 .action(ArgAction::Set)
                 .help(indoc!("Writes resident data streams to the given directory.
-                             Resident streams will be named like - `{path}__<random_bytes>_{stream_number}_{stream_name}.dontrun`
-                             random is added to prevent collisions.")),
+                             Resident streams will be named like - `{path}__{entry}-{sequence}_{stream_number}_{stream_name}.dontrun`,
+                             with the entry and sequence numbers of the file's record, so every run gives the same names.
+                             Never overwrites a file: give each run a directory of its own.")),
         )
         .arg(
             Arg::new("hard-link-rows")
@@ -1109,19 +1117,31 @@ mod tests {
     fn stream_file_names_fit_and_have_no_separators() {
         // 150 three-byte characters of path, and a stream name with separators.
         let path = "\u{65E5}".repeat(150);
-        let name = stream_file_name(&path, 0x0123_4567_89AB, 3, "a/b\\c\u{0}d:e?");
+        let name = stream_file_name(&path, 12938, 3, 1, "a/b\\c\u{0}d:e?");
         assert!(name.len() <= MAX_FILE_NAME_LEN, "{} bytes", name.len());
-        assert!(name.ends_with("__0123456789AB_3_a_b_c_d_e_.dontrun"));
+        assert!(name.ends_with("__12938-3_1_a_b_c_d_e_.dontrun"));
         assert!(!name.contains(['/', '\\']));
 
-        // A stream name as long as NTFS allows still leaves room for some of the path.
-        let name = stream_file_name("dir_file.txt", 0x0123_4567_89AB, 0, &"\u{65E5}".repeat(255));
+        // A stream name as long as NTFS allows still leaves room for some of the path, whatever
+        // the numbers.
+        let name = stream_file_name(
+            "dir_file.txt",
+            u64::MAX,
+            u16::MAX,
+            usize::MAX,
+            &"\u{65E5}".repeat(255),
+        );
         assert!(name.len() <= MAX_FILE_NAME_LEN);
-        assert!(name.starts_with("dir_file.txt__0123456789AB_0_\u{65E5}"));
+        assert!(name.starts_with(&format!(
+            "dir_file.txt__{}-{}_{}_\u{65E5}",
+            u64::MAX,
+            u16::MAX,
+            usize::MAX
+        )));
 
         assert_eq!(
-            stream_file_name("a_b.txt", 0x0123_4567_89AB, 0, ""),
-            "a_b.txt__0123456789AB_0_.dontrun"
+            stream_file_name("a_b.txt", 5, 7, 0, ""),
+            "a_b.txt__5-7_0_.dontrun"
         );
     }
 

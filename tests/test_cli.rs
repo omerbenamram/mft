@@ -7,6 +7,7 @@ use std::ffi::OsStr;
 use std::fs;
 use std::fs::File;
 use std::io::{Read, Write};
+use std::path::Path;
 use tempfile::tempdir;
 
 #[test]
@@ -223,6 +224,78 @@ fn test_it_exports_resident_streams() {
     for f in fs::read_dir(d.path()).unwrap() {
         assert!(f.unwrap().metadata().unwrap().len() > 0);
     }
+}
+
+/// Runs `mft_dump -e dir` with `args`, and gives the names of the files in `dir`, sorted.
+fn export_streams(dir: &Path, args: &[&OsStr]) -> Vec<String> {
+    let mut cmd = cargo_bin_cmd!("mft_dump");
+    cmd.args(["-o", "csv", "-e"]).arg(dir).args(args);
+    cmd.assert().success();
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .unwrap()
+        .map(|f| f.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+/// The one resident stream of record 12938 of the sample, whose sequence number is 3.
+const ZONE_IDENTIFIER: &str = "[Orphaned]_winzip120[1].exe__12938-3_0_Zone.Identifier.dontrun";
+
+#[test]
+fn exported_streams_have_the_same_names_on_every_run() {
+    let d = tempdir().unwrap();
+    let sample = mft_sample();
+    let first = export_streams(&d.path().join("first"), &[sample.as_os_str()]);
+    let second = export_streams(&d.path().join("second"), &[sample.as_os_str()]);
+    assert!(first == second);
+    assert!(first.iter().any(|name| name == ZONE_IDENTIFIER));
+}
+
+#[test]
+fn a_record_that_is_named_twice_exports_its_streams_once() {
+    let d = tempdir().unwrap();
+    let sample = mft_sample();
+    let ranges = ["-r".as_ref(), "12938,12937-12938".as_ref()];
+    let names = export_streams(d.path(), &[&ranges[..], &[sample.as_os_str()]].concat());
+    assert_eq!(names, [ZONE_IDENTIFIER]);
+}
+
+#[test]
+fn a_second_export_does_not_overwrite_the_first() {
+    let d = tempdir().unwrap();
+    let sample = mft_sample();
+    let args = ["-r".as_ref(), "12938".as_ref(), sample.as_os_str()];
+    export_streams(d.path(), &args);
+    let stream = d.path().join(ZONE_IDENTIFIER);
+    fs::write(&stream, "changed since").unwrap();
+
+    let export = ["-e".as_ref(), d.path().as_os_str()];
+    let stderr = stderr_of_failed_run(&[&export[..], &args].concat());
+    assert!(
+        stderr.contains(&format!("Failed to write stream to {}", stream.display())),
+        "{stderr}"
+    );
+    assert_eq!(fs::read_to_string(&stream).unwrap(), "changed since");
+}
+
+#[test]
+fn an_extension_record_that_its_base_does_not_list_exports_under_its_own_number() {
+    // Record 12938 of the sample as record 1, which says that it extends the root directory.
+    let mut mft = fs::read(mft_sample()).unwrap();
+    mft.copy_within(12938 * 1024..12939 * 1024, 1024);
+    mft.truncate(16 * 1024);
+    mft[1024 + 0x20..1024 + 0x28].copy_from_slice(&0x0005_0000_0000_0005u64.to_le_bytes());
+    let d = tempdir().unwrap();
+    let path = d.path().join("x.mft");
+    fs::write(&path, mft).unwrap();
+
+    let names = export_streams(&d.path().join("streams"), &[path.as_os_str()]);
+    let expected = "winzip120[1].exe__1-3_0_Zone.Identifier.dontrun";
+    assert!(
+        names.iter().any(|name| name.ends_with(expected)),
+        "{names:?}"
+    );
 }
 
 #[test]

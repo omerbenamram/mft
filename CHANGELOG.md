@@ -54,6 +54,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   iteration counts over 10,000,000. The error names the reason.
 - `aff-cat`, `aff-info` and `aff-verify` refuse an encrypted `--unseal-keyfile` with an error in place
   of asking for its passphrase on the terminal.
+- `mft_dump -e` gives an exported stream the same file name on every run:
+  `{path}__{entry}-{sequence}_{stream_number}_{stream_name}.dontrun`, with the entry and sequence
+  numbers of the file's record in decimal. The name was
+  `{path}__{random}_{stream_number}_{stream_name}.dontrun`, with 12 random hex digits, so a script that
+  reads the names must change. Two exports can now be compared with `diff -r`, and a name says
+  which record the stream came from. The idea is from Yamato Security's fork of this crate, which
+  has used this form since October 2026.
+  A second run into the same directory reports each stream that is already there and exits with 1,
+  where it wrote a second copy: give each run a directory of its own. A record that `--ranges` names
+  twice is exported once.
 
 ### Fixed
 - `ntfs-info` and `ntfs-mount` use every RSA key of a `--pfx` file, each with its own certificate.

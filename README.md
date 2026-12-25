@@ -45,7 +45,7 @@ mft_dump -e streams/ -o csv -f /dev/null --no-confirm-overwrite '$MFT'   # write
 
 Quote `'$MFT'` in a Unix shell, or it expands to nothing. `mft_dump --help` lists every option.
 
-A resident stream is one small enough to be stored inside the MFT record, up to about 700 bytes in the usual 1024-byte record. `-e` gets those back without the disk image: `Zone.Identifier` streams, small scripts, `desktop.ini` files. Each is written with a `.dontrun` extension.
+A resident stream is one small enough to be stored inside the MFT record, up to about 700 bytes in the usual 1024-byte record. `-e` gets those back without the disk image: `Zone.Identifier` streams, small scripts, `desktop.ini` files. Each file is named `{path}__{entry}-{sequence}_{stream_number}_{stream_name}.dontrun`, such as `[Orphaned]_winzip120[1].exe__12938-3_0_Zone.Identifier.dontrun`, with the entry and sequence numbers of its record. The names are the same on every run, so `diff -r` compares two exports. `-e` never overwrites a file: give each run a directory of its own.
 
 The other NTFS files go through the same command. `mft_dump` tells them apart by their first bytes, and `--input-type` overrides that:
 
