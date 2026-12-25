@@ -342,6 +342,14 @@ fn summary(cli: &Cli, report: &Report) -> String {
                     records.outside_allocated_evtx_files,
                     records.partly_inside,
                 );
+                if chunks.compressed_unknown > 0 {
+                    let _ = writeln!(
+                        w,
+                        "  not placed: {} whose range is partly in allocated .evtx files (the \
+                         range can include clusters between the chunk's pieces)",
+                        count(chunks.compressed_unknown, "compressed chunk")
+                    );
+                }
             } else {
                 let _ = writeln!(
                     w,
@@ -396,11 +404,17 @@ fn summary(cli: &Cli, report: &Report) -> String {
             count(rebuild.unreadable_bytes(), "byte")
         );
     }
-    if rebuild.searches_stopped() > 0 {
+    let stopped = rebuild.searches_stopped();
+    if stopped > 0 {
         let _ = writeln!(
             w,
-            "  The search for the rest of {} stopped at its limit: the image can hold more records of it",
-            count(rebuild.searches_stopped(), "cut chunk")
+            "  The search for the rest of {} stopped at its limit: records of {} may be missing",
+            count(stopped, "cut chunk"),
+            if stopped == 1 {
+                "that chunk"
+            } else {
+                "those chunks"
+            }
         );
     }
     for log in logs {

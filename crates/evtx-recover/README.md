@@ -56,9 +56,9 @@ The exit status also applies to `--json`.
   and completed files. `--json` prints that report even when it could not be saved.
 - **2** means the command-line arguments were invalid.
 - **3** means partial results were written. The scan skipped a volume or file, a read failed,
-  the rebuild lost data, or the carve gave up its search for the rest of a chunk in pieces.
-  `rebuild.inputs` counts those chunks as `searches_stopped`. Check `recover.incomplete` for
-  the whole run.
+  the rebuild lost data, or the carve stopped its search for the rest of a cut chunk at its
+  limit (`searches_stopped` in `rebuild.inputs`). A cut chunk is one that goes on somewhere
+  else in the image. Check `recover.incomplete` for the whole run.
   `rebuild.incomplete` covers only the inputs passed to the rebuild.
 
 ## Library
@@ -101,7 +101,12 @@ On failure, `Error::report()` returns the partial report when one is available.
   `.evtx` files, partly, or outside them (in free clusters, deleted files among them, in other
   files, or outside any volume read). When a file limit or a read failure leaves the map of
   allocated files incomplete, `chunks_by_place` and `lone_records_by_place` are `null`. The
-  totals still count all chunks and lone records found.
+  totals still count all chunks and lone records found. A chunk that NTFS compressed is read
+  from a range that can include clusters between its pieces, which Windows leaves free and
+  which are not the chunk's. When such a range is partly in allocated files, the report
+  cannot say where the chunk's own bytes are, and counts it as `compressed_unknown`. That
+  happens to many chunks of a compressed log on a volume that Windows wrote, allocated or
+  not.
 - **Deleted files.** A deleted file is read from the clusters its MFT record names. Those
   clusters may now hold another file's data. `clusters_now_in_use` counts those that
   `$Bitmap` marks in use. The rebuild keeps only what reads as EVTX chunks. Of
