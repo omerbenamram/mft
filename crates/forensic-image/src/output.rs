@@ -14,6 +14,9 @@
 //!
 //! Everything else is refused and left as it is: a file with data, a directory, a disk or another
 //! device, and a symbolic link to a file that does not exist.
+//!
+//! A partial output is data too, and the rule would refuse the next run onto it. [`write`] takes
+//! back what a failed run wrote.
 
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io;
@@ -78,10 +81,40 @@ pub fn check(path: impl AsRef<Path>) -> Result<(), Error> {
 ///
 /// Opening a named pipe waits until a process opens it for reading.
 pub fn create(path: impl AsRef<Path>) -> Result<File, Error> {
+    create_or_open(path.as_ref()).map(|(file, _)| file)
+}
+
+/// Opens `path` as [`create`] does, and fills the file with `write`.
+///
+/// When `write` fails, nothing that it wrote stays at `path`: a partial file would look like the
+/// whole output, and the next run onto it would be refused. A file that this call created is
+/// removed, and one that was there before, which was empty, is emptied again.
+pub fn write<T, E: From<Error>>(
+    path: impl AsRef<Path>,
+    write: impl FnOnce(&mut File) -> Result<T, E>,
+) -> Result<T, E> {
     let path = path.as_ref();
+    let (mut file, is_new) = create_or_open(path)?;
+    let written = write(&mut file);
+    if written.is_err() {
+        // The error of `write` is the one to report, whatever happens here.
+        if is_new {
+            // Windows removes no file that is open.
+            drop(file);
+            let _ = fs::remove_file(path);
+        } else {
+            let _ = file.set_len(0);
+        }
+    }
+    written
+}
+
+/// The file that [`create`] opens, and whether this call created it.
+fn create_or_open(path: &Path) -> Result<(File, bool), Error> {
     // With `create_new`, the open fails when a file has appeared since the check.
     let is_new = !exists(path)?;
-    open(path, OpenOptions::new().write(true).create_new(is_new))
+    let file = open(path, OpenOptions::new().write(true).create_new(is_new))?;
+    Ok((file, is_new))
 }
 
 /// Looks at what is at `path`, without opening it: whether an empty file or a pipe is there
@@ -176,6 +209,50 @@ mod tests {
         check(file.path()).unwrap();
         create(file.path()).unwrap().write_all(b"out").unwrap();
         assert_eq!(fs::read(file.path()).unwrap(), b"out");
+    }
+
+    /// Writes a part of an output and then fails, as a run does whose input ends early.
+    fn write_a_part_and_fail(file: &mut File) -> io::Result<()> {
+        file.write_all(b"a part")?;
+        Err(io::Error::other("the input ended early"))
+    }
+
+    #[test]
+    fn a_write_returns_what_its_writer_returns() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("new");
+        let written = write(&path, |file| file.write_all(b"out").map(|()| 3));
+        assert_eq!(written.unwrap(), 3);
+        assert_eq!(fs::read(&path).unwrap(), b"out");
+    }
+
+    #[test]
+    fn a_failed_write_removes_the_file_that_it_created() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("new");
+        let error = write(&path, write_a_part_and_fail).unwrap_err();
+        assert_eq!(error.to_string(), "the input ended early");
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_failed_write_empties_again_the_empty_file_that_was_there() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        write(file.path(), write_a_part_and_fail).unwrap_err();
+        assert_eq!(fs::read(file.path()).unwrap(), b"");
+    }
+
+    #[test]
+    fn a_write_refuses_a_file_with_data_before_its_writer_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("image");
+        fs::write(&path, b"evidence").unwrap();
+        let error = write(&path, |_| -> io::Result<()> {
+            panic!("the writer must not run")
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&path).unwrap(), b"evidence");
     }
 
     #[test]

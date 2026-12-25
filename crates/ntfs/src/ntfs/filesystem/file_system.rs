@@ -7,6 +7,7 @@ use crate::ntfs::efs::{EfsFekDecryptor, EfsMetadataV1, EfsRsaKeyBag};
 use crate::ntfs::index::{IndexRoot, IndexValueFlags, apply_index_record_fixups};
 use crate::ntfs::name::{FileNameKey, UpcaseTable, eq_case_insensitive_ntfs, eq_case_sensitive};
 use crate::ntfs::{Error, Result, Volume};
+use forensic_image::output;
 use md5::{Digest as _, Md5};
 use mft::attribute::AttributeDataFlags;
 use mft::attribute::MftAttributeType;
@@ -407,19 +408,25 @@ impl FileSystem {
 
     /// Exports the default unnamed `$DATA` stream to `out`, streaming in chunks.
     ///
+    /// `out` is written only where no data is, by the rule of [`forensic_image::output`]: a file
+    /// that holds data is refused and left as it is, because it could be the image. An export
+    /// that fails leaves nothing of the stream at `out`.
+    ///
     /// This avoids allocating the entire file into memory and supports:
     /// - resident and non-resident data
     /// - sparse regions (left as holes in the output file, which read back as zeros)
     /// - NTFS-compressed `$DATA`
     pub fn export_file_default_stream_to_path(&self, entry_id: u64, out: &Path) -> Result<()> {
+        // Refuse the path before anything is read: `out` could be the image. The file is created
+        // once the stream is found, so that an entry without one leaves no empty file.
+        output::check(out)?;
+
         let entry = self.volume.read_mft_entry(entry_id)?;
         if entry.is_dir() {
             return Err(Error::InvalidData {
                 message: format!("entry {entry_id} is a directory"),
             });
         }
-
-        let mut f = File::create(out)?;
 
         // If this is an extension record, follow to the base record first (mirrors `collect_data_extents`).
         let base_entry_id = if entry.header.base_reference.entry != 0 {
@@ -448,8 +455,7 @@ impl FileSystem {
                     .ok_or_else(|| Error::InvalidData {
                         message: "resident data out of bounds".to_string(),
                     })?;
-                f.write_all(data)?;
-                return Ok(());
+                return output::write(out, |f| Ok(f.write_all(data)?));
             }
         }
 
@@ -467,16 +473,17 @@ impl FileSystem {
         // data length or the end of the mapping pairs) are skipped in the output file instead
         // of being written out as zeros, so the work is bounded by the clusters the image
         // really stores, not by the sizes the attribute claims.
-        self.for_each_piece(&data_extents, sizes, |piece| {
-            match piece {
-                StreamPiece::Data(bytes) => f.write_all(bytes)?,
-                StreamPiece::Hole(len) => seek_forward(&mut f, len)?,
-            }
+        output::write(out, |f| {
+            self.for_each_piece(&data_extents, sizes, |piece| {
+                match piece {
+                    StreamPiece::Data(bytes) => f.write_all(bytes)?,
+                    StreamPiece::Hole(len) => seek_forward(f, len)?,
+                }
+                Ok(())
+            })?;
+            f.set_len(sizes.file)?;
             Ok(())
-        })?;
-        f.set_len(sizes.file)?;
-
-        Ok(())
+        })
     }
 
     /// Reads a `$DATA` stream of a file entry into memory.

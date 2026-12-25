@@ -1,6 +1,6 @@
 use assert_cmd::cargo::cargo_bin_cmd;
 use predicates::str::contains;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// Runs `ntfs-info -B <output> <image>`, and checks that the bodyfile has the root directory.
 fn assert_bodyfile_is_written(image: &Path, output: &Path) {
@@ -107,19 +107,6 @@ fn ntfsinfo_usn_n_a_is_success() {
         .stdout(contains("USN change journal: N/A"));
 }
 
-/// Copies the raw image fixture into `dir`, so that a test never points an output at the fixture.
-/// Returns the copy and its bytes, or `None` when the fixture is missing.
-fn copy_raw_image(dir: &tempfile::TempDir) -> Option<(PathBuf, Vec<u8>)> {
-    let fixture = common::undelete7_fixture_path("7-ntfs-undel.dd");
-    if !common::ensure_fixture(&fixture) {
-        return None;
-    }
-    let bytes = std::fs::read(fixture).unwrap();
-    let copy = dir.path().join("img.dd");
-    std::fs::write(&copy, &bytes).unwrap();
-    Some((copy, bytes))
-}
-
 /// Runs `ntfs-info` with `args`, and checks that it refuses to write to `output` and leaves it as
 /// it was.
 fn assert_output_is_refused(args: &[&str], output: &Path, before: &[u8]) {
@@ -139,7 +126,7 @@ fn assert_output_is_refused(args: &[&str], output: &Path, before: &[u8]) {
 #[test]
 fn ntfsinfo_c_style_bodyfile_does_not_overwrite_the_image() {
     let tmp = tempfile::tempdir().unwrap();
-    let Some((image, before)) = copy_raw_image(&tmp) else {
+    let Some((image, before)) = common::copy_raw_image(&tmp) else {
         return;
     };
     let path = image.to_str().unwrap();
@@ -149,7 +136,7 @@ fn ntfsinfo_c_style_bodyfile_does_not_overwrite_the_image() {
 #[test]
 fn ntfsinfo_hierarchy_bodyfile_does_not_overwrite_the_image() {
     let tmp = tempfile::tempdir().unwrap();
-    let Some((image, before)) = copy_raw_image(&tmp) else {
+    let Some((image, before)) = common::copy_raw_image(&tmp) else {
         return;
     };
     let path = image.to_str().unwrap();
@@ -160,7 +147,7 @@ fn ntfsinfo_hierarchy_bodyfile_does_not_overwrite_the_image() {
 #[test]
 fn ntfsinfo_read_out_does_not_overwrite_the_image() {
     let tmp = tempfile::tempdir().unwrap();
-    let Some((image, before)) = copy_raw_image(&tmp) else {
+    let Some((image, before)) = common::copy_raw_image(&tmp) else {
         return;
     };
     let path = image.to_str().unwrap();
@@ -170,7 +157,7 @@ fn ntfsinfo_read_out_does_not_overwrite_the_image() {
 #[test]
 fn ntfsinfo_read_refuses_an_output_with_data_before_it_reads_the_stream() {
     let tmp = tempfile::tempdir().unwrap();
-    let Some((image, _)) = copy_raw_image(&tmp) else {
+    let Some((image, _)) = common::copy_raw_image(&tmp) else {
         return;
     };
     let output = tmp.path().join("old.bin");
@@ -189,7 +176,7 @@ fn ntfsinfo_read_refuses_an_output_with_data_before_it_reads_the_stream() {
 #[test]
 fn ntfsinfo_read_that_fails_creates_no_output() {
     let tmp = tempfile::tempdir().unwrap();
-    let Some((image, _)) = copy_raw_image(&tmp) else {
+    let Some((image, _)) = common::copy_raw_image(&tmp) else {
         return;
     };
     let output = tmp.path().join("stream.bin");
@@ -205,7 +192,7 @@ fn ntfsinfo_read_that_fails_creates_no_output() {
 #[test]
 fn ntfsinfo_read_out_writes_the_stream() {
     let tmp = tempfile::tempdir().unwrap();
-    let Some((image, _)) = copy_raw_image(&tmp) else {
+    let Some((image, _)) = common::copy_raw_image(&tmp) else {
         return;
     };
     let output = tmp.path().join("stream.bin");

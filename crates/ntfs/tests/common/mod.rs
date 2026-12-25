@@ -17,6 +17,19 @@ pub fn undelete7_fixture_path(name: &str) -> PathBuf {
     ntfs_fixture_root().join("7-undel-ntfs").join(name)
 }
 
+/// Copies the raw image fixture into `dir`, so that a test never points an output at the fixture.
+/// Returns the copy and its bytes, or `None` when the fixture is missing.
+pub fn copy_raw_image(dir: &tempfile::TempDir) -> Option<(PathBuf, Vec<u8>)> {
+    let fixture = undelete7_fixture_path("7-ntfs-undel.dd");
+    if !ensure_fixture(&fixture) {
+        return None;
+    }
+    let bytes = std::fs::read(fixture).unwrap();
+    let copy = dir.path().join("img.dd");
+    std::fs::write(&copy, &bytes).unwrap();
+    Some((copy, bytes))
+}
+
 fn is_git_lfs_pointer(path: &Path) -> bool {
     let Ok(mut f) = File::open(path) else {
         return false;
