@@ -168,7 +168,7 @@ decompression).
 - [x] `pagesize` / deprecated `segsize` (value in `arg`, `data_len == 0`)
 - [x] `imagesize` parsing (AFFLIB `aff_quad` encoding)
 - [x] `imagesize` inference when missing (mirrors AFFLIB `af_read_sizes`)
-  - [x] Prefer encrypted `imagesize/aes256` when a key is available, also with `auto_decrypt` off
+  - [x] Of a plain and an encrypted `imagesize` or `pagesize` in one file, the one that `read_segment` gives counts: the encrypted one in an image that decrypts, the plain one in any other. The other one is used when it is alone, and `imagesize/aes256` is decrypted also with `auto_decrypt` off
   - [x] Decrypt the last page when its length is needed. Without the key, the length of its data gives the length of an uncompressed page, and a compressed one is an error at open (AFFLIB opens such an image, but knows no size for it)
 - [x] Page naming: `page<N>` and deprecated `seg<N>` (`page<N>` first when an image has both)
 - [x] Sparse/missing pages read as zero-filled bytes
@@ -226,7 +226,7 @@ decompression).
 - [x] Verify `*/sha256` signature segments (feature `crypto`, default)
   - [x] MODE0: `(segname + NUL + arg_be + segment_data)`
   - [x] MODE1: `(segname + NUL + 0 + uncompressed page bytes)` (no implicit zero-padding)
-  - [x] Pages without a signature in a signed image fail the check, as in `affverify`, and other segments without one do not
+  - [x] Pages without a signature in a signed image fail the check, as in `affverify`. So do `pagesize`, `segsize` and `imagesize` without one, which `affverify` accepts: they decide the content as much as the pages do. Other segments without a signature do not fail it
   - [x] Signatures of the encrypted form of a segment (`*/aes256/sha256`) are not checked, as in `affverify`: AFFLIB computes them over freed memory
   - [ ] Signing certificates whose key is not RSA — refused with an error
 - [ ] Write signatures (`af_set_sign_files`, `af_sign_seg*`, `af_sign_all_unsigned_segments`)

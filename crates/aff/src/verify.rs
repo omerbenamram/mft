@@ -88,9 +88,11 @@ impl<'a> Verifier<'a> {
     /// Verifies the signature of every segment of a signed image, as AFFLIB's `affverify` does.
     ///
     /// Each segment comes once, under the name that it has when it is decrypted. A segment without
-    /// a signature has the status `MissingSignature`: for a page that means that its content is not
-    /// protected, for other segments `affverify` accepts it. A signature without its segment is
-    /// `MissingSegment`. There are no results for an image that is not signed at all.
+    /// a signature has the status `MissingSignature`. For a segment that
+    /// [`decides_content`](crate::format::decides_content) that means that the content of the image
+    /// is not protected. `affverify` accepts every other segment without a signature, and rejects
+    /// only the pages. A signature without its segment is `MissingSegment`. There are no results
+    /// for an image that is not signed at all.
     ///
     /// A signature of the encrypted form of a segment (`cert-sha256/aes256/sha256`) is not checked,
     /// and nothing says so in the results, because it is no evidence: AFFLIB computes it over

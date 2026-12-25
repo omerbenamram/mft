@@ -1,4 +1,4 @@
-use aff::format::page_number;
+use aff::format::decides_content;
 use aff::{AffOpenOptions, SignatureStatus, Verifier};
 use clap::Parser;
 use std::path::PathBuf;
@@ -6,7 +6,7 @@ use std::path::PathBuf;
 /// Verify the signatures of the segments in an AFF container.
 ///
 /// Exits with 1 when a signature does not verify or cannot be checked, or when a signed image has a
-/// page without a signature.
+/// page, a page size or an image size without a signature.
 #[derive(Debug, Parser)]
 #[command(author, version, about)]
 struct Cli {
@@ -44,9 +44,10 @@ fn main() -> anyhow::Result<()> {
         println!("{status:?}\t{name}");
         bad |= match status {
             SignatureStatus::Good | SignatureStatus::BillOfMaterials => false,
-            // The rule of AFFLIB's `affverify`: of the segments without a signature, only pages
-            // are a problem.
-            SignatureStatus::MissingSignature => page_number(&name).is_some(),
+            // Of the segments without a signature, AFFLIB's `affverify` rejects only the pages.
+            // The sizes count here too: a page size or an image size that someone changed, and
+            // whose signature they removed, changes the content and would show nowhere else.
+            SignatureStatus::MissingSignature => decides_content(&name),
             _ => true,
         };
     }

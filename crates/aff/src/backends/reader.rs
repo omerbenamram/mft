@@ -4,7 +4,7 @@ use super::aff1::{Aff1File, StoredSegment};
 use super::page::{
     EncryptedPage, PageCache, copy_page_bytes, decode_page, decoded_len, decrypted_len,
 };
-use super::segments::{Segments, encrypted, read_segment};
+use super::segments::{Segments, encrypted};
 use crate::format;
 use crate::key::{AffKey, NO_KEY};
 use crate::{Error, Result};
@@ -39,15 +39,17 @@ impl PageReader {
         page_size: usize,
         cache_pages: NonZeroUsize,
     ) -> Result<Self> {
+        let decrypts = segments.decryption_key().is_ok();
         // In an AFD, a file can give a smaller size than another one and still store pages past it.
         let mut image_size = 0;
         for file in &segments.files {
-            image_size = image_size.max(image_size_of(file, segments.key.as_ref(), page_size)?);
+            let size = image_size_of(file, segments.key.as_ref(), decrypts, page_size)?;
+            image_size = image_size.max(size);
         }
         Ok(Self {
             page_size,
             image_size,
-            pages: index_pages(&segments.files, segments.decryption_key().is_ok()),
+            pages: index_pages(&segments.files, decrypts),
             cache: PageCache::new(cache_pages),
             segments,
         })
@@ -164,11 +166,12 @@ fn index_pages(files: &[Aff1File], decrypts: bool) -> HashMap<u64, PageSegment> 
     pages
 }
 
-/// The page size of an image, which all of its files must agree on.
-pub(crate) fn page_size(files: &[Aff1File]) -> Result<usize> {
-    let page_size = page_size_of(&files[0])?;
+/// The page size of an image, which all of its files must agree on. `decrypts` tells whether the
+/// image decrypts its segments.
+pub(crate) fn page_size(files: &[Aff1File], decrypts: bool) -> Result<usize> {
+    let page_size = page_size_of(&files[0], decrypts)?;
     for file in &files[1..] {
-        if page_size_of(file)? != page_size {
+        if page_size_of(file, decrypts)? != page_size {
             return Err(Error::InvalidData {
                 message: "AFD pagesize mismatch across subfiles".to_string(),
             });
@@ -177,11 +180,31 @@ pub(crate) fn page_size(files: &[Aff1File]) -> Result<usize> {
     Ok(page_size)
 }
 
+/// Finds the segment that a size of the image is read from, and tells whether it is encrypted.
+///
+/// The form that [`Segments::read`] gives under this name comes first, so that the size in use is the
+/// one whose signature is checked: a segment that someone adds in the other form changes nothing.
+/// The other form is used when it is the only one, because the image cannot be read without its
+/// sizes.
+fn size_segment<'a>(
+    file: &'a Aff1File,
+    name: &str,
+    decrypts: bool,
+) -> Option<(StoredSegment<'a>, bool)> {
+    let plain = file.get(name).map(|stored| (stored, false));
+    let encrypted = file.get(&encrypted(name)).map(|stored| (stored, true));
+    if decrypts {
+        encrypted.or(plain)
+    } else {
+        plain.or(encrypted)
+    }
+}
+
 /// AFFLIB stores the page size in the `arg` field, which it does not encrypt.
-fn page_size_of(file: &Aff1File) -> Result<usize> {
-    let stored = [format::SEG_PAGESIZE, format::SEG_SEGSIZE_DEPRECATED]
+fn page_size_of(file: &Aff1File, decrypts: bool) -> Result<usize> {
+    let (stored, _) = [format::SEG_PAGESIZE, format::SEG_SEGSIZE_DEPRECATED]
         .iter()
-        .find_map(|name| file.get(&encrypted(name)).or_else(|| file.get(name)))
+        .find_map(|name| size_segment(file, name, decrypts))
         .ok_or(Error::InvalidFormat {
             message: "missing pagesize/segsize segment",
         })?;
@@ -201,15 +224,25 @@ fn page_size_of(file: &Aff1File) -> Result<usize> {
 /// The size of the image according to one of its files (AFFLIB's `af_read_sizes`): the `imagesize`
 /// segment, or else the end of the last page.
 ///
-/// This uses the key also when `auto_decrypt` is off, as AFFLIB does: it reads the size before a
-/// caller can turn the option off.
-fn image_size_of(file: &Aff1File, key: Option<&AffKey>, page_size: usize) -> Result<u64> {
-    let files = std::slice::from_ref(file);
-    if let Some(size) = read_segment(files, format::SEG_IMAGESIZE, key)? {
-        return read_aff_quad(&size.data);
+/// What is encrypted is decrypted with `key` also when `auto_decrypt` is off, as in AFFLIB, which
+/// reads the size before a caller can turn the option off.
+fn image_size_of(
+    file: &Aff1File,
+    key: Option<&AffKey>,
+    decrypts: bool,
+    page_size: usize,
+) -> Result<u64> {
+    match (size_segment(file, format::SEG_IMAGESIZE, decrypts), key) {
+        (Some((stored, false)), _) => return read_aff_quad(stored.data),
+        (Some((stored, true)), Some(key)) => {
+            return read_aff_quad(&key.decrypt(format::SEG_IMAGESIZE, stored.data)?);
+        }
+        // Without the key, the last page can still tell.
+        (Some((_, true)), None) | (None, _) => {}
     }
 
-    let pages = index_pages(files, key.is_some());
+    let files = std::slice::from_ref(file);
+    let pages = index_pages(files, decrypts);
     let Some((&number, page)) = pages.iter().max_by_key(|&(number, _)| number) else {
         return Ok(0);
     };

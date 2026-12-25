@@ -91,6 +91,13 @@ pub fn page_number(name: &str) -> Option<u64> {
     (number.to_string() == digits).then_some(number)
 }
 
+/// Tells whether a segment decides which bytes the image reads: a page, the page size or the image
+/// size. A signed image protects its content only when each of these has a signature.
+pub fn decides_content(name: &str) -> bool {
+    page_number(name).is_some()
+        || [SEG_PAGESIZE, SEG_SEGSIZE_DEPRECATED, SEG_IMAGESIZE].contains(&name)
+}
+
 /// Tells whether a segment is a chain-of-custody bill of materials (`affbom<N>`), which `affsign`
 /// adds each time that it signs an image.
 pub fn is_bill_of_materials(name: &str) -> bool {
