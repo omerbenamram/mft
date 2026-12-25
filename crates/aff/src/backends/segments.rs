@@ -44,6 +44,43 @@ impl Segments {
         }
     }
 
+    /// Tells whether the image decrypts its segments.
+    pub(crate) fn decrypts(&self) -> bool {
+        self.decryption_key().is_ok()
+    }
+
+    /// The order in which the image takes the forms of a segment, lowest first. What it can read
+    /// comes before an encrypted segment that it cannot decrypt. Then an encrypted segment comes
+    /// before a plain one, as in AFFLIB's `af_get_seg`.
+    pub(crate) fn precedence(&self, encrypted: bool) -> (bool, bool) {
+        (encrypted && !self.decrypts(), !encrypted)
+    }
+
+    /// Finds the segment that stands for `name` in `files`, which are the files of the image or one
+    /// of them, and tells whether it is encrypted.
+    ///
+    /// A file can store a name twice, plain and encrypted. The one that comes first by
+    /// [`Segments::precedence`] counts everywhere, so that the image reads what
+    /// [`Segments::read`] gives, whose signature is checked: a segment that someone adds in the
+    /// other form changes nothing. An encrypted segment that the image does not decrypt is found
+    /// when it is alone, because the sizes of the image can still be read from it.
+    pub(crate) fn lookup<'a>(
+        &self,
+        files: &'a [Aff1File],
+        name: &str,
+    ) -> Option<(StoredSegment<'a>, bool)> {
+        let plain = find(files, name).map(|stored| (stored, false));
+        let encrypted = find(files, &encrypted(name)).map(|stored| (stored, true));
+        let found = [plain, encrypted].into_iter().flatten();
+        found.min_by_key(|&(_, encrypted)| self.precedence(encrypted))
+    }
+
+    /// The segment that [`Segments::read`] reads for `name`, and whether it is encrypted.
+    fn readable(&self, name: &str) -> Option<(StoredSegment<'_>, bool)> {
+        let found = self.lookup(&self.files, name);
+        found.filter(|&(_, encrypted)| !encrypted || self.decrypts())
+    }
+
     /// The names of all stored segments, sorted.
     pub(crate) fn names(&self) -> Vec<String> {
         let mut names: Vec<_> = self.files.iter().flat_map(Aff1File::names).collect();
@@ -55,30 +92,29 @@ impl Segments {
     /// Tells whether [`Segments::read`] would find a segment of this name, without reading its
     /// data: a page segment can hold megabytes.
     pub(crate) fn contains(&self, name: &str) -> bool {
-        find(&self.files, name).is_some()
-            || self.decryption_key().is_ok() && find(&self.files, &encrypted(name)).is_some()
+        self.readable(name).is_some()
     }
 
     /// Reads segment `name` as AFFLIB's `af_get_seg` does: an image that decrypts takes an encrypted
     /// segment of any file before a plain one.
     pub(crate) fn read(&self, name: &str) -> io::Result<Option<Segment>> {
-        let segment = |arg, data| Segment {
-            name: name.to_string(),
-            arg,
-            data,
+        let Some((stored, encrypted)) = self.readable(name) else {
+            return Ok(None);
         };
-        if let Ok(key) = self.decryption_key()
-            && let Some(stored) = find(&self.files, &encrypted(name))
-        {
-            let data = key.decrypt(name, stored.data)?;
-            return Ok(Some(segment(stored.arg, data)));
-        }
-        Ok(find(&self.files, name).map(|stored| segment(stored.arg, stored.data.to_vec())))
+        let data = match self.decryption_key() {
+            Ok(key) if encrypted => key.decrypt(name, stored.data)?,
+            _ => stored.data.to_vec(),
+        };
+        Ok(Some(Segment {
+            name: name.to_string(),
+            arg: stored.arg,
+            data,
+        }))
     }
 }
 
 /// The name under which AFFLIB stores the encrypted segment `name`.
-pub(crate) fn encrypted(name: &str) -> String {
+fn encrypted(name: &str) -> String {
     format!("{name}{AES256_SUFFIX}")
 }
 

@@ -15,8 +15,9 @@ pub(crate) struct Aff1File {
     segments: HashMap<String, SegmentEntry>,
 }
 
+/// Where a file stores a segment.
 #[derive(Clone, Copy)]
-struct SegmentEntry {
+pub(crate) struct SegmentEntry {
     arg: u32,
     data_offset: usize,
     data_len: usize,
@@ -88,12 +89,22 @@ impl Aff1File {
         self.segments.keys().map(String::as_str)
     }
 
-    pub(crate) fn get(&self, name: &str) -> Option<StoredSegment<'_>> {
-        let entry = self.segments.get(name)?;
-        Some(StoredSegment {
+    /// The segments by their names, in no particular order.
+    pub(crate) fn entries(&self) -> impl Iterator<Item = (&str, SegmentEntry)> {
+        let entries = self.segments.iter();
+        entries.map(|(name, &entry)| (name.as_str(), entry))
+    }
+
+    /// The segment at an entry of this file.
+    pub(crate) fn stored(&self, entry: SegmentEntry) -> StoredSegment<'_> {
+        StoredSegment {
             arg: entry.arg,
             data: &self.data[entry.data_offset..][..entry.data_len],
-        })
+        }
+    }
+
+    pub(crate) fn get(&self, name: &str) -> Option<StoredSegment<'_>> {
+        self.segments.get(name).map(|&entry| self.stored(entry))
     }
 }
 
