@@ -147,7 +147,7 @@ pub(crate) fn decode_page(
     data: Cow<'_, [u8]>,
     page_size: usize,
 ) -> io::Result<Cow<'_, [u8]>> {
-    if flags & format::AF_PAGE_COMPRESSED == 0 {
+    let Some(compression) = compression(flags) else {
         return Ok(match data {
             Cow::Borrowed(data) => Cow::Borrowed(&data[..data.len().min(page_size)]),
             Cow::Owned(mut data) => {
@@ -155,8 +155,8 @@ pub(crate) fn decode_page(
                 Cow::Owned(data)
             }
         });
-    }
-    match flags & format::AF_PAGE_COMP_ALG_MASK {
+    };
+    match compression {
         format::AF_PAGE_COMP_ALG_ZERO => zero_page_len(&data).map(|_| Cow::Borrowed(&[][..])),
         format::AF_PAGE_COMP_ALG_ZLIB => {
             // A page normally decodes to exactly `page_size`: reserve that, as far as the stored
@@ -207,19 +207,21 @@ pub(crate) fn decode_page(
 /// Unlike [`decode_page`] this knows how many zeros a ZERO page stands for, and does not keep the
 /// bytes of a ZLIB page.
 pub(crate) fn decoded_len(flags: u32, data: &[u8], page_size: usize) -> io::Result<u64> {
-    if flags & format::AF_PAGE_COMPRESSED != 0 {
-        match flags & format::AF_PAGE_COMP_ALG_MASK {
-            format::AF_PAGE_COMP_ALG_ZERO => {
-                return Ok(u64::from(zero_page_len(data)?).min(page_size as u64));
-            }
-            format::AF_PAGE_COMP_ALG_ZLIB => {
-                let mut page = ZlibDecoder::new(data).take(page_size as u64);
-                return io::copy(&mut page, &mut io::sink());
-            }
-            _ => {}
+    match compression(flags) {
+        Some(format::AF_PAGE_COMP_ALG_ZERO) => {
+            Ok(u64::from(zero_page_len(data)?).min(page_size as u64))
         }
+        Some(format::AF_PAGE_COMP_ALG_ZLIB) => {
+            let mut page = ZlibDecoder::new(data).take(page_size as u64);
+            io::copy(&mut page, &mut io::sink())
+        }
+        _ => decode_page(flags, Cow::Borrowed(data), page_size).map(|page| page.len() as u64),
     }
-    decode_page(flags, Cow::Borrowed(data), page_size).map(|page| page.len() as u64)
+}
+
+/// The compression of a page segment whose `arg` is `flags`, if its data is compressed.
+pub(crate) fn compression(flags: u32) -> Option<u32> {
+    (flags & format::AF_PAGE_COMPRESSED != 0).then_some(flags & format::AF_PAGE_COMP_ALG_MASK)
 }
 
 /// The number of zeros that the data of a ZERO page stands for.
