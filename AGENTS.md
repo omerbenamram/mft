@@ -78,7 +78,7 @@ Use plain words and full sentences: short ones, one idea each, in the active voi
 
 ### Checks
 
-`.github/workflows/test.yml` runs these on every pull request and on `master`, except the benchmark. On a pull request that changes `Cargo.toml`, `build_pgo.sh` or `.github/workflows/release.yml`, the release workflow also builds the release binaries, and publishes nothing.
+`.github/workflows/test.yml` runs these on every pull request and on `master`, except the benchmark. On a pull request that changes `Cargo.toml`, a `Cargo.toml` under `crates/`, `build_pgo.sh`, `scripts/build_macos_release.sh` or `.github/workflows/release.yml`, the release workflow also builds the release binaries and packages the crate, and publishes nothing.
 
 Run `git lfs pull` once in each checkout before you test `crates/`. `.gitattributes` puts `*.E??`, `*.aff` and `*.dd` files, in either case, in Git LFS. Other image types, such as `.raw`, are not in LFS.
 
@@ -94,6 +94,7 @@ Run `git lfs pull` once in each checkout before you test `crates/`. `.gitattribu
 - When you change the features or the dependencies of `ewf`, `aff` or the root crate: `cargo check -p ntfs`. The commands above take the whole workspace, which turns the default features of every member on, so they never compile these three without their command-line tools. `ntfs`, `evtx-recover` and the GUI use them that way. In CI only the `gui` job does.
 - When you change what the `crypto` or `lzma` feature of `aff` gates, or a test of `aff` that needs one of them: `cargo test -p aff --no-default-features --features cli`, which is a step of the Linux job. No other command builds `aff` without the two.
 - When you change `crates/ntfs-explorer-gui`: `cargo clippy -p ntfs-explorer-gui --all-targets -- -D warnings` and `cargo test -p ntfs-explorer-gui`. They need the webview packages and `libssl-dev`, which the `gui` job installs.
+- When you change `build_pgo.sh`, `samples/MFT`, or the flags of `mft_dump` that the script uses: `rustup component add llvm-tools`, then `./build_pgo.sh`. The release builds the Linux x86-64 and macOS binaries with this script, the macOS ones through `scripts/build_macos_release.sh`.
 - When you change a parsing hot path: `cargo bench --bench benchmark`, before and after.
 
 A macOS job sometimes never gets a runner: it is cancelled with no steps and no logs. Re-run it as "How a change ships" describes. If it gets no runner in the re-run or in the next run either, it does not block a merge: Omer said so. The exception is a release pull request, whose macOS tests must have passed: `RELEASING.md` says how. A job that ran and failed does block it.
