@@ -166,7 +166,6 @@ impl<'a> Verifier<'a> {
 
         #[cfg(feature = "crypto")]
         {
-            use forensic_image::ReadAt as _;
             use sha2::{Digest as _, Sha256};
 
             let sigseg = format!("{segname}{}", format::SIG256_SUFFIX);
@@ -199,22 +198,15 @@ impl<'a> Verifier<'a> {
             // the data.
             let mut digest = Sha256::new().chain_update(segname).chain_update([0]);
             if let Some(number) = page {
-                if !self.img.has_segment(segname)? {
-                    return missing();
-                }
-                // Mode 1: the arg is 0, and the data is the content of the page. The last page ends
-                // with the image: the zeros after it are not signed.
-                let page_size = self.img.page_size() as u64;
-                let start = number.saturating_mul(page_size);
-                let end = start.saturating_add(page_size).min(self.img.len());
-
-                // In parts, because the page size is a field of the file and can be 4 GiB.
+                // Mode 1: the arg is 0, and the data is the page as AFFLIB's `af_get_page` gives
+                // it. That is what the page segment holds: it has no zeros up to the page size.
                 digest.update([0; 4]);
-                let mut part = vec![0; 1024 * 1024];
-                for start in (start..end).step_by(part.len()) {
-                    let len = (end - start).min(part.len() as u64) as usize;
-                    self.img.read_exact_at(start, &mut part[..len])?;
-                    digest.update(&part[..len]);
+                if !self.img.has_segment(segname)?
+                    || !self
+                        .img
+                        .visit_page(number, &mut |part| digest.update(part))?
+                {
+                    return missing();
                 }
             } else {
                 let Some(segment) = self.img.read_segment(segname)? else {

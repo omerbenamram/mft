@@ -225,7 +225,7 @@ decompression).
 
 - [x] Verify `*/sha256` signature segments (feature `crypto`, default)
   - [x] MODE0: `(segname + NUL + arg_be + segment_data)`
-  - [x] MODE1: `(segname + NUL + 0 + uncompressed page bytes)` (no implicit zero-padding)
+  - [x] MODE1: `(segname + NUL + 0 + uncompressed page bytes)`: the bytes that the page segment holds, as `af_get_page` counts them, with the zeros of a ZERO page and without zeros up to the page size
   - [x] Pages without a signature in a signed image fail the check, as in `affverify`. So do `pagesize`, `segsize` and `imagesize` without one, which `affverify` accepts: they decide the content as much as the pages do. Other segments without a signature do not fail it
   - [x] Signatures of the encrypted form of a segment (`*/aes256/sha256`) are not checked, as in `affverify`: AFFLIB computes them over freed memory
   - [ ] Signing certificates whose key is not RSA — refused with an error

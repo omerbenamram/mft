@@ -288,31 +288,64 @@ fn a_certificate_that_cannot_verify_is_an_error() {
     );
 }
 
-/// The size of a page is a field of the file. A signature must not make the parser hold a page of
-/// that size, or go over the zeros of a page that is not stored.
+/// A mode 1 signature covers the page that AFFLIB's `af_get_page` returns: the bytes that the
+/// segment holds, also when they are fewer than a page in the middle of the image, and the zeros
+/// that a ZERO page stands for. AFFLIB 3.7.20's `affverify` accepts both signatures of this image.
 #[test]
-fn a_mode1_signature_of_a_page_that_is_not_stored_has_no_segment() {
+fn a_mode1_signature_covers_the_page_that_its_segment_holds() {
+    let zero_page = format::AF_PAGE_COMPRESSED | format::AF_PAGE_COMP_ALG_ZERO;
+    let image_size = common::aff_quad(3 * 4096);
     let certificate = common::aff_fixture("recipient-2048.crt");
-    let names: Vec<_> = (0..1000).map(|n| format!("page{n}/sha256")).collect();
-    let image_size = common::aff_quad(u64::MAX);
-    let mut segments: Vec<common::Segment> = vec![
-        ("pagesize", b"", u32::MAX),
-        ("imagesize", &image_size, 2),
-        (SIGN256_CERT, &certificate, 0),
-    ];
-    segments.extend(
-        names
-            .iter()
-            .map(|name| (name.as_str(), &[0; 256][..], AF_SIGNATURE_MODE1)),
-    );
+    let page0 = common::aff_fixture("page0-2048.sig");
+    let page1 = common::aff_fixture("page1-2048.sig");
+    let image = |zeros: u32| {
+        common::aff1(&[
+            ("imagesize", &image_size, 2),
+            (SIGN256_CERT, &certificate, 0),
+            ("page0", b"ABCDEFGH", 0),
+            ("page0/sha256", &page0, AF_SIGNATURE_MODE1),
+            ("page1", &zeros.to_be_bytes(), zero_page),
+            ("page1/sha256", &page1, AF_SIGNATURE_MODE1),
+            ("page2", &[b'q'; 4096], 0),
+        ])
+    };
+    assert_eq!(verify(&image(4096), "page0"), Ok(SignatureStatus::Good));
+    assert_eq!(verify(&image(4096), "page1"), Ok(SignatureStatus::Good));
+    assert_eq!(verify(&image(4095), "page1"), Ok(SignatureStatus::Bad));
+}
 
-    let file = common::temp_file(&common::aff1_file(&segments));
-    let image = AffOpenOptions::new().open(file.path()).unwrap();
-    let mut pages = verify_all(&image);
-    pages.retain(|(name, _)| format::page_number(name).is_some());
-    assert_eq!(pages.len(), 1000);
-    for (name, status) in pages {
-        assert_eq!(status, SignatureStatus::MissingSegment, "{name}");
+/// The size of a page is a field of the file. A signature must not make the parser hold a page of
+/// that size, or go over the zeros that the image reads where a page stores little or nothing.
+#[test]
+fn a_mode1_signature_costs_no_more_than_the_page_that_is_stored() {
+    let certificate = common::aff_fixture("recipient-2048.crt");
+    let names: Vec<_> = (0..1000).map(|n| format!("page{n}")).collect();
+    let signatures: Vec<_> = names.iter().map(|n| format!("{n}/sha256")).collect();
+    let image_size = common::aff_quad(u64::MAX);
+
+    let stored = Some(&b"ABCDEFGH"[..]);
+    for (page, expected) in [
+        (None, SignatureStatus::MissingSegment),
+        (stored, SignatureStatus::Bad),
+    ] {
+        let mut segments: Vec<common::Segment> = vec![
+            ("pagesize", b"", u32::MAX),
+            ("imagesize", &image_size, 2),
+            (SIGN256_CERT, &certificate, 0),
+        ];
+        for (name, signature) in names.iter().zip(&signatures) {
+            segments.extend(page.map(|page| (name.as_str(), page, 0)));
+            segments.push((signature.as_str(), &[0; 256], AF_SIGNATURE_MODE1));
+        }
+
+        let file = common::temp_file(&common::aff1_file(&segments));
+        let image = AffOpenOptions::new().open(file.path()).unwrap();
+        let mut pages = verify_all(&image);
+        pages.retain(|(name, _)| format::page_number(name).is_some());
+        assert_eq!(pages.len(), 1000);
+        for (name, status) in pages {
+            assert_eq!(status, expected, "{name}");
+        }
     }
 }
 

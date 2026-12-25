@@ -1,6 +1,7 @@
 use crate::backends::aff1::Aff1File;
 use crate::backends::reader::{PageReader, page_size};
 use crate::backends::segments::{Segment, Segments};
+use crate::backends::split_raw::SplitRawImage;
 use crate::backends::{afd, afm};
 use crate::format::{AFF1_HEADER, page_number};
 use crate::{Error, Result};
@@ -95,8 +96,24 @@ pub struct AffImage {
     kind: ContainerKind,
     page_size: usize,
     segments: Arc<Segments>,
-    /// The content of the disk: the page segments, or the raw files of an AFM container.
-    content: Arc<dyn ReadAt>,
+    content: Arc<Content>,
+}
+
+/// Where the content of the disk comes from.
+enum Content {
+    /// The page segments of an AFF1 file or an AFD directory.
+    Pages(PageReader),
+    /// The raw files of an AFM container.
+    Raw(SplitRawImage),
+}
+
+impl Content {
+    fn reader(&self) -> &dyn ReadAt {
+        match self {
+            Content::Pages(pages) => pages,
+            Content::Raw(raw) => raw,
+        }
+    }
 }
 
 impl std::fmt::Debug for AffImage {
@@ -156,16 +173,16 @@ impl AffImage {
                 message: "page_cache_pages cannot be 0".to_string(),
             })?;
 
-        let content: Arc<dyn ReadAt> = if kind == ContainerKind::Afm {
-            Arc::new(afm::open_raw(path, &segments.files)?)
+        let content = if kind == ContainerKind::Afm {
+            Content::Raw(afm::open_raw(path, &segments.files)?)
         } else {
-            Arc::new(PageReader::new(segments.clone(), page_size, cache_pages)?)
+            Content::Pages(PageReader::new(segments.clone(), page_size, cache_pages)?)
         };
         Ok(Self {
             kind,
             page_size,
             segments,
-            content,
+            content: Arc::new(content),
         })
     }
 
@@ -255,16 +272,38 @@ impl AffImage {
         let Some(number) = self.raw_page_number(name) else {
             return self.segments.read(name);
         };
-        // The page up to the end of the image, which is nothing for a page past it.
-        let page_size = self.page_size as u64;
-        let start = number.saturating_mul(page_size).min(self.len());
-        let mut data = vec![0; (self.len() - start).min(page_size) as usize];
-        self.content.read_exact_at(start, &mut data)?;
+        let mut data = Vec::new();
+        self.visit_page(number, &mut |part| data.extend_from_slice(part))?;
         Ok(Some(Segment {
             name: name.to_string(),
             arg: 0,
             data,
         }))
+    }
+
+    /// Gives `visit` the bytes that page `number` holds, in parts, and returns `false` when the
+    /// image does not store the page.
+    ///
+    /// This is the page of AFFLIB's `af_get_page`, which a mode 1 signature covers: the bytes that
+    /// the page segment decodes to, which can be fewer than a page anywhere in the image. In an
+    /// AFM container it is the page up to the end of the raw files, which is nothing for a page
+    /// past it.
+    pub(crate) fn visit_page(&self, number: u64, visit: &mut dyn FnMut(&[u8])) -> io::Result<bool> {
+        let raw = match &*self.content {
+            Content::Pages(pages) => return pages.visit_page(number, visit),
+            Content::Raw(raw) => raw,
+        };
+        let page_size = self.page_size as u64;
+        let start = number.saturating_mul(page_size).min(raw.len());
+        let end = start.saturating_add(page_size).min(raw.len());
+        // In parts, because the page size is a field of the file and can be 4 GiB.
+        let mut part = vec![0; (end - start).min(1024 * 1024) as usize];
+        for start in (start..end).step_by(part.len().max(1)) {
+            let part = &mut part[..(end - start).min(1024 * 1024) as usize];
+            raw.read_exact_at(start, part)?;
+            visit(part);
+        }
+        Ok(true)
     }
 
     /// The number of pages that only [`AffImage::read_segment`] knows, and not
@@ -288,11 +327,11 @@ impl AffImage {
 
 impl ReadAt for AffImage {
     fn len(&self) -> u64 {
-        self.content.len()
+        self.content.reader().len()
     }
 
     fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
-        self.content.read_exact_at(offset, buf)
+        self.content.reader().read_exact_at(offset, buf)
     }
 }
 
