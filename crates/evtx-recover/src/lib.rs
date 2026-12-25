@@ -197,8 +197,10 @@ pub struct Report {
 #[derive(Debug, Clone, Serialize)]
 #[non_exhaustive]
 pub struct RecoveryReport {
-    /// A volume, file or record was skipped or could not be read in full, or the rebuild
-    /// reported losses. Gaps in record IDs alone do not imply an incomplete recovery.
+    /// A volume, file or record was skipped or could not be read in full, or the rebuild is
+    /// incomplete ([`RebuildReport::is_incomplete`]): it lost data, or the carve stopped its
+    /// search for the rest of a cut chunk at a limit. Gaps in record IDs alone do not imply an
+    /// incomplete recovery.
     pub incomplete: bool,
     /// The image's size in bytes.
     pub image_size: u64,
@@ -293,7 +295,8 @@ fn volume_scan_incomplete(volumes: &[VolumeReport], notes: &[PartitionTableNote]
 }
 
 /// What carving the image found. What the carve lost (bytes that could not be read, lone
-/// records left out) is in the rebuild report's input [`input`](Self::input).
+/// records left out, searches for the rest of a cut chunk that stopped at a limit) is in the
+/// rebuild report's input [`input`](Self::input).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[non_exhaustive]
 pub struct CarveReport {
