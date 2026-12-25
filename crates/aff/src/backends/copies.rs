@@ -31,6 +31,17 @@ impl AffImage {
         self.segments.copy_in(file, name)
     }
 
+    /// The arg of each file's copy of the segment `name`. This does not read the data of the
+    /// segment, and a page of raw files has no arg.
+    pub(crate) fn copy_args(&self, name: &str) -> Vec<u32> {
+        if self.raw_page(name).is_some() {
+            return Vec::new();
+        }
+        let files = self.segments.files.iter().map(slice::from_ref);
+        let stored = files.filter_map(|file| self.segments.lookup(file, name));
+        stored.map(|(segment, _)| segment.arg).collect()
+    }
+
     /// Gives `visit` the bytes that a file's copy of the page segment `name` decodes to, in parts.
     ///
     /// This is the page of AFFLIB's `af_get_page`, which a mode 1 signature covers. The bytes can be
@@ -43,8 +54,11 @@ impl AffImage {
         visit: &mut dyn FnMut(&[u8]),
     ) -> io::Result<SegmentCopy<()>> {
         if let Some((raw, number)) = self.raw_page(name) {
-            raw.visit(number, visit)?;
-            return Ok(SegmentCopy::Read(()));
+            return Ok(if raw.visit(number, visit)? {
+                SegmentCopy::Read(())
+            } else {
+                SegmentCopy::Absent
+            });
         }
         Ok(match self.read_copy(file, name)? {
             SegmentCopy::Read((arg, data)) => {

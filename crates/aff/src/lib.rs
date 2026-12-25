@@ -16,7 +16,8 @@
 //!
 //! Optional crypto/signature verification (feature `crypto`):
 //! - Decrypt `/aes256` segments (read-side only)
-//! - Verify `/sha256` signature segments using `cert-sha256` (read-side only)
+//! - Verify `/sha256` signature segments using `cert-sha256` (read-side only), and the image against
+//!   its signed list of segments, the bill of materials `affbom<N>`
 //!
 //! ## Quick start
 //!
@@ -57,7 +58,7 @@ pub use backends::AffOpenOptions;
 pub use backends::{ContainerKind, Segment};
 pub use error::{Error, Result};
 #[cfg(feature = "crypto")]
-pub use verify::{SignatureStatus, Verifier};
+pub use verify::{SignatureStatus, Verification, Verifier};
 
 /// Tells whether `head`, the first bytes of a file, start an AFF1 single-file container (its
 /// `AFF10\r\n\0` header).

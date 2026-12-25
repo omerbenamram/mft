@@ -81,6 +81,15 @@ pub fn aff1_segments(file: &[u8]) -> Vec<Segment<'_>> {
     segments
 }
 
+/// `signed.bin`, an image that AFFLIB signed, without the segments `removed` and with `added` at its
+/// end.
+pub fn signed_with(removed: &[&str], added: &[Segment]) -> Vec<u8> {
+    let signed = aff_fixture("signed.bin");
+    let mut segments = aff1_segments(&signed);
+    segments.retain(|(name, ..)| !removed.contains(name));
+    aff1_file(&[&segments, added].concat())
+}
+
 /// Writes the files of an AFD directory.
 pub fn afd(files: &[Vec<u8>]) -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();

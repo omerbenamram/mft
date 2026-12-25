@@ -33,25 +33,26 @@ impl RawPages {
     }
 
     /// The number of pages up to the end of the raw files.
-    #[cfg(feature = "crypto")]
     pub(crate) fn count(&self) -> u64 {
         self.files.len().div_ceil(self.page_size)
     }
 
-    /// Gives `visit` page `number` in parts: the page up to the end of the raw files, which is
-    /// nothing for a page past it.
-    pub(crate) fn visit(&self, number: u64, visit: &mut dyn FnMut(&[u8])) -> io::Result<()> {
-        let len = self.files.len();
-        let start = number.saturating_mul(self.page_size).min(len);
-        let end = start.saturating_add(self.page_size).min(len);
+    /// Gives `visit` page `number` in parts, up to the end of the raw files. Returns `false` when
+    /// the page is past it.
+    pub(crate) fn visit(&self, number: u64, visit: &mut dyn FnMut(&[u8])) -> io::Result<bool> {
+        if number >= self.count() {
+            return Ok(false);
+        }
+        let start = number * self.page_size;
+        let end = start.saturating_add(self.page_size).min(self.files.len());
         // In parts, because the page size is a field of the file and can be 4 GiB.
         let mut part = vec![0; (end - start).min(1024 * 1024) as usize];
-        for start in (start..end).step_by(part.len().max(1)) {
+        for start in (start..end).step_by(part.len()) {
             let part = &mut part[..(end - start).min(1024 * 1024) as usize];
             self.files.read_exact_at(start, part)?;
             visit(part);
         }
-        Ok(())
+        Ok(true)
     }
 }
 
