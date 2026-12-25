@@ -93,13 +93,13 @@ impl Default for AffOpenOptions {
 #[derive(Clone)]
 pub struct AffImage {
     kind: ContainerKind,
-    pub(super) page_size: usize,
+    page_size: usize,
     pub(super) segments: Arc<Segments>,
-    pub(super) content: Arc<Content>,
+    content: Arc<Content>,
 }
 
 /// Where the content of the disk comes from.
-pub(super) enum Content {
+enum Content {
     /// The page segments of an AFF1 file or an AFD directory.
     Pages(PageReader),
     /// The raw files of an AFM container.
@@ -281,6 +281,16 @@ impl AffImage {
             arg: 0,
             data,
         }))
+    }
+
+    /// The number of pages that only [`AffImage::read_segment`] knows, and not
+    /// [`AffImage::segment_names`]: those in the raw files of an AFM container.
+    #[cfg(feature = "crypto")]
+    pub(crate) fn raw_page_count(&self) -> u64 {
+        match &*self.content {
+            Content::Pages(_) => 0,
+            Content::Raw(raw) => raw.count(),
+        }
     }
 
     /// The raw files of an AFM container, which hold every page, and the number of the page that the

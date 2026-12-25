@@ -104,8 +104,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `aff-verify` checks every copy of a segment in a signed AFD image, which is a directory of AFF files.
   It checked only the copy of the first file, while the size of the image is the largest size that any
   of its files gives: a file with a larger size could be added to the directory, and the image still
-  passed. It also no longer says `Bad` for `aff_file_type` in an AFD that AFFLIB signed, where
-  the files differ in that segment and the signed copy can be in any of them.
+  passed. A copy that is stored encrypted, in an image that is opened without its key, makes the
+  segment `NotDecrypted` also when another file has a good copy. It also no longer says `Bad` for
+  `aff_file_type` in an AFD that AFFLIB signed, where the files differ in that segment and the signed
+  copy can be in any of them.
 - `aff-verify` reports a page or another segment that was deleted from a signed AFF image together with
   its signature. The image passed, and the page read as zeros; AFFLIB's `affverify` still accepts it.
   `affsign` also stores a signed list of all segments and their hashes, the bill of materials

@@ -15,7 +15,7 @@ mod reader;
 pub(crate) mod segments;
 mod split_raw;
 
-#[cfg(feature = "crypto")]
-pub(crate) use copies::PageCopy;
 pub use open::{AffImage, AffOpenOptions, ContainerKind};
 pub use segments::Segment;
+#[cfg(feature = "crypto")]
+pub(crate) use segments::SegmentCopy;

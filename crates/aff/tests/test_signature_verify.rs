@@ -12,6 +12,7 @@ use base64ct::{Base64, Encoding as _};
 use forensic_image::ReadAt as _;
 use rsa::pkcs8::DecodePrivateKey as _;
 use sha2::{Digest as _, Sha256};
+use std::path::Path;
 
 mod common;
 
@@ -181,9 +182,21 @@ fn signed_afd(added: &[common::Segment]) -> tempfile::TempDir {
     ])
 }
 
+/// [`signed_afd`] with a third file, which has only this segment.
+fn signed_afd_with_file(segment: common::Segment) -> tempfile::TempDir {
+    let dir = signed_afd(&[]);
+    let third = dir.path().join("file_002.aff");
+    std::fs::write(third, common::aff1(&[segment])).unwrap();
+    dir
+}
+
 fn not_good_in_afd(added: &[common::Segment]) -> Vec<(String, SignatureStatus)> {
-    let dir = signed_afd(added);
-    not_good(&AffImage::open(dir.path()).unwrap())
+    not_good_in_dir(signed_afd(added).path())
+}
+
+/// The results of an AFD directory that are not `Good`.
+fn not_good_in_dir(dir: &Path) -> Vec<(String, SignatureStatus)> {
+    not_good(&AffImage::open(dir).unwrap())
 }
 
 /// `affverify` accepts such an image. The signature of `aff_file_type` is the one of `AFF`, because
@@ -246,7 +259,7 @@ fn a_segment_deleted_with_its_signature_is_reported() {
         std::fs::write(&path, common::aff1_file(&segments)).unwrap();
     }
     assert_eq!(
-        not_good(&AffImage::open(dir.path()).unwrap()),
+        not_good_in_dir(dir.path()),
         results(&[("page1 in affbom0", SignatureStatus::MissingSegment)])
     );
 }
@@ -265,11 +278,9 @@ fn an_image_without_a_bill_of_materials_by_its_own_signer_is_reported() {
     );
 
     // Each file of an AFD directory can have its own `affbom0`.
-    let dir = signed_afd(&[]);
-    let another = common::aff1(&[("affbom0", &other, 0)]);
-    std::fs::write(dir.path().join("file_002.aff"), another).unwrap();
+    let dir = signed_afd_with_file(("affbom0", &other, 0));
     assert_eq!(
-        not_good(&AffImage::open(dir.path()).unwrap()),
+        not_good_in_dir(dir.path()),
         results(&[("affbom0", SignatureStatus::OtherSigner)])
     );
 }
@@ -413,6 +424,25 @@ fn a_signed_list_in_another_form_is_an_error() {
     ] {
         assert_eq!(check(&list), Err(error.to_string()), "{list}");
     }
+}
+
+/// A file without `imagesize` gives the end of its last page as the size, also when the image cannot
+/// decrypt that page. The image reads the signed copy of the page, and it is longer all the same.
+#[test]
+fn a_copy_that_is_not_decrypted_in_another_file_of_an_afd_is_reported() {
+    let dir = signed_afd_with_file(("page2/aes256", &[0xAB; 4096], 0));
+    assert_eq!(AffImage::open(dir.path()).unwrap().len(), 3 * 4096);
+    assert_eq!(
+        not_good_in_dir(dir.path()),
+        results(&[
+            ("page2", SignatureStatus::NotDecrypted),
+            ("page2 in affbom0", SignatureStatus::NotDecrypted),
+        ])
+    );
+
+    // One good copy is enough of a segment that AFFLIB does not keep alike in the files.
+    let dir = signed_afd_with_file(("badsectors/aes256", &[0xAB; 16], 0));
+    assert_eq!(not_good_in_dir(dir.path()), []);
 }
 
 /// Without its signature a page can hold anything. The other signatures do not show that.
