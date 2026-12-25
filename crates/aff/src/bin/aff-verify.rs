@@ -2,10 +2,13 @@ use aff::{AffOpenOptions, Verifier};
 use clap::Parser;
 use std::path::PathBuf;
 
-/// Verify the signatures of the segments in an AFF container.
+/// Verify the signatures of the segments in an AFF container, and compare the segments with the
+/// signed list of them that `affsign` adds (the bill of materials, `affbom0`).
 ///
-/// Exits with 1 when a signature does not verify or cannot be checked, or when a signed image has a
-/// page, a page size or an image size without a signature.
+/// Exits with 1 when a signature does not verify or cannot be checked, when a signed image has a
+/// page, a page size or an image size without a signature, when a segment is missing or not as a
+/// bill of materials lists it, or when no bill of materials has the signature of the image's own
+/// certificate. A segment that cannot be read is listed as `Error(...)`, and the check goes on.
 #[derive(Debug, Parser)]
 #[command(author, version, about)]
 struct Cli {
@@ -30,7 +33,7 @@ fn main() -> anyhow::Result<()> {
 
     let img = opts.open(&cli.path)?;
     let verifier = Verifier::new(&img);
-    let mut results = verifier.verify_all().peekable();
+    let mut results = verifier.verify_all()?.peekable();
 
     if results.peek().is_none() {
         println!("no signature segments found");
@@ -38,10 +41,20 @@ fn main() -> anyhow::Result<()> {
     }
 
     let mut bad = false;
-    for result in results {
-        let (name, status) = result?;
-        println!("{status:?}\t{name}");
-        bad |= status.fails(&name);
+    for check in results {
+        bad |= check.fails();
+        let status = match check.status {
+            Ok(status) => format!("{status:?}"),
+            Err(error) => format!("Error({:#})", anyhow::Error::from(error)),
+        };
+        // Names and errors have text from the image. It is escaped, so that it cannot change the
+        // lines around it.
+        let status = status.escape_default();
+        let segment = check.segment.escape_default();
+        match check.bill {
+            Some(bill) => println!("{status}\t{segment}\tlisted in {}", bill.escape_default()),
+            None => println!("{status}\t{segment}"),
+        }
     }
 
     if bad {

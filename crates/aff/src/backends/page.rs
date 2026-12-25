@@ -187,28 +187,6 @@ pub(crate) fn compression(flags: u32) -> Option<u32> {
     (flags & format::AF_PAGE_COMPRESSED != 0).then_some(flags & format::AF_PAGE_COMP_ALG_MASK)
 }
 
-/// Gives `visit` the page that a page segment holds, in parts: at most `page_size` bytes, with the
-/// zeros that a ZERO page stands for. This is the page that AFFLIB's `af_get_page` returns.
-pub(crate) fn visit_page(
-    flags: u32,
-    data: &[u8],
-    page_size: usize,
-    visit: &mut dyn FnMut(&[u8]),
-) -> io::Result<()> {
-    if compression(flags) != Some(format::AF_PAGE_COMP_ALG_ZERO) {
-        visit(&decode_page(flags, Cow::Borrowed(data), page_size)?);
-        return Ok(());
-    }
-    let zeros = [0; 64 * 1024];
-    let mut left = decoded_len(flags, data, page_size)?;
-    while left > 0 {
-        let part = &zeros[..left.min(zeros.len() as u64) as usize];
-        visit(part);
-        left -= part.len() as u64;
-    }
-    Ok(())
-}
-
 /// The number of zeros that the data of a ZERO page stands for.
 fn zero_page_len(data: &[u8]) -> io::Result<u32> {
     data.try_into().map(u32::from_be_bytes).map_err(|_| {
