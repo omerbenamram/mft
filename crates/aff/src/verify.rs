@@ -47,6 +47,30 @@ pub enum SignatureStatus {
     NotDecrypted,
 }
 
+impl SignatureStatus {
+    /// Tells whether this status of the segment `name` means that the image does not verify.
+    ///
+    /// Every status but `Good` and `BillOfMaterials` does, with one exception. Of the segments
+    /// without a signature, only those that decide the content of the image count: the pages, the
+    /// page size and the image size. AFFLIB's `affverify` rejects only the pages. A size that
+    /// someone changed, and whose signature they removed, changes the content too, and would show
+    /// nowhere else.
+    pub fn fails(self, name: &str) -> bool {
+        match self {
+            Self::Good | Self::BillOfMaterials => false,
+            Self::MissingSignature => {
+                let sizes = [
+                    format::SEG_PAGESIZE,
+                    format::SEG_SEGSIZE_DEPRECATED,
+                    format::SEG_IMAGESIZE,
+                ];
+                format::page_number(name).is_some() || sizes.contains(&name)
+            }
+            _ => true,
+        }
+    }
+}
+
 /// Signature verification helper bound to a specific [`AffImage`].
 pub struct Verifier<'a> {
     img: &'a AffImage,
@@ -88,11 +112,9 @@ impl<'a> Verifier<'a> {
     /// Verifies the signature of every segment of a signed image, as AFFLIB's `affverify` does.
     ///
     /// Each segment comes once, under the name that it has when it is decrypted. A segment without
-    /// a signature has the status `MissingSignature`. For a segment that
-    /// [`decides_content`](crate::format::decides_content) that means that the content of the image
-    /// is not protected. `affverify` accepts every other segment without a signature, and rejects
-    /// only the pages. A signature without its segment is `MissingSegment`. There are no results
-    /// for an image that is not signed at all.
+    /// a signature has the status `MissingSignature`, and [`SignatureStatus::fails`] tells whether
+    /// that leaves the content of the image without protection. A signature without its segment
+    /// is `MissingSegment`. There are no results for an image that is not signed at all.
     ///
     /// A signature of the encrypted form of a segment (`cert-sha256/aes256/sha256`) is not checked,
     /// and nothing says so in the results, because it is no evidence: AFFLIB computes it over
@@ -134,11 +156,15 @@ impl<'a> Verifier<'a> {
         }
 
         // The page size is a field of the file, so there can be any number of raw pages: they are
-        // not collected.
-        let stored = names.clone();
+        // not collected. Some are among the names already, through their signatures.
+        let listed = if raw_pages.is_empty() {
+            BTreeSet::new()
+        } else {
+            names.clone()
+        };
         let raw_pages = raw_pages
             .map(|number| format!("page{number}"))
-            .filter(move |name| !stored.contains(name));
+            .filter(move |name| !listed.contains(name));
         names
             .into_iter()
             .chain(raw_pages)

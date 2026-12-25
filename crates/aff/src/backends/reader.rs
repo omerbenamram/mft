@@ -1,17 +1,17 @@
 //! Reads the content of an image from its page segments.
 
-use super::aff1::{Aff1File, StoredSegment};
+use super::aff1::{Aff1File, SegmentEntry, StoredSegment};
 use super::page::{
-    EncryptedPage, PageCache, copy_page_bytes, decode_page, decoded_len, decrypted_len, visit_page,
+    PageCache, compression, copy_page_bytes, decode_page, decoded_len, decrypted_len, visit_page,
 };
-use super::segments::{Segments, encrypted};
+use super::segments::Segments;
 use crate::format;
 use crate::key::{AffKey, NO_KEY};
 use crate::{Error, Result};
 use forensic_image::ReadAt;
 use std::borrow::Cow;
+use std::cmp::Reverse;
 use std::collections::HashMap;
-use std::collections::hash_map::Entry;
 use std::io;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -27,10 +27,16 @@ pub(crate) struct PageReader {
     cache: PageCache,
 }
 
-/// The segment that a page is read from: the index of its file, and the name it is stored under.
+/// The segment that a page is read from.
+#[derive(Clone, Copy)]
 struct PageSegment {
+    /// The index of its file.
     file: usize,
-    name: String,
+    entry: SegmentEntry,
+    /// Its name ends with `/aes256`.
+    encrypted: bool,
+    /// Its name is `seg<N>`, which early AFF writers used for `page<N>`.
+    deprecated: bool,
 }
 
 impl PageReader {
@@ -39,17 +45,15 @@ impl PageReader {
         page_size: usize,
         cache_pages: NonZeroUsize,
     ) -> Result<Self> {
-        let decrypts = segments.decryption_key().is_ok();
         // In an AFD, a file can give a smaller size than another one and still store pages past it.
         let mut image_size = 0;
         for file in &segments.files {
-            let size = image_size_of(file, segments.key.as_ref(), decrypts, page_size)?;
-            image_size = image_size.max(size);
+            image_size = image_size.max(image_size_of(&segments, file, page_size)?);
         }
         Ok(Self {
             page_size,
             image_size,
-            pages: index_pages(&segments.files, decrypts),
+            pages: index_pages(&segments),
             cache: PageCache::new(cache_pages),
             segments,
         })
@@ -61,11 +65,16 @@ impl PageReader {
             buf.fill(0);
             return Ok(());
         };
-        if let Some(decoded) = self.cache.get(number) {
+        let stored = self.segments.files[page.file].stored(page.entry);
+        // The cache holds only pages that had to be decrypted or decompressed. A read of a page
+        // that is stored as it reads, or that is all zeros, does not wait for its lock.
+        let compression = compression(stored.arg);
+        let cacheable = compression != Some(format::AF_PAGE_COMP_ALG_ZERO)
+            && (page.encrypted || compression.is_some());
+        if cacheable && let Some(decoded) = self.cache.get(number) {
             copy_page_bytes(&decoded, within, buf);
             return Ok(());
         }
-        let stored = page.stored(&self.segments.files);
         let data = page.data(number, stored, self.segments.decryption_key())?;
         match decode_page(stored.arg, data, self.page_size)? {
             Cow::Borrowed(bytes) => copy_page_bytes(bytes, within, buf),
@@ -74,16 +83,24 @@ impl PageReader {
         Ok(())
     }
 
-    /// Gives `visit` the bytes that the segment of page `number` decodes to, in parts, and returns
-    /// `false` when no segment stores the page. The bytes can be fewer than a page anywhere in the
-    /// image, and they do not end with the image.
+    /// Gives `visit` the bytes that the segment of page `number` decodes to, in parts. The bytes can
+    /// be fewer than a page anywhere in the image, and they do not end with the image.
+    ///
+    /// Returns `false` when the image has no segment that it can read for the page: none at all,
+    /// or an encrypted one that it does not decrypt.
     pub(crate) fn visit_page(&self, number: u64, visit: &mut dyn FnMut(&[u8])) -> io::Result<bool> {
-        let Some(page) = self.pages.get(&number) else {
+        let key = self.segments.decryption_key();
+        let readable = |page: &&PageSegment| !page.encrypted || key.is_ok();
+        let Some(page) = self.pages.get(&number).filter(readable) else {
             return Ok(false);
         };
-        let stored = page.stored(&self.segments.files);
-        let data = page.data(number, stored, self.segments.decryption_key())?;
-        visit_page(stored.arg, &data, self.page_size, visit)?;
+        let stored = self.segments.files[page.file].stored(page.entry);
+        visit_page(
+            stored.arg,
+            &page.data(number, stored, key)?,
+            self.page_size,
+            visit,
+        )?;
         Ok(true)
     }
 }
@@ -112,10 +129,26 @@ impl ReadAt for PageReader {
 }
 
 impl PageSegment {
-    fn stored<'a>(&self, files: &'a [Aff1File]) -> StoredSegment<'a> {
-        files[self.file]
-            .get(&self.name)
-            .expect("the index names a segment of the file")
+    /// Reads the name of a stored segment, and gives the number of the page that it holds.
+    fn new(file: usize, name: &str, entry: SegmentEntry) -> Option<(u64, Self)> {
+        let plain_name = name.strip_suffix(format::AES256_SUFFIX);
+        let encrypted = plain_name.is_some();
+        let plain_name = plain_name.unwrap_or(name);
+        let page = Self {
+            file,
+            entry,
+            encrypted,
+            deprecated: plain_name.starts_with("seg"),
+        };
+        Some((format::page_number(plain_name)?, page))
+    }
+
+    /// The order in which the image takes the segments that can hold one page, lowest first: by
+    /// [`Segments::precedence`], and of the segments that it can read `page<N>` before `seg<N>`, as
+    /// in AFFLIB's `af_get_page_raw`.
+    fn rank(&self, segments: &Segments) -> (bool, bool, bool) {
+        let (unreadable, plain) = segments.precedence(self.encrypted);
+        (unreadable, self.deprecated, plain)
     }
 
     /// The data of the segment, decrypted when it is encrypted. `key` is the key, or the reason why
@@ -126,65 +159,46 @@ impl PageSegment {
         stored: StoredSegment<'a>,
         key: std::result::Result<&AffKey, &'static str>,
     ) -> io::Result<Cow<'a, [u8]>> {
-        let Some(name) = self.name.strip_suffix(format::AES256_SUFFIX) else {
+        if !self.encrypted {
             return Ok(Cow::Borrowed(stored.data));
-        };
-        let key = key.map_err(|why| EncryptedPage::error(number, why))?;
-        key.decrypt(name, stored.data).map(Cow::Owned)
+        }
+        // Nobody knows the bytes of a page that is not decrypted, so the read must fail: zeros, or
+        // the encrypted bytes, would pass for the content of the disk.
+        let key =
+            key.map_err(|why| io::Error::other(format!("page {number} is encrypted, and {why}")))?;
+        // AFFLIB encrypts a segment with its name.
+        let prefix = if self.deprecated { "seg" } else { "page" };
+        let data = key.decrypt(&format!("{prefix}{number}"), stored.data)?;
+        Ok(Cow::Owned(data))
     }
 }
 
 /// Finds the segment to read for each page.
 ///
 /// A page can be stored more than once: as `page<N>` or under the deprecated name `seg<N>`, and
-/// plain or encrypted. An image that decrypts takes them in the order of AFFLIB's `af_get_page_raw`
-/// and `af_get_seg`: `page<N>` first, and of each name the encrypted segment first. An image that
-/// does not decrypt takes any plain segment before an encrypted one, which it cannot read. Of equal
-/// names, the first file's counts.
-fn index_pages(files: &[Aff1File], decrypts: bool) -> HashMap<u64, PageSegment> {
-    let rank = |name: &str| {
-        let encrypted = name.ends_with(format::AES256_SUFFIX);
-        let deprecated = name.starts_with("seg");
-        if decrypts {
-            (deprecated, !encrypted)
-        } else {
-            (encrypted, deprecated)
-        }
-    };
-
-    let mut pages = HashMap::new();
-    for (file, segments) in files.iter().enumerate() {
-        for name in segments.names() {
-            let plain_name = name.strip_suffix(format::AES256_SUFFIX).unwrap_or(name);
-            let Some(number) = format::page_number(plain_name) else {
+/// plain or encrypted. The one of the lowest [`PageSegment::rank`] counts, and of equal names the
+/// first file's.
+fn index_pages(segments: &Segments) -> HashMap<u64, PageSegment> {
+    let mut pages: HashMap<u64, PageSegment> = HashMap::new();
+    for (file, entries) in segments.files.iter().enumerate() {
+        for (name, entry) in entries.entries() {
+            let Some((number, page)) = PageSegment::new(file, name, entry) else {
                 continue;
             };
-            let page = PageSegment {
-                file,
-                name: name.to_string(),
-            };
-            match pages.entry(number) {
-                Entry::Vacant(entry) => {
-                    entry.insert(page);
-                }
-                Entry::Occupied(mut entry) => {
-                    let known: &PageSegment = entry.get();
-                    if rank(name) < rank(&known.name) {
-                        entry.insert(page);
-                    }
-                }
+            let known = pages.get(&number);
+            if known.is_none_or(|known| page.rank(segments) < known.rank(segments)) {
+                pages.insert(number, page);
             }
         }
     }
     pages
 }
 
-/// The page size of an image, which all of its files must agree on. `decrypts` tells whether the
-/// image decrypts its segments.
-pub(crate) fn page_size(files: &[Aff1File], decrypts: bool) -> Result<usize> {
-    let page_size = page_size_of(&files[0], decrypts)?;
-    for file in &files[1..] {
-        if page_size_of(file, decrypts)? != page_size {
+/// The page size of an image, which all of its files must agree on.
+pub(crate) fn page_size(segments: &Segments) -> Result<usize> {
+    let page_size = page_size_of(segments, &segments.files[0])?;
+    for file in &segments.files[1..] {
+        if page_size_of(segments, file)? != page_size {
             return Err(Error::InvalidData {
                 message: "AFD pagesize mismatch across subfiles".to_string(),
             });
@@ -193,31 +207,12 @@ pub(crate) fn page_size(files: &[Aff1File], decrypts: bool) -> Result<usize> {
     Ok(page_size)
 }
 
-/// Finds the segment that a size of the image is read from, and tells whether it is encrypted.
-///
-/// The form that [`Segments::read`] gives under this name comes first, so that the size in use is the
-/// one whose signature is checked: a segment that someone adds in the other form changes nothing.
-/// The other form is used when it is the only one, because the image cannot be read without its
-/// sizes.
-fn size_segment<'a>(
-    file: &'a Aff1File,
-    name: &str,
-    decrypts: bool,
-) -> Option<(StoredSegment<'a>, bool)> {
-    let plain = file.get(name).map(|stored| (stored, false));
-    let encrypted = file.get(&encrypted(name)).map(|stored| (stored, true));
-    if decrypts {
-        encrypted.or(plain)
-    } else {
-        plain.or(encrypted)
-    }
-}
-
 /// AFFLIB stores the page size in the `arg` field, which it does not encrypt.
-fn page_size_of(file: &Aff1File, decrypts: bool) -> Result<usize> {
+fn page_size_of(segments: &Segments, file: &Aff1File) -> Result<usize> {
+    let files = std::slice::from_ref(file);
     let (stored, _) = [format::SEG_PAGESIZE, format::SEG_SEGSIZE_DEPRECATED]
         .iter()
-        .find_map(|name| size_segment(file, name, decrypts))
+        .find_map(|name| segments.lookup(files, name))
         .ok_or(Error::InvalidFormat {
             message: "missing pagesize/segsize segment",
         })?;
@@ -237,15 +232,12 @@ fn page_size_of(file: &Aff1File, decrypts: bool) -> Result<usize> {
 /// The size of the image according to one of its files (AFFLIB's `af_read_sizes`): the `imagesize`
 /// segment, or else the end of the last page.
 ///
-/// What is encrypted is decrypted with `key` also when `auto_decrypt` is off, as in AFFLIB, which
+/// What is encrypted is decrypted with the key also when `auto_decrypt` is off, as in AFFLIB, which
 /// reads the size before a caller can turn the option off.
-fn image_size_of(
-    file: &Aff1File,
-    key: Option<&AffKey>,
-    decrypts: bool,
-    page_size: usize,
-) -> Result<u64> {
-    match (size_segment(file, format::SEG_IMAGESIZE, decrypts), key) {
+fn image_size_of(segments: &Segments, file: &Aff1File, page_size: usize) -> Result<u64> {
+    let files = std::slice::from_ref(file);
+    let key = segments.key.as_ref();
+    match (segments.lookup(files, format::SEG_IMAGESIZE), key) {
         (Some((stored, false)), _) => return read_aff_quad(stored.data),
         (Some((stored, true)), Some(key)) => {
             return read_aff_quad(&key.decrypt(format::SEG_IMAGESIZE, stored.data)?);
@@ -254,14 +246,14 @@ fn image_size_of(
         (Some((_, true)), None) | (None, _) => {}
     }
 
-    let files = std::slice::from_ref(file);
-    let pages = index_pages(files, decrypts);
-    let Some((&number, page)) = pages.iter().max_by_key(|&(number, _)| number) else {
+    let pages = file.entries();
+    let pages = pages.filter_map(|(name, entry)| PageSegment::new(0, name, entry));
+    let last = pages.max_by_key(|(number, page)| (*number, Reverse(page.rank(segments))));
+    let Some((number, page)) = last else {
         return Ok(0);
     };
-    let stored = page.stored(files);
-    let is_compressed = stored.arg & format::AF_PAGE_COMPRESSED != 0;
-    let len = if key.is_none() && page.name.ends_with(format::AES256_SUFFIX) && !is_compressed {
+    let stored = file.stored(page.entry);
+    let len = if key.is_none() && page.encrypted && compression(stored.arg).is_none() {
         decrypted_len(stored.data.len())?.min(page_size) as u64
     } else {
         let data = page.data(number, stored, key.ok_or(NO_KEY))?;
