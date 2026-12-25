@@ -466,10 +466,10 @@ impl PfxReader<'_> {
 
     fn decrypt(&mut self, algorithm: &Algorithm<'_>, data: &[u8]) -> Result<Vec<u8>> {
         let plaintext = match algorithm.oid {
-            oid::PBE_SHA1_3DES => self.decrypt_pkcs12_pbe::<TdesEde3>(24, algorithm, data)?,
-            oid::PBE_SHA1_2DES => self.decrypt_pkcs12_pbe::<TdesEde2>(16, algorithm, data)?,
-            oid::PBE_SHA1_RC2_128 => self.decrypt_pkcs12_pbe::<Rc2>(16, algorithm, data)?,
-            oid::PBE_SHA1_RC2_40 => self.decrypt_pkcs12_pbe::<Rc2>(5, algorithm, data)?,
+            oid::PBE_SHA1_3DES => self.decrypt_pkcs12_cbc::<TdesEde3>(24, algorithm, data)?,
+            oid::PBE_SHA1_2DES => self.decrypt_pkcs12_cbc::<TdesEde2>(16, algorithm, data)?,
+            oid::PBE_SHA1_RC2_128 => self.decrypt_pkcs12_cbc::<Rc2>(16, algorithm, data)?,
+            oid::PBE_SHA1_RC2_40 => self.decrypt_pkcs12_cbc::<Rc2>(5, algorithm, data)?,
             oid::PBE_SHA1_RC4_128 => self.decrypt_pkcs12_rc4(16, algorithm, data)?,
             oid::PBE_SHA1_RC4_40 => self.decrypt_pkcs12_rc4(5, algorithm, data)?,
             oid::PBES2 => self.decrypt_pbes2(algorithm, data)?,
@@ -509,7 +509,7 @@ impl PfxReader<'_> {
     }
 
     /// Decrypts with one of the schemes of RFC 7292 Appendix C that use a block cipher in CBC mode.
-    fn decrypt_pkcs12_pbe<C>(
+    fn decrypt_pkcs12_cbc<C>(
         &mut self,
         key_len: usize,
         algorithm: &Algorithm<'_>,
