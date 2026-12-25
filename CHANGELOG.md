@@ -37,6 +37,7 @@ The release has binaries of `mft_dump` and `evtx-recover`, and crates.io has the
 - `mft_dump -f` creates the output file, which empties an existing one, only when the input is open and the options are checked. A bad `--ranges`, a missing input or an option that does not apply to the input emptied an existing file before the error.
 - An `$MFT` whose start is wiped or damaged is read when an intact record is in its first 4 MiB. The search for the record size stopped after 64 KiB, so nothing of such a file could be read. Yamato Security widened this search in their fork of this crate.
 - A data run whose offset leads before the first cluster of the volume makes the attribute an error, like any other malformed run list. It wrapped to a cluster number near 2^64. The offset of the first run is read as signed, as the Linux driver does: the bytes `11 01 ff` gave cluster 255, and mean cluster -1. Yamato Security found this in their fork of this crate.
+- `mft_dump` and `IndxRecord::slack_entries` find the name under the end entry of an index record that has child nodes, which large directories have. That end entry also covers the parent of the name, so the name was dropped. Its parent is entry 0 with sequence number 0, for no reference, and `mft_dump --mft` shows its path under `[Orphaned]`.
 
 ### Other tools and crates of the repository
 
