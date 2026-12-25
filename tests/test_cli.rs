@@ -316,8 +316,8 @@ fn a_second_export_does_not_overwrite_the_first() {
     let stream = d.path().join(ZONE_IDENTIFIER);
     fs::write(&stream, "changed since").unwrap();
 
-    let export = ["-e".as_ref(), d.path().as_os_str()];
-    let stderr = stderr_of_failed_run(&[&export[..], &args].concat());
+    let mut cmd = cargo_bin_cmd!("mft_dump");
+    let stderr = stderr_of_failed_run(cmd.arg("-e").arg(d.path()).args(args));
     assert!(
         stderr.contains(&format!("Failed to write stream to {}", stream.display())),
         "{stderr}"
