@@ -32,25 +32,6 @@ pub(crate) fn decrypted_len(len: usize) -> io::Result<usize> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "encrypted segment too small"))
 }
 
-/// The cause of a failed read of a page that is stored encrypted and was not decrypted.
-///
-/// Nobody knows the bytes of such a page, so the read must fail: zeros, or the encrypted bytes,
-/// would pass for the content of the disk.
-#[derive(Debug, thiserror::Error)]
-#[error("page {page_index} is encrypted, and {why}")]
-pub(crate) struct EncryptedPage {
-    page_index: u64,
-    why: &'static str,
-}
-
-impl EncryptedPage {
-    /// The read error for page `page_index`. `why` ends the sentence "page N is encrypted,
-    /// and ...".
-    pub(crate) fn error(page_index: u64, why: &'static str) -> io::Error {
-        io::Error::other(Self { page_index, why })
-    }
-}
-
 /// Decoded pages, shared between the cache and the reads that use them.
 ///
 /// The cache holds at most the configured number of pages and at most that many standard
@@ -214,17 +195,16 @@ pub(crate) fn visit_page(
     page_size: usize,
     visit: &mut dyn FnMut(&[u8]),
 ) -> io::Result<()> {
-    let page = decode_page(flags, Cow::Borrowed(data), page_size)?;
-    visit(&page);
-    if page.is_empty() {
-        // Only a ZERO page is longer than the bytes that it decodes to.
-        let zeros = [0; 64 * 1024];
-        let mut left = decoded_len(flags, data, page_size)?;
-        while left > 0 {
-            let part = &zeros[..left.min(zeros.len() as u64) as usize];
-            visit(part);
-            left -= part.len() as u64;
-        }
+    if compression(flags) != Some(format::AF_PAGE_COMP_ALG_ZERO) {
+        visit(&decode_page(flags, Cow::Borrowed(data), page_size)?);
+        return Ok(());
+    }
+    let zeros = [0; 64 * 1024];
+    let mut left = decoded_len(flags, data, page_size)?;
+    while left > 0 {
+        let part = &zeros[..left.min(zeros.len() as u64) as usize];
+        visit(part);
+        left -= part.len() as u64;
     }
     Ok(())
 }

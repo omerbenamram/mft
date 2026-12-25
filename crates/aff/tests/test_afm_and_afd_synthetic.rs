@@ -7,21 +7,15 @@ use common::{afd, aff_quad, aff1, aff1_file};
 
 #[test]
 fn test_afm_reads_split_raw_payload() {
-    let tmp = tempfile::tempdir().unwrap();
-    let afm_path = tmp.path().join("sample.afm");
-    let raw_path = tmp.path().join("sample.000");
-
     let page_size = 8usize;
     let payload = b"abcdefgh0123"; // 12 bytes
-    std::fs::write(&raw_path, payload).unwrap();
-
     let bytes = aff1_file(&[
         ("pagesize", &[], page_size as u32),
         (aff::format::AF_RAW_IMAGE_FILE_EXTENSION, b"000", 0),
     ]);
-    std::fs::write(&afm_path, bytes).unwrap();
+    let tmp = common::afm(&bytes, payload);
 
-    let img = AffImage::open(&afm_path).unwrap();
+    let img = AffImage::open(tmp.path().join("image.afm")).unwrap();
     assert_eq!(img.kind(), ContainerKind::Afm);
     assert_eq!(img.page_size(), page_size);
     assert_eq!(img.len(), payload.len() as u64);
@@ -105,13 +99,11 @@ fn test_afd_refuses_files_with_different_page_sizes() {
 /// content, as in AFFLIB (`afm_get_seg`).
 #[test]
 fn test_afm_ignores_a_page_segment_in_its_metadata() {
-    let dir = tempfile::tempdir().unwrap();
     let afm = aff1(&[
         (aff::format::AF_RAW_IMAGE_FILE_EXTENSION, b"000", 0),
         ("page0", b"metadata", 0),
     ]);
-    std::fs::write(dir.path().join("image.afm"), afm).unwrap();
-    std::fs::write(dir.path().join("image.000"), b"raw file").unwrap();
+    let dir = common::afm(&afm, b"raw file");
 
     let img = AffImage::open(dir.path().join("image.afm")).unwrap();
     assert_eq!(common::read_all(&img).unwrap(), b"raw file");

@@ -11,8 +11,7 @@ use aff::{AffImage, AffOpenOptions, SignatureStatus, Verifier};
 mod common;
 
 fn verify(image: &[u8], segment: &str) -> Result<SignatureStatus, String> {
-    let file = common::temp_file(image);
-    let image = AffOpenOptions::new().open(file.path()).unwrap();
+    let image = common::open(image).unwrap();
     Verifier::new(&image)
         .verify_segment(segment)
         .map_err(|e| e.to_string())
@@ -91,8 +90,7 @@ fn a_page_without_a_signature_is_reported() {
         }
     }
 
-    let file = common::temp_file(&common::aff1_file(&segments));
-    let image = AffOpenOptions::new().open(file.path()).unwrap();
+    let image = common::open(&common::aff1_file(&segments)).unwrap();
     assert_eq!(
         not_good(&image),
         [
@@ -103,8 +101,7 @@ fn a_page_without_a_signature_is_reported() {
 
     // Nor does it help to remove all signatures: the certificate tells that the image was signed.
     segments.retain(|(name, ..)| !name.ends_with("/sha256"));
-    let file = common::temp_file(&common::aff1_file(&segments));
-    let image = AffOpenOptions::new().open(file.path()).unwrap();
+    let image = common::open(&common::aff1_file(&segments)).unwrap();
     for page in ["page0", "page1", "page2"] {
         let unsigned = (page.to_string(), SignatureStatus::MissingSignature);
         assert!(not_good(&image).contains(&unsigned), "{page}");
@@ -114,9 +111,8 @@ fn a_page_without_a_signature_is_reported() {
 /// The pages of an AFM image are in its raw files, and only their signatures are in the `.afm` file.
 #[test]
 fn a_raw_page_without_a_signature_is_reported() {
-    let dir = tempfile::tempdir().unwrap();
     let afm = common::aff1(&[
-        ("raw_image_file_extension", b"000", 0),
+        (format::AF_RAW_IMAGE_FILE_EXTENSION, b"000", 0),
         (SIGN256_CERT, &common::aff_fixture("recipient-2048.crt"), 0),
         (
             "page0/sha256",
@@ -124,12 +120,9 @@ fn a_raw_page_without_a_signature_is_reported() {
             AF_SIGNATURE_MODE1,
         ),
     ]);
-    std::fs::write(dir.path().join("image.afm"), afm).unwrap();
     let pages = |raw: &[u8]| {
-        std::fs::write(dir.path().join("image.000"), raw).unwrap();
-        let image = AffOpenOptions::new()
-            .open(dir.path().join("image.afm"))
-            .unwrap();
+        let dir = common::afm(&afm, raw);
+        let image = AffImage::open(dir.path().join("image.afm")).unwrap();
         let mut all = verify_all(&image);
         all.retain(|(name, _)| format::page_number(name).is_some());
         all
@@ -165,8 +158,7 @@ fn a_missing_signature_fails_the_image_for_what_decides_its_content() {
 
 #[test]
 fn an_image_that_is_not_signed_has_no_results() {
-    let file = common::temp_file(&common::aff1(&[("page0", b"ABCDEFGH", 0)]));
-    let image = AffOpenOptions::new().open(file.path()).unwrap();
+    let image = common::open(&common::aff1(&[("page0", b"ABCDEFGH", 0)])).unwrap();
     assert_eq!(verify_all(&image), []);
 }
 
@@ -207,8 +199,7 @@ fn what_is_stored_encrypted_and_not_decrypted_has_a_status_of_its_own() {
     let hello = common::aff_fixture("hello-2048.sig");
     let page0 = common::aff_fixture("page0-2048.sig");
     let statuses = |segments: &[(&str, &[u8], u32)]| {
-        let file = common::temp_file(&common::aff1(segments));
-        let image = AffOpenOptions::new().open(file.path()).unwrap();
+        let image = common::open(&common::aff1(segments)).unwrap();
         let mut all = verify_all(&image);
         // Neither of these has a signature here.
         all.retain(|(name, _)| name != "pagesize" && name != SIGN256_CERT);
@@ -354,8 +345,7 @@ fn a_mode1_signature_costs_no_more_than_the_page_that_is_stored() {
             segments.push((signature.as_str(), &[0; 256], AF_SIGNATURE_MODE1));
         }
 
-        let file = common::temp_file(&common::aff1_file(&segments));
-        let image = AffOpenOptions::new().open(file.path()).unwrap();
+        let image = common::open(&common::aff1_file(&segments)).unwrap();
         let mut pages = verify_all(&image);
         pages.retain(|(name, _)| format::page_number(name).is_some());
         assert_eq!(pages.len(), 1000);

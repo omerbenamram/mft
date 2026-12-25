@@ -227,11 +227,8 @@ impl<'a> Verifier<'a> {
                 // Mode 1: the arg is 0, and the data is the page as AFFLIB's `af_get_page` gives
                 // it. That is what the page segment holds: it has no zeros up to the page size.
                 digest.update([0; 4]);
-                if !self.img.has_segment(segname)?
-                    || !self
-                        .img
-                        .visit_page(number, &mut |part| digest.update(part))?
-                {
+                let mut hash = |part: &[u8]| digest.update(part);
+                if !self.img.visit_page(number, &mut hash)? {
                     return missing();
                 }
             } else {

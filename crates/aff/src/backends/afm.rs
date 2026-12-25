@@ -12,12 +12,46 @@ use super::segments::find;
 use super::split_raw::SplitRawImage;
 use crate::format;
 use crate::{Error, Result};
+use forensic_image::ReadAt;
+use std::io;
 use std::path::{Path, PathBuf};
 
-/// Opens the raw files of the AFM image whose metadata is in the file `path`, parsed as `files`.
-pub(crate) fn open_raw(path: &Path, files: &[Aff1File]) -> Result<SplitRawImage> {
-    let raw_path = replace_extension(path, &read_raw_extension(files)?)?;
-    Ok(SplitRawImage::open(raw_path)?)
+/// The pages of an AFM image, which are in its raw files.
+pub(crate) struct RawPages {
+    pub(crate) files: SplitRawImage,
+    page_size: u64,
+}
+
+impl RawPages {
+    /// Opens the raw files of the AFM image whose metadata is in the file `path`, parsed as `files`.
+    pub(crate) fn open(path: &Path, files: &[Aff1File], page_size: usize) -> Result<Self> {
+        let raw_path = replace_extension(path, &read_raw_extension(files)?)?;
+        Ok(Self {
+            files: SplitRawImage::open(raw_path)?,
+            page_size: page_size as u64,
+        })
+    }
+
+    /// The number of pages up to the end of the raw files.
+    pub(crate) fn count(&self) -> u64 {
+        self.files.len().div_ceil(self.page_size)
+    }
+
+    /// Gives `visit` page `number` in parts: the page up to the end of the raw files, which is
+    /// nothing for a page past it.
+    pub(crate) fn visit(&self, number: u64, visit: &mut dyn FnMut(&[u8])) -> io::Result<()> {
+        let len = self.files.len();
+        let start = number.saturating_mul(self.page_size).min(len);
+        let end = start.saturating_add(self.page_size).min(len);
+        // In parts, because the page size is a field of the file and can be 4 GiB.
+        let mut part = vec![0; (end - start).min(1024 * 1024) as usize];
+        for start in (start..end).step_by(part.len().max(1)) {
+            let part = &mut part[..(end - start).min(1024 * 1024) as usize];
+            self.files.read_exact_at(start, part)?;
+            visit(part);
+        }
+        Ok(())
+    }
 }
 
 fn read_raw_extension(files: &[Aff1File]) -> Result<String> {

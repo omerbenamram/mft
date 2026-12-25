@@ -1,7 +1,6 @@
 use crate::backends::aff1::Aff1File;
 use crate::backends::reader::{PageReader, page_size};
 use crate::backends::segments::{Segment, Segments};
-use crate::backends::split_raw::SplitRawImage;
 use crate::backends::{afd, afm};
 use crate::format::{AFF1_HEADER, page_number};
 use crate::{Error, Result};
@@ -104,14 +103,14 @@ enum Content {
     /// The page segments of an AFF1 file or an AFD directory.
     Pages(PageReader),
     /// The raw files of an AFM container.
-    Raw(SplitRawImage),
+    Raw(afm::RawPages),
 }
 
 impl Content {
     fn reader(&self) -> &dyn ReadAt {
         match self {
             Content::Pages(pages) => pages,
-            Content::Raw(raw) => raw,
+            Content::Raw(raw) => &raw.files,
         }
     }
 }
@@ -174,7 +173,7 @@ impl AffImage {
             })?;
 
         let content = if kind == ContainerKind::Afm {
-            Content::Raw(afm::open_raw(path, &segments.files)?)
+            Content::Raw(afm::RawPages::open(path, &segments.files, page_size)?)
         } else {
             Content::Pages(PageReader::new(segments.clone(), page_size, cache_pages)?)
         };
@@ -282,46 +281,32 @@ impl AffImage {
     }
 
     /// Gives `visit` the bytes that page `number` holds, in parts, and returns `false` when the
-    /// image does not store the page.
+    /// image has no page that it can read under this number.
     ///
     /// This is the page of AFFLIB's `af_get_page`, which a mode 1 signature covers: the bytes that
     /// the page segment decodes to, which can be fewer than a page anywhere in the image. In an
-    /// AFM container it is the page up to the end of the raw files, which is nothing for a page
-    /// past it.
+    /// AFM container it is the page up to the end of the raw files.
     pub(crate) fn visit_page(&self, number: u64, visit: &mut dyn FnMut(&[u8])) -> io::Result<bool> {
-        let raw = match &*self.content {
-            Content::Pages(pages) => return pages.visit_page(number, visit),
-            Content::Raw(raw) => raw,
-        };
-        let page_size = self.page_size as u64;
-        let start = number.saturating_mul(page_size).min(raw.len());
-        let end = start.saturating_add(page_size).min(raw.len());
-        // In parts, because the page size is a field of the file and can be 4 GiB.
-        let mut part = vec![0; (end - start).min(1024 * 1024) as usize];
-        for start in (start..end).step_by(part.len().max(1)) {
-            let part = &mut part[..(end - start).min(1024 * 1024) as usize];
-            raw.read_exact_at(start, part)?;
-            visit(part);
+        match &*self.content {
+            Content::Pages(pages) => pages.visit_page(number, visit),
+            Content::Raw(raw) => raw.visit(number, visit).map(|()| true),
         }
-        Ok(true)
     }
 
     /// The number of pages that only [`AffImage::read_segment`] knows, and not
     /// [`AffImage::segment_names`]: those in the raw files of an AFM container.
     pub(crate) fn raw_page_count(&self) -> u64 {
-        match self.kind {
-            ContainerKind::Afm => self.len().div_ceil(self.page_size as u64),
-            ContainerKind::Aff1 | ContainerKind::Afd => 0,
+        match &*self.content {
+            Content::Pages(_) => 0,
+            Content::Raw(raw) => raw.count(),
         }
     }
 
     /// The page that the segment name `page<N>` stands for in an AFM container, whose raw files
     /// hold every page.
     fn raw_page_number(&self, name: &str) -> Option<u64> {
-        if self.kind != ContainerKind::Afm || !name.starts_with("page") {
-            return None;
-        }
-        page_number(name)
+        let is_raw = matches!(*self.content, Content::Raw(_)) && name.starts_with("page");
+        is_raw.then(|| page_number(name))?
     }
 }
 
