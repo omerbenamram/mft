@@ -1,8 +1,8 @@
 use crate::backends::aff1::Aff1File;
-use crate::backends::page::page_number;
 use crate::backends::reader::{PageReader, page_size};
 use crate::backends::segments::{Segment, Segments};
 use crate::backends::{afd, afm};
+use crate::format::{AFF1_HEADER, page_number};
 use crate::{Error, Result};
 use forensic_image::ReadAt;
 use std::fs::File;
@@ -267,6 +267,15 @@ impl AffImage {
         }))
     }
 
+    /// The number of pages that only [`AffImage::read_segment`] knows, and not
+    /// [`AffImage::segment_names`]: those in the raw files of an AFM container.
+    pub(crate) fn raw_page_count(&self) -> u64 {
+        match self.kind {
+            ContainerKind::Afm => self.len().div_ceil(self.page_size as u64),
+            ContainerKind::Aff1 | ContainerKind::Afd => 0,
+        }
+    }
+
     /// The page that the segment name `page<N>` stands for in an AFM container, whose raw files
     /// hold every page.
     fn raw_page_number(&self, name: &str) -> Option<u64> {
@@ -297,7 +306,7 @@ fn file_kind(path: &Path) -> Result<ContainerKind> {
         "aff" | "AFF" => Ok(ContainerKind::Aff1),
         other => {
             let mut head = Vec::new();
-            let header_len = crate::format::AFF1_HEADER.len() as u64;
+            let header_len = AFF1_HEADER.len() as u64;
             File::open(path)?.take(header_len).read_to_end(&mut head)?;
             if !crate::probe(&head) {
                 return Err(Error::Unsupported {

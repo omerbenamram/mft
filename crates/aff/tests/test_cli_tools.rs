@@ -49,15 +49,45 @@ fn test_aff_cat_unseals_with_a_key_file() {
 #[cfg(feature = "crypto")]
 #[test]
 fn test_aff_verify_exits_nonzero_on_bad_signature() {
-    let mut image = common::aff1_with_signed_hello(2048);
+    let mut image = common::aff_fixture("signed.bin");
     Command::new(assert_cmd::cargo::cargo_bin!("aff-verify"))
         .arg(common::temp_file(&image).path())
         .assert()
         .success();
 
-    common::damage(&mut image, b"world");
+    common::damage(&mut image, b"affconvert");
     Command::new(assert_cmd::cargo::cargo_bin!("aff-verify"))
         .arg(common::temp_file(&image).path())
         .assert()
-        .failure();
+        .failure()
+        .stdout(predicate::str::contains("Bad\tacquisition_commandline\n"));
+}
+
+#[cfg(feature = "crypto")]
+#[test]
+fn test_aff_verify_exits_nonzero_on_a_page_or_a_size_without_a_signature() {
+    let signed = common::aff_fixture("signed.bin");
+    let without = |signature: &str| {
+        let mut segments = common::aff1_segments(&signed);
+        segments.retain(|(name, ..)| *name != signature);
+        common::temp_file(&common::aff1_file(&segments))
+    };
+    let verify = |file: &tempfile::NamedTempFile| {
+        Command::new(assert_cmd::cargo::cargo_bin!("aff-verify"))
+            .arg(file.path())
+            .assert()
+    };
+
+    // `affverify` accepts the sizes without a signature. A changed size changes the content.
+    for name in ["page1", "pagesize", "imagesize"] {
+        verify(&without(&format!("{name}/sha256")))
+            .failure()
+            .stdout(predicate::str::contains(format!(
+                "MissingSignature\t{name}\n"
+            )));
+    }
+    // Like `affverify`, this accepts other segments without a signature.
+    verify(&without("md5/sha256"))
+        .success()
+        .stdout(predicate::str::contains("MissingSignature\tmd5\n"));
 }

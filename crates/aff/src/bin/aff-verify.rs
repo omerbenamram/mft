@@ -1,8 +1,11 @@
-use aff::{AffOpenOptions, SignatureStatus, Verifier};
+use aff::{AffOpenOptions, Verifier};
 use clap::Parser;
 use std::path::PathBuf;
 
-/// Verify `/sha256` signature segments in an AFF container.
+/// Verify the signatures of the segments in an AFF container.
+///
+/// Exits with 1 when a signature does not verify or cannot be checked, or when a signed image has a
+/// page, a page size or an image size without a signature.
 #[derive(Debug, Parser)]
 #[command(author, version, about)]
 struct Cli {
@@ -27,19 +30,18 @@ fn main() -> anyhow::Result<()> {
 
     let img = opts.open(&cli.path)?;
     let verifier = Verifier::new(&img);
-    let results = verifier.verify_all()?;
+    let mut results = verifier.verify_all().peekable();
 
-    if results.is_empty() {
+    if results.peek().is_none() {
         println!("no signature segments found");
         return Ok(());
     }
 
     let mut bad = false;
-    for (name, status) in results {
+    for result in results {
+        let (name, status) = result?;
         println!("{status:?}\t{name}");
-        if status != SignatureStatus::Good {
-            bad = true;
-        }
+        bad |= status.fails(&name);
     }
 
     if bad {

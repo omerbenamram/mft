@@ -20,18 +20,6 @@ const STANDARD_PAGE_BYTES: usize = 16 * 1024 * 1024;
 /// Deflate cannot expand its input by more than about 1032:1.
 const MAX_DEFLATE_EXPANSION: usize = 1040;
 
-/// Returns the number of the page that a segment holds: `page<N>`, or `seg<N>`, the name that early
-/// AFF writers used.
-///
-/// Only the form that AFFLIB writes names a page: `page007` and `page+7` are other segments.
-pub(crate) fn page_number(name: &str) -> Option<u64> {
-    let digits = name
-        .strip_prefix("page")
-        .or_else(|| name.strip_prefix("seg"))?;
-    let number = digits.parse::<u64>().ok()?;
-    (number.to_string() == digits).then_some(number)
-}
-
 /// Returns the length of the data in an encrypted segment of `len` bytes.
 ///
 /// AFFLIB pads the data to whole blocks, and then appends as many bytes as the last block had

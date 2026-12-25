@@ -2,8 +2,7 @@
 
 use super::aff1::{Aff1File, SegmentEntry, StoredSegment};
 use super::page::{
-    EncryptedPage, PageCache, compression, copy_page_bytes, decode_page, decoded_len,
-    decrypted_len, page_number,
+    EncryptedPage, PageCache, compression, copy_page_bytes, decode_page, decoded_len, decrypted_len,
 };
 use super::segments::Segments;
 use crate::format;
@@ -120,7 +119,7 @@ impl PageSegment {
             encrypted,
             deprecated: plain_name.starts_with("seg"),
         };
-        Some((page_number(plain_name)?, page))
+        Some((format::page_number(plain_name)?, page))
     }
 
     /// The order in which the image takes the segments that can hold one page, lowest first: by

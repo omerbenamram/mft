@@ -1,7 +1,7 @@
 //! AFF format constants and well-known segment names.
 //!
-//! This module intentionally only defines **names and numeric constants**.
-//! Parsing logic lives in the backend implementations under [`crate::backends`].
+//! This module only defines **names and numeric constants**, and tells what a segment is by its
+//! name. Parsing logic lives in the backend implementations under [`crate::backends`].
 
 /// AFF1 file signature (first 4 bytes).
 pub const AFF1_MAGIC: &[u8; 4] = b"AFF1";
@@ -51,6 +51,9 @@ pub const SIG256_SUFFIX: &str = "/sha256";
 /// Segment name storing the signing certificate for SHA-256 signatures.
 pub const SIGN256_CERT: &str = "cert-sha256";
 
+/// Prefix of a chain-of-custody bill of materials: `affbom0`, `affbom1`, ...
+pub const AF_BOM_SEG_PREFIX: &str = "affbom";
+
 /// Signature mode 0: signature covers `(segname, arg, segment_data)`.
 pub const AF_SIGNATURE_MODE0: u32 = 0x0000;
 
@@ -73,3 +76,50 @@ pub const AF_PAGE_COMP_ALG_LZMA: u32 = 0x0020;
 
 /// ZERO compression algorithm: segment data is 4 bytes indicating the number of NUL bytes.
 pub const AF_PAGE_COMP_ALG_ZERO: u32 = 0x0030;
+
+// ---- Names of segments ----
+
+/// Returns the number of the page that a segment holds: `page<N>`, or `seg<N>`, the name that early
+/// AFF writers used.
+///
+/// Only the form that AFFLIB writes names a page: `page007` and `page+7` are other segments.
+pub fn page_number(name: &str) -> Option<u64> {
+    let digits = name
+        .strip_prefix("page")
+        .or_else(|| name.strip_prefix("seg"))?;
+    let canonical = digits == "0" || !digits.starts_with('0');
+    let is_number = canonical && digits.bytes().all(|b| b.is_ascii_digit());
+    is_number.then(|| digits.parse().ok())?
+}
+
+/// Tells whether a segment is a chain-of-custody bill of materials (`affbom<N>`), which `affsign`
+/// adds each time that it signs an image.
+pub fn is_bill_of_materials(name: &str) -> bool {
+    name.strip_prefix(AF_BOM_SEG_PREFIX)
+        .is_some_and(|number| !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_form_that_afflib_writes_names_a_page() {
+        assert_eq!(page_number("page0"), Some(0));
+        assert_eq!(page_number("seg10"), Some(10));
+        assert_eq!(page_number("page18446744073709551615"), Some(u64::MAX));
+        for name in [
+            "page",
+            "page007",
+            "page00",
+            "page+7",
+            "page-1",
+            "page1 ",
+            "page18446744073709551616",
+            "pagesize",
+            "segsize",
+        ] {
+            assert_eq!(page_number(name), None, "{name}");
+        }
+    }
+}
