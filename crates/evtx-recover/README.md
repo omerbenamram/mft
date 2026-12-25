@@ -11,6 +11,10 @@ directly. Work from a stable copy because recovery can read the same chunk more 
 
 ## Command line
 
+Each [release of `mft`](https://github.com/omerbenamram/mft/releases) after 0.11.0 has `evtx-recover`
+for Windows, macOS and Linux (64-bit). To build it from source instead:
+`cargo install --git https://github.com/omerbenamram/mft evtx-recover`.
+
 ```text
 evtx-recover disk.E01 -o recovered
 ```

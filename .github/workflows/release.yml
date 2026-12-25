@@ -15,6 +15,8 @@ on:
       - build_pgo.sh
       - scripts/build_macos_release.sh
       - Cargo.toml
+      # evtx-recover is built from the crates of the workspace.
+      - crates/*/Cargo.toml
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -112,6 +114,9 @@ jobs:
         if: matrix.target == 'x86_64-unknown-linux-musl' || runner.os == 'Windows'
         run: cargo build --release --target ${{ matrix.target }}
 
+      - name: Build evtx-recover
+        run: cargo ${{ matrix.target == 'aarch64-unknown-linux-gnu' && 'zigbuild' || 'build' }} --release -p evtx-recover --target ${{ matrix.target }}
+
       - name: Prepare artifact
         shell: bash
         env:
@@ -119,7 +124,10 @@ jobs:
         run: |
           ext=${{ runner.os == 'Windows' && '.exe' || '' }}
           mkdir -p dist
-          cp "target/${{ matrix.target }}/release/mft_dump$ext" "dist/mft_dump-$VERSION-${{ matrix.target }}$ext"
+          # scripts/build_macos_release.sh has the same list: change the two together.
+          for tool in mft_dump evtx-recover; do
+            cp "target/${{ matrix.target }}/release/$tool$ext" "dist/$tool-$VERSION-${{ matrix.target }}$ext"
+          done
 
       - name: Upload artifact
         uses: actions/upload-artifact@v7
@@ -182,7 +190,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Build the binary
+      - name: Build the binaries
         run: scripts/build_macos_release.sh ${{ matrix.target }}
 
       - name: Upload artifact

@@ -147,7 +147,9 @@ jobs:
 
   # The release builds mft_dump for Linux and macOS with build_pgo.sh, which runs the tool over
   # samples/MFT. A renamed flag or a moved sample fails here, in the pull request that did it, and
-  # not in the dry run of the next release pull request.
+  # not in the dry run of the next release pull request. The same holds for evtx-recover, which
+  # the release builds alone: a build of the whole workspace turns on features that the tool does
+  # not ask for, so it does not show a break of that build.
   release-build:
     name: Check the release build script
     runs-on: ubuntu-22.04
@@ -162,3 +164,6 @@ jobs:
       # No cache: the release builds from nothing too.
       - name: Build mft_dump as the release does
         run: ./build_pgo.sh
+
+      - name: Build evtx-recover as the release does
+        run: cargo build --release -p evtx-recover

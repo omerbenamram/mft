@@ -40,7 +40,7 @@ rsa-keys = { path = "../rsa-keys" }
 disk-image = { path = "../disk-image" }
 
 # Reuse the existing MFT parser for record decoding (MIT/Apache).
-mft = { path = "../..", version = "0.11.0", default-features = false }
+mft = { path = "../..", default-features = false }
 
 [dev-dependencies]
 assert_cmd = "2.2.2"
