@@ -99,6 +99,48 @@ fn prints_a_summary_and_writes_the_logs() {
 }
 
 #[test]
+fn a_carve_that_stops_its_search_for_a_cut_chunk_is_partial_and_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    // The first 8 KiB of a chunk, then 48 pieces that each go on with it for another length.
+    // The time of the first record after the break is changed, so the chunk's CRC32 matches
+    // with none of them. 48 pieces are more than the carve tries.
+    let mut chunk = common::sysmon_chunk();
+    let (start, rest) = chunk.split_at_mut(8 * 1024);
+    let record = rest.windows(4).position(|w| w == b"**\0\0").unwrap();
+    rest[record + 16] ^= 0x20;
+    let mut image = vec![0; 4096];
+    image.extend_from_slice(start);
+    for n in 1..=48 {
+        image.resize(image.len().next_multiple_of(4096) + 4096, 0);
+        image.extend_from_slice(&rest[..2048 + n * 600]);
+    }
+    let path = dir.path().join("cut.raw");
+    std::fs::write(&path, image).unwrap();
+
+    let out_dir = dir.path().join("out");
+    let out = Command::cargo_bin("evtx-recover")
+        .unwrap()
+        .arg(&path)
+        .arg("-o")
+        .arg(&out_dir)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(3), "{stdout}");
+    assert!(
+        stdout.contains(
+            "The search for the rest of 1 cut chunk stopped at its limit: records of that chunk \
+             may be missing"
+        ),
+        "{stdout}"
+    );
+    let report = std::fs::read(out_dir.join(evtx_recover::RECOVER_REPORT)).unwrap();
+    let report: serde_json::Value = serde_json::from_slice(&report).unwrap();
+    assert_eq!(report["rebuild"]["inputs"][0]["searches_stopped"], 1);
+    assert_eq!(report["recover"]["incomplete"], true);
+}
+
+#[test]
 fn skipping_files_makes_the_location_of_carved_data_unknown() {
     let dir = tempfile::tempdir().unwrap();
     let image = unpack("disk.vmdk", dir.path());

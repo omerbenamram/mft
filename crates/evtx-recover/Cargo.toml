@@ -17,7 +17,7 @@ forensic-image = { path = "../forensic-image" }
 disk-image = { path = "../disk-image" }
 ntfs = { path = "../ntfs" }
 mft = { path = "../..", default-features = false }
-evtx = { version = "0.17", default-features = false, features = ["multithreading"] }
+evtx = { version = "0.18", default-features = false, features = ["multithreading"] }
 crc32fast = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

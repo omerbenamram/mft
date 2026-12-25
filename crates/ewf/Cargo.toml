@@ -26,13 +26,14 @@ bitflags = "2.13.2"
 clap = { version = "4", features = ["derive"], optional = true }
 miette = { version = "7", default-features = false, features = ["fancy-no-backtrace"], optional = true }
 dfxml = { path = "../dfxml", optional = true }
+forensic-image = { path = "../forensic-image", optional = true }
 jiff = { version = "0.2.38", default-features = false, features = ["std", "alloc", "tz-system", "tzdb-zoneinfo"], optional = true }
 textwrap = { version = "0.16.4", optional = true }
 
 [features]
 default = ["cli"]
 # The command-line tool `ewfinfo`.
-cli = ["dep:clap", "dep:miette", "dep:dfxml", "dep:jiff", "dep:textwrap"]
+cli = ["dep:clap", "dep:miette", "dep:dfxml", "dep:forensic-image", "dep:jiff", "dep:textwrap"]
 
 [[bin]]
 name = "ewfinfo"

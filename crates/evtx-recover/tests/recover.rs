@@ -9,8 +9,8 @@ use std::sync::Arc;
 
 use evtx_recover::{
     CutShort, Error, FileHeader, FileRead, FileReport, FileState, InputKind, NotRead, OnExisting,
-    RECOVER_REPORT, RebuiltLog, RecoverOptions, Report, Storage, VolumeLocation, VolumeStatus,
-    recover, recover_path,
+    PlaceCounts, RECOVER_REPORT, RebuiltLog, RecoverOptions, Report, Storage, VolumeLocation,
+    VolumeStatus, recover, recover_path,
 };
 use forensic_image::ReadAt;
 
@@ -20,23 +20,11 @@ mod synth;
 
 mod common;
 
-use common::unpack;
+use common::{VOLUME_OFFSET, sysmon_chunk, unpack, volume};
 use synth::MemImage;
 
-/// Where the volume starts on the fixture disks, and its size.
-const VOLUME_OFFSET: u64 = 1 << 20;
-const VOLUME_SIZE: usize = 8 << 20;
 /// Where the chunk of the fifth log is in the volume.
 const LANGUAGE_CHUNK: usize = 7 * 1024 * 1024 - 256 * 1024;
-
-/// The NTFS volume of the fixture disks, as its own image.
-fn volume() -> Vec<u8> {
-    let dir = tempfile::tempdir().unwrap();
-    let disk = disk_image::Image::open(unpack("disk.vmdk", dir.path())).unwrap();
-    let mut volume = vec![0u8; VOLUME_SIZE];
-    disk.read_exact_at(VOLUME_OFFSET, &mut volume).unwrap();
-    volume
-}
 
 fn run(image: Vec<u8>, options: &RecoverOptions) -> (Report, tempfile::TempDir) {
     let out = tempfile::tempdir().unwrap();
@@ -227,6 +215,84 @@ fn a_live_file_gets_credit_before_a_deleted_file_naming_the_same_clusters() {
             .label
             .ends_with("Live.evtx")
     );
+}
+
+#[test]
+fn a_compressed_chunk_whose_range_holds_clusters_between_its_pieces_is_counted_apart() {
+    use synth::{
+        ATTR_DATA, ATTR_FILE_NAME, CLUSTER_SIZE, FLAG_COMPRESSED, NonResident, Record, Run,
+        SynthVolume, file_name_value, lznt1_compress, resident_attr,
+    };
+
+    // A log of one chunk, compressed 16 clusters at a time, as Windows lays out a file that it
+    // copies into a compressed folder: each unit starts 16 clusters after the one before, and
+    // the clusters that its compressed data does not fill are not the file's.
+    const UNIT: usize = 16;
+    let mut log = vec![0; 4096];
+    log.extend_from_slice(&sysmon_chunk());
+    let mut disk = SynthVolume::new(256, 32);
+    disk.set_record(
+        6,
+        Record::file().attr(resident_attr(ATTR_DATA, "", 1, &[0xff; 32])),
+    );
+    let mut runs = Vec::new();
+    for (n, unit) in log.chunks(UNIT * CLUSTER_SIZE).enumerate() {
+        let lcn = (80 + n * UNIT) as u64;
+        let compressed = lznt1_compress(unit);
+        let stored = compressed.len().div_ceil(CLUSTER_SIZE);
+        assert!(
+            stored < UNIT,
+            "NTFS stores a unit that does not shrink as it is"
+        );
+        disk.write_clusters(lcn, &compressed);
+        runs.push(Run::Data {
+            lcn: lcn as i64,
+            len: stored as u64,
+        });
+        runs.push(Run::Sparse {
+            len: (UNIT - stored) as u64,
+        });
+    }
+    disk.set_record(
+        10,
+        Record::file()
+            .attr(resident_attr(
+                ATTR_FILE_NAME,
+                "",
+                0,
+                &file_name_value(5, "Copied.evtx"),
+            ))
+            .attr(
+                NonResident {
+                    flags: FLAG_COMPRESSED,
+                    compression_unit: 4,
+                    ..NonResident::data(1, log.len() as u64, &runs)
+                }
+                .build(),
+            ),
+    );
+
+    let (report, _out) = run(disk.into_image(), &RecoverOptions::new());
+    let file = &report.recover.files[0];
+    assert_eq!(
+        (file.state, file.storage),
+        (FileState::Allocated, Storage::Compressed)
+    );
+    let carve = report.recover.carve.as_ref().unwrap();
+    assert_eq!((carve.chunks, carve.compressed_chunks), (1, 1));
+    // The carve read the chunk from the file's own clusters, and all 41 of its records. Its one
+    // range goes over the clusters between the units, which the file does not have, so the
+    // range does not show that.
+    assert_eq!(carve.reassembled_chunks, 0);
+    assert_eq!(
+        carve.chunks_by_place.unwrap(),
+        PlaceCounts {
+            compressed_unknown: 1,
+            ..PlaceCounts::default()
+        }
+    );
+    assert_eq!(records_read(&report, file), 41);
+    assert!(!report.recover.incomplete);
 }
 
 #[test]

@@ -38,6 +38,8 @@ rsa-keys = { path = "../rsa-keys" }
 
 # Opens images of every format; re-exported as `ntfs::image`.
 disk-image = { path = "../disk-image" }
+# Creates the output files of `ntfs-info`. The tests need it for `testdata/vm/fixtures.rs`.
+forensic-image = { path = "../forensic-image" }
 
 # Reuse the existing MFT parser for record decoding (MIT/Apache).
 mft = { path = "../..", default-features = false }
@@ -45,8 +47,6 @@ mft = { path = "../..", default-features = false }
 [dev-dependencies]
 assert_cmd = "2.2.2"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
-# For `testdata/vm/fixtures.rs`, which several crates share.
-forensic-image = { path = "../forensic-image" }
 predicates = "3.1"
 tempfile = "3.27"
 
