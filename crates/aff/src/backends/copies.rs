@@ -25,6 +25,15 @@ impl AffImage {
         self.segments.read_from(file, name)
     }
 
+    /// Tells whether the file of this index stores the segment `name` only encrypted, while the image
+    /// does not decrypt it. [`AffImage::read_copy`] finds no copy then, and the size of the image
+    /// can still come from that file.
+    pub(crate) fn has_unread_copy(&self, file: usize, name: &str) -> bool {
+        let file = slice::from_ref(&self.segments.files[file]);
+        let stored = self.segments.lookup(file, name).is_some();
+        stored && self.raw_page(name).is_none() && self.segments.readable(file, name).is_none()
+    }
+
     /// Gives `visit` the bytes that a file's copy of the page segment `name` decodes to, in parts,
     /// and returns `false` when the file has no copy that the image can read.
     ///

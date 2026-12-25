@@ -150,6 +150,29 @@ fn a_changed_copy_in_another_file_of_an_afd_is_reported() {
     }
 }
 
+/// A file without `imagesize` gives the end of its last page as the size, also when the image cannot
+/// decrypt that page. The image reads the signed copy of the page, and it is longer all the same.
+#[test]
+fn a_copy_that_is_not_decrypted_in_another_file_of_an_afd_is_reported() {
+    let last_page = ("page2/aes256", &[0xAB; 4096][..], 0);
+    let dir = signed_afd(&[]);
+    let another = common::aff1(&[last_page]);
+    std::fs::write(dir.path().join("file_002.aff"), another).unwrap();
+
+    let image = AffImage::open(dir.path()).unwrap();
+    assert_eq!(image.len(), 3 * 4096);
+    let not_decrypted = ("page2".to_string(), SignatureStatus::NotDecrypted);
+    let mut all = not_good(&image);
+    all.retain(|(_, status)| *status != SignatureStatus::BillOfMaterials);
+    assert_eq!(all, [not_decrypted]);
+
+    // One good copy is enough of a segment that AFFLIB does not keep alike in the files.
+    assert_eq!(
+        not_good_in_afd(&[("badsectors/aes256", &[0xAB; 16], 0)]),
+        []
+    );
+}
+
 /// Without its signature a page can hold anything. The other signatures do not show that.
 #[test]
 fn a_page_without_a_signature_is_reported() {

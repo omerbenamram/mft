@@ -76,7 +76,11 @@ impl Segments {
     }
 
     /// The segment that is read for `name` from `files`, and whether it is encrypted.
-    fn readable<'a>(&self, files: &'a [Aff1File], name: &str) -> Option<(StoredSegment<'a>, bool)> {
+    pub(super) fn readable<'a>(
+        &self,
+        files: &'a [Aff1File],
+        name: &str,
+    ) -> Option<(StoredSegment<'a>, bool)> {
         let found = self.lookup(files, name);
         found.filter(|&(_, encrypted)| !encrypted || self.decrypts())
     }

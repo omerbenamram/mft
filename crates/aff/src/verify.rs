@@ -29,6 +29,9 @@ use std::collections::BTreeSet;
 /// updates one copy, and the others stay 0).
 ///
 /// AFFLIB signs the copy of one file, the one that the file system lists first.
+///
+/// `imagesize` is in every file too, and is not one of these: when AFFLIB closes the directory, it
+/// writes the size of the image into each file whose `imagesize` differs (`afd_close`).
 const DIFFERS_BETWEEN_FILES: [&str; 3] = ["afflib_version", "aff_file_type", "badsectors"];
 
 /// Signature verification outcome.
@@ -140,8 +143,18 @@ impl<'a> Verifier<'a> {
         let public_key = certificate_public_key(&certseg.data)?;
 
         let digests = self.digests(segname, sigmode)?;
+        // One copy is enough for the segments that differ between files, so the others do not count.
+        let one_is_enough = DIFFERS_BETWEEN_FILES.contains(&segname) && !digests.is_empty();
+        let files = 0..self.img.file_count();
+        if !one_is_enough
+            && files
+                .into_iter()
+                .any(|file| self.img.has_unread_copy(file, segname))
+        {
+            return Ok(SignatureStatus::NotDecrypted);
+        }
         if digests.is_empty() {
-            return self.status_without(segname, SignatureStatus::MissingSegment);
+            return Ok(SignatureStatus::MissingSegment);
         }
 
         // The only reason to fail is that the signature is not one of this key and digest: it
@@ -150,8 +163,9 @@ impl<'a> Verifier<'a> {
             let verified = public_key.pkcs1v15_verify_prehash::<Sha256>(digest, &sig.data);
             verified.is_ok()
         };
-        // Every copy must fit. The image has the largest `imagesize` of its files, and another
-        // program can read another copy than this crate does.
+        // Every copy must fit. The image has the largest size that any of its files gives, and
+        // another program can read another copy than this crate does. That goes for a copy that the
+        // image cannot decrypt too: a file without `imagesize` gives the end of its last page.
         let ok = if DIFFERS_BETWEEN_FILES.contains(&segname) {
             digests.iter().any(fits)
         } else {
