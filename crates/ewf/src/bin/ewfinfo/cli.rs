@@ -34,7 +34,7 @@ pub struct Cli {
     #[arg(short = 'A', value_enum, value_name = "codepage", default_value_t = HeaderCodepageArg::Ascii)]
     pub header_codepage: HeaderCodepageArg,
 
-    /// Output logical files information as a bodyfile.
+    /// Output logical files information as a bodyfile. An existing file that holds data is refused.
     #[arg(short = 'B', value_name = "bodyfile")]
     pub bodyfile: Option<PathBuf>,
 
@@ -203,10 +203,11 @@ impl Cli {
             .first()
             .ok_or_else(|| miette!("missing EWF input path"))?;
 
-        // Open bodyfile early (libewf fails early if the path cannot be opened).
+        // Open bodyfile early (libewf fails early if the path cannot be opened). This is before the
+        // image is opened, so the path must not be one that holds data: it could be the image.
         let mut bodyfile_stream = if let Some(path) = &self.bodyfile {
             Some(
-                std::fs::File::create(path)
+                forensic_image::output::create(path)
                     .into_diagnostic()
                     .wrap_err_with(|| format!("unable to create bodyfile `{}`", path.display()))?,
             )

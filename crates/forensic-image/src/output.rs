@@ -1,0 +1,257 @@
+//! Output files that cannot destroy evidence.
+//!
+//! An image can be many files (segments, extents, parents, key files), and no reader lists the
+//! files that it opens, so a tool cannot tell whether an output path names one of them. This
+//! module has a rule that does not need to know: **an output is written only where no data is.**
+//! What a run reads exists before the run starts, so a run that writes over no existing data
+//! cannot destroy it.
+//!
+//! An output path may name:
+//!
+//! - nothing: the file is created;
+//! - an empty regular file, such as one that `mktemp` made;
+//! - on Unix, a named pipe, which is also what `/dev/stdout` is when the output is piped.
+//!
+//! Everything else is refused and left as it is: a file with data, a directory, a disk or another
+//! device, and a symbolic link to a file that does not exist.
+
+use std::fs::{self, File, Metadata, OpenOptions};
+use std::io;
+use std::path::{Path, PathBuf};
+
+/// Why an output file was not opened.
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    /// The path names a file that is not empty.
+    #[error(
+        "refusing to write to `{}`: the file already holds data. Choose another name, or remove \
+         the file if you do not need it",
+        .0.display()
+    )]
+    HasData(PathBuf),
+
+    /// The path names something that is not a regular file, such as a directory or a disk.
+    #[error(
+        "refusing to write to `{}`: it exists and is not a regular file. Choose another name",
+        .0.display()
+    )]
+    NotAFile(PathBuf),
+
+    /// The path is a symbolic link to a file that does not exist.
+    #[error(
+        "refusing to write to `{}`: it is a symbolic link to a file that does not exist. \
+         Choose another name or remove the link",
+        .0.display()
+    )]
+    DanglingLink(PathBuf),
+
+    /// Looking at the path or opening it failed.
+    #[error("cannot write to `{}`: {error}", .path.display())]
+    Io {
+        /// The output path.
+        path: PathBuf,
+        /// What the operating system reported.
+        error: io::Error,
+    },
+}
+
+impl From<Error> for io::Error {
+    fn from(err: Error) -> Self {
+        let kind = match &err {
+            Error::Io { error, .. } => error.kind(),
+            Error::HasData(_) | Error::NotAFile(_) | Error::DanglingLink(_) => {
+                io::ErrorKind::AlreadyExists
+            }
+        };
+        io::Error::new(kind, err)
+    }
+}
+
+/// What is at a path that may be written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Target {
+    Nothing,
+    EmptyFileOrPipe,
+}
+
+/// Checks that [`create`] would accept `path`, without creating or opening anything.
+///
+/// Use it to refuse a path before long work whose result goes there. [`create`] checks again.
+pub fn check(path: impl AsRef<Path>) -> Result<(), Error> {
+    target(path.as_ref()).map(|_| ())
+}
+
+/// Opens `path` for writing if no data is there, and creates the file if it does not exist.
+///
+/// Opening a named pipe waits until a process opens it for reading.
+pub fn create(path: impl AsRef<Path>) -> Result<File, Error> {
+    let path = path.as_ref();
+    let mut options = OpenOptions::new();
+    options.write(true);
+    match target(path)? {
+        // Fails when a file has appeared since the check.
+        Target::Nothing => options.create_new(true),
+        Target::EmptyFileOrPipe => &mut options,
+    };
+    open(path, &options)
+}
+
+/// Looks at what is at `path`, without opening it.
+fn target(path: &Path) -> Result<Target, Error> {
+    match fs::metadata(path) {
+        Ok(metadata) => {
+            check_metadata(path, &metadata)?;
+            Ok(Target::EmptyFileOrPipe)
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            if fs::symlink_metadata(path).is_ok() {
+                return Err(Error::DanglingLink(path.to_path_buf()));
+            }
+            Ok(Target::Nothing)
+        }
+        Err(error) => Err(io_error(path, error)),
+    }
+}
+
+/// Opens `path` and checks the opened file, which may not be the one that `target` saw.
+///
+/// `options` never truncate, so a file that is refused here is as it was.
+fn open(path: &Path, options: &OpenOptions) -> Result<File, Error> {
+    let file = options.open(path).map_err(|error| io_error(path, error))?;
+    let metadata = file.metadata().map_err(|error| io_error(path, error))?;
+    check_metadata(path, &metadata)?;
+    Ok(file)
+}
+
+/// Accepts an empty regular file and a named pipe.
+fn check_metadata(path: &Path, metadata: &Metadata) -> Result<(), Error> {
+    #[cfg(unix)]
+    if std::os::unix::fs::FileTypeExt::is_fifo(&metadata.file_type()) {
+        return Ok(());
+    }
+    // The length of a device is 0 too, whatever it holds.
+    if !metadata.is_file() {
+        return Err(Error::NotAFile(path.to_path_buf()));
+    }
+    if metadata.len() != 0 {
+        return Err(Error::HasData(path.to_path_buf()));
+    }
+    Ok(())
+}
+
+fn io_error(path: &Path, error: io::Error) -> Error {
+    Error::Io {
+        path: path.to_path_buf(),
+        error,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write as _;
+
+    #[test]
+    fn creates_a_new_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("new");
+        check(&path).unwrap();
+        assert!(!path.exists(), "a check creates nothing");
+        create(&path).unwrap().write_all(b"out").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"out");
+    }
+
+    #[test]
+    fn writes_to_an_empty_file() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        check(file.path()).unwrap();
+        create(file.path()).unwrap().write_all(b"out").unwrap();
+        assert_eq!(fs::read(file.path()).unwrap(), b"out");
+    }
+
+    #[test]
+    fn refuses_a_file_with_data_and_leaves_it_as_it_was() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("image");
+        fs::write(&path, b"evidence").unwrap();
+        assert!(matches!(check(&path), Err(Error::HasData(_))));
+        let error = create(&path).unwrap_err();
+        assert!(matches!(&error, Error::HasData(p) if *p == path));
+        let error = io::Error::from(error);
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert!(error.to_string().contains(path.to_str().unwrap()));
+        assert_eq!(fs::read(&path).unwrap(), b"evidence");
+    }
+
+    #[test]
+    fn refuses_a_file_with_data_that_appears_after_the_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("image");
+        fs::write(&path, b"evidence").unwrap();
+        // As `create` opens a path that was an empty file, and one that did not exist.
+        let error = open(&path, OpenOptions::new().write(true)).unwrap_err();
+        assert!(matches!(error, Error::HasData(_)));
+        let error = open(&path, OpenOptions::new().write(true).create_new(true)).unwrap_err();
+        assert!(matches!(error, Error::Io { error, .. }
+            if error.kind() == io::ErrorKind::AlreadyExists));
+        assert_eq!(fs::read(&path).unwrap(), b"evidence");
+    }
+
+    #[test]
+    fn refuses_a_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(matches!(check(dir.path()), Err(Error::NotAFile(_))));
+        assert!(matches!(create(dir.path()), Err(Error::NotAFile(_))));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_a_device() {
+        // Its length is 0, like that of a raw disk.
+        assert!(matches!(create("/dev/null"), Err(Error::NotAFile(_))));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_a_file_with_data_through_a_symbolic_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("image");
+        let link = dir.path().join("link");
+        fs::write(&target, b"evidence").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(matches!(create(&link), Err(Error::HasData(_))));
+        assert_eq!(fs::read(&target).unwrap(), b"evidence");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_a_symbolic_link_to_a_file_that_does_not_exist() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("missing");
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(matches!(check(&link), Err(Error::DanglingLink(_))));
+        assert!(matches!(create(&link), Err(Error::DanglingLink(_))));
+        assert!(!target.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn writes_to_a_named_pipe() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pipe");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        check(&path).unwrap();
+        // Each side waits in its open for the other one.
+        let reader = std::thread::spawn({
+            let path = path.clone();
+            move || fs::read(path).unwrap()
+        });
+        create(&path).unwrap().write_all(b"out").unwrap();
+        assert_eq!(reader.join().unwrap(), b"out");
+    }
+}

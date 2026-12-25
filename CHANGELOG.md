@@ -42,6 +42,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   first, and the checks of the record's sizes come from there.
 
 ### Changed
+- **Breaking:** `ewfinfo -B`, `ntfs-info -B`, `ntfs-info hierarchy --bodyfile` and
+  `ntfs-info read --out` refuse to write to a file that already holds data, and leave it as it was.
+  They emptied or replaced any file at that path, also the disk image that they read:
+  `ewfinfo -B x.E01 x.E01` destroyed `x.E01`. This is the protection that `mft_dump -f` got in this
+  release, extended to these tools. It covers every existing file, because an image can be many files
+  (segments, extents, parents). So a second run onto an old output file is now an error: choose
+  another name, or remove the old file first. An empty file and a named pipe are still written to. A
+  directory, a symbolic link to a file that does not exist and a device are refused, and `/dev/null`
+  and a terminal are devices. `ntfs-info` now also prints the cause of an I/O error, where it printed
+  only "I/O error".
 - The `mft` library no longer depends on `itertools`, `rand`, `serde_json` and `csv`, and `mft_dump`
   no longer on `simplelog`, which brought the `time` crate. A clean build on Linux compiles 61
   crates in place of 82 with the default features, and 22 in place of 38 with

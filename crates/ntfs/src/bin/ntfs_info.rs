@@ -5,6 +5,7 @@
 mod cli_utils;
 
 use clap::{Parser, Subcommand};
+use forensic_image::output;
 use md5::{Digest as _, Md5};
 use mft::attribute::MftAttributeType;
 use mft::attribute::header::ResidentialHeader;
@@ -30,7 +31,7 @@ struct Cli {
     #[arg(short = 'o', long, default_value_t = 0, value_parser = cli_utils::parse_u64)]
     offset: u64,
 
-    /// Output file system hierarchy as a bodyfile.
+    /// Output file system hierarchy as a bodyfile. An existing file that holds data is refused.
     #[arg(
         short = 'B',
         conflicts_with_all = ["mft_entry_index", "file_entry_path", "show_usn"]
@@ -96,7 +97,7 @@ enum Command {
 
     /// Print file system hierarchy (optionally as a bodyfile).
     Hierarchy {
-        /// Output a SleuthKit bodyfile to this path.
+        /// Output a SleuthKit bodyfile to this path. An existing file that holds data is refused.
         #[arg(long)]
         bodyfile: Option<PathBuf>,
 
@@ -118,7 +119,7 @@ enum Command {
         #[arg(long, default_value = "")]
         stream: String,
 
-        /// Write output to a file instead of stdout.
+        /// Write output to a file instead of stdout. An existing file that holds data is refused.
         #[arg(long)]
         out: Option<PathBuf>,
 
@@ -143,7 +144,11 @@ fn main() {
             // Common when piping to `head`, etc. Treat as success.
         }
         Err(e) => {
-            eprintln!("error: {e}");
+            // `Error::Io` prints as "I/O error" alone, which does not say why an output was refused.
+            match e {
+                Error::Io(cause) => eprintln!("error: I/O error: {cause}"),
+                e => eprintln!("error: {e}"),
+            }
             std::process::exit(1);
         }
     };
@@ -329,7 +334,7 @@ fn cmd_hierarchy(fs: &FileSystem, bodyfile: Option<PathBuf>, calculate_md5: bool
 
     let mut sink = match bodyfile {
         Some(p) => Sink::Bodyfile {
-            out: BufWriter::new(fs::File::create(p)?),
+            out: BufWriter::new(output::create(p).map_err(io::Error::from)?),
             calculate_md5,
         },
         None => Sink::Stdout(io::stdout().lock()),
@@ -469,6 +474,12 @@ fn cmd_read(
     pfx: Option<PathBuf>,
     pfx_password: Option<String>,
 ) -> Result<()> {
+    // Refuse the path before a read that can take long. The file is created only after the read,
+    // because an empty file left by a failed one would look like an empty stream.
+    if let Some(path) = &out {
+        output::check(path).map_err(io::Error::from)?;
+    }
+
     let bytes = if let Some(pfx_path) = pfx {
         if !stream_name.is_empty() {
             return Err(ntfs::ntfs::Error::Unsupported {
@@ -495,7 +506,9 @@ fn cmd_read(
     }
 
     match out {
-        Some(path) => fs::write(path, &bytes)?,
+        Some(path) => output::create(path)
+            .map_err(io::Error::from)?
+            .write_all(&bytes)?,
         None if !md5 => {
             let mut stdout = io::stdout().lock();
             stdout.write_all(&bytes)?;

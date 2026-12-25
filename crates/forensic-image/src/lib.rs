@@ -13,6 +13,9 @@
 //! - [`linked`]: finding and checking the files an image names by path, such as the parent of a
 //!   differencing disk, and opening a chain of such parents.
 //!
+//! For the tools that read images, [`output`] opens an output file only where no data is, so that a
+//! tool cannot write over its evidence.
+//!
 //! ## Design goals
 //!
 //! - **Small API surface**: only what most parsers need (length + random reads).
@@ -41,6 +44,7 @@
 mod cursor;
 mod error;
 pub mod linked;
+pub mod output;
 mod raw;
 
 use std::io;

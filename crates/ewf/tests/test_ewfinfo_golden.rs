@@ -397,6 +397,27 @@ fn test_ewfinfo_logical_bodyfile_matches_golden() {
 }
 
 #[test]
+fn test_ewfinfo_bodyfile_does_not_overwrite_the_image() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let image = build_synthetic_e01(&tmp);
+    let before = std::fs::read(&image).expect("read image");
+    let path = image.to_str().unwrap();
+
+    let out = run_ewfinfo(&["-B", path, path]);
+
+    // Not `assert_eq!`, which would print the whole image.
+    assert!(
+        std::fs::read(&image).expect("read image") == before,
+        "ewfinfo changed the image"
+    );
+    assert!(!out.status.success());
+    // The report breaks long lines and draws a border.
+    let stderr = String::from_utf8_lossy(&out.stderr).replace('│', " ");
+    let stderr = stderr.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(stderr.contains("already holds data"), "{stderr}");
+}
+
+#[test]
 fn test_ewfinfo_logical_dfxml_is_not_implemented_yet() {
     let dir = tempfile::tempdir().unwrap();
     let l01 = build_synthetic_l01(&dir);
