@@ -6,6 +6,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-25
+
+`mft_dump` reads more of a damaged or reused `$MFT`. `--slack-names` lists the names of deleted,
+renamed and moved files that are left in the slack of the records. An `$MFT` whose start was wiped
+is read when an intact record is in its first 4 MiB.
+
+`mft_dump` no longer empties its own input, and a dump whose last write fails exits with 1.
+
+Each release now has the binaries of `evtx-recover` too. The tool recovers Windows event logs from
+a disk image: allocated logs, deleted ones, and what is left of them in free space.
+
+One change can break a script: the files that `mft_dump -e` exports have other names. In the
+library, only the feature `simplelog` is gone, which `mft_dump` used for its log.
+
+The entries about `ntfs-info`, `ntfs-mount`, `aff-cat`, `aff-info` and `aff-verify` are about tools
+that are built from the repository. They are not in the release.
+
 ### Added
 - The workspace's `ntfs` tools (`ntfs-info`, `ntfs-mount`) and the NTFS explorer GUI open VMware VMDK disks (flat, sparse, `streamOptimized` and snapshots) and Hyper-V VHDX and VHD disks (fixed, dynamic and differencing, with a VHDX log replayed in memory), read by the new `vmdk` and `vhdx` crates. `Image::open` moved to the new `disk-image` crate, which `ntfs::image` re-exports.
 - Each release has `evtx-recover` binaries beside the `mft_dump` ones. The tool has the version of
@@ -71,7 +88,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `build_pgo.sh` keeps its profile in `target/<target>/pgo-data`, where it used `/tmp/mft-pgo-data`,
   so two checkouts on one machine no longer share it. It no longer reads `PGO_DATA_DIR`, and it
   uses the `llvm-profdata` of rustup's `llvm-tools` component when that is installed.
-- `mft_dump -e` gives an exported stream the same file name on every run:
+- **Breaking:** `mft_dump -e` gives an exported stream the same file name on every run:
   `{path}__{entry}-{sequence}_{stream_number}_{stream_name}.dontrun`, with the entry and sequence
   numbers of the file's record in decimal. The name was
   `{path}__{random}_{stream_number}_{stream_name}.dontrun`, with 12 random hex digits, so a script that

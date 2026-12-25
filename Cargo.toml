@@ -16,7 +16,7 @@ include = ["/src/", "/samples/", "/README.md", "/CHANGELOG.md", "/LICENSE-*"]
 
 [workspace.package]
 # The version of a release: of the published crate and of the tools that the release attaches.
-version = "0.11.0"
+version = "0.12.0"
 
 [workspace]
 members = [
