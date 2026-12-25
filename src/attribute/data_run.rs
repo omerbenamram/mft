@@ -40,7 +40,8 @@ fn decode_run_svalue<T: Iterator<Item = u8>>(it: &mut T, bytes: u8) -> Option<i6
 pub fn decode_data_runs(runs: &[u8]) -> Option<Vec<DataRun>> {
     let mut it = runs.iter().copied();
     let mut out: Vec<DataRun> = Vec::new();
-    // Offsets are relative to the LCN of the previous *allocated* run; sparse runs don't move it.
+    // Offsets are relative to the LCN of the previous *allocated* run, or to LCN 0 for the first
+    // one; sparse runs don't move it.
     let mut base_lcn: i64 = 0;
 
     loop {
@@ -57,12 +58,10 @@ pub fn decode_data_runs(runs: &[u8]) -> Option<Vec<DataRun>> {
         let length = decode_run_value(&mut it, length_size)?;
         // offset_size of 0 == sparse cluster
         let (abs_offset, run_type) = if offset_size != 0 {
-            if out.is_empty() {
-                base_lcn = decode_run_value(&mut it, offset_size)? as i64;
-            } else {
-                base_lcn = base_lcn.checked_add(decode_run_svalue(&mut it, offset_size)?)?;
-            }
-            (base_lcn as u64, RunType::Standard)
+            // The first offset is signed too, so LCN 255 takes two bytes (`21 01 ff 00`).
+            base_lcn = base_lcn.checked_add(decode_run_svalue(&mut it, offset_size)?)?;
+            // A run that starts before the volume is malformed.
+            (u64::try_from(base_lcn).ok()?, RunType::Standard)
         } else {
             (0, RunType::Sparse)
         };
@@ -106,6 +105,28 @@ mod tests {
             0x81, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x7F, 0x11, 0x01, 0x01, 0x00,
         ];
         assert_eq!(decode_data_runs(&runs), None);
+    }
+
+    #[test]
+    fn a_run_before_the_first_cluster_is_rejected() {
+        // The first run at -1, alone and after a sparse run.
+        assert_eq!(decode_data_runs(&[0x11, 0x01, 0xFF, 0x00]), None);
+        assert_eq!(
+            decode_data_runs(&[0x01, 0x04, 0x11, 0x01, 0xFF, 0x00]),
+            None
+        );
+        // The first run at 0x10, the second one 0x11 clusters before it.
+        assert_eq!(
+            decode_data_runs(&[0x11, 0x01, 0x10, 0x11, 0x01, 0xEF, 0x00]),
+            None
+        );
+    }
+
+    #[test]
+    fn the_first_offset_is_signed() {
+        let decoded = decode_data_runs(&[0x21, 0x01, 0xFF, 0x00, 0x00]).unwrap();
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].lcn_offset, 0xFF);
     }
 
     #[test]
