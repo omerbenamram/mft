@@ -52,11 +52,12 @@ pfx() {
     -passout "pass:$password" -out "$file.pfx" "$@"
 }
 # The schemes of RFC 7292: a 3DES key bag and an RC2-40 certificate bag, as Windows writes them,
-# then 128-bit RC2, then 3DES with two keys.
+# then 128-bit RC2, then 3DES with two keys, then RC4 with 128 and with 40 bits.
 pfx legacy a password -legacy
 pfx rc2-128 a password -legacy -keypbe PBE-SHA1-RC2-128 -certpbe PBE-SHA1-RC2-128
 pfx 2des a password -legacy -keypbe PBE-SHA1-2DES -certpbe PBE-SHA1-2DES
 pfx rc4 a password -legacy -keypbe PBE-SHA1-RC4-128 -certpbe PBE-SHA1-RC4-128
+pfx rc4-40 a password -legacy -keypbe PBE-SHA1-RC4-40 -certpbe PBE-SHA1-RC4-40
 # PBES2: the default of OpenSSL 3 (AES-256, SHA-256 MAC), then the other ciphers and MACs.
 pfx pbes2 a password
 pfx pbes2-sha384 a password -keypbe aes-128-cbc -certpbe aes-192-cbc -macalg sha384
@@ -84,6 +85,10 @@ mkdir nss
 certutil -N -d sql:nss --empty-password
 pk12util -i pbes2.pfx -d sql:nss -W password >/dev/null
 pk12util -o nss.pfx -n a -d sql:nss -W password >/dev/null
+# The same with the two RC4 schemes, which NSS writes only when asked: 128 bits for the key bag
+# and 40 bits for the certificate bag.
+pk12util -o nss-rc4.pfx -n a -d sql:nss -W password >/dev/null \
+  -c 'PKCS #12 V2 PBE With SHA-1 And 128 Bit RC4' -C 'PKCS #12 V2 PBE With SHA-1 And 40 Bit RC4'
 
 # The FEK structure (MS-EFSR 2.2.2.1.5) for AES-256 with a key of 32 bytes 0x42.
 python3 - <<'PY'

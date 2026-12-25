@@ -32,6 +32,7 @@ hex = "0.4"
 der = { version = "0.8", features = ["alloc", "ber", "oid"] }
 pbkdf2 = "0.13"
 rc2 = "0.9"
+rc4 = "0.2"
 rsa = { version = "0.10", default-features = false, features = ["hazmat"] }
 rsa-keys = { path = "../rsa-keys" }
 
