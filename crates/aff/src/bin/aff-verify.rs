@@ -45,11 +45,14 @@ fn main() -> anyhow::Result<()> {
         bad |= check.fails();
         let status = match check.status {
             Ok(status) => format!("{status:?}"),
-            Err(error) => printable(&format!("Error({:#})", anyhow::Error::from(error))),
+            Err(error) => format!("Error({:#})", anyhow::Error::from(error)),
         };
-        let segment = printable(&check.segment);
+        // Names and errors have text from the image. It is escaped, so that it cannot change the
+        // lines around it.
+        let status = status.escape_default();
+        let segment = check.segment.escape_default();
         match check.bill {
-            Some(bill) => println!("{status}\t{segment}\tlisted in {bill}"),
+            Some(bill) => println!("{status}\t{segment}\tlisted in {}", bill.escape_default()),
             None => println!("{status}\t{segment}"),
         }
     }
@@ -58,18 +61,4 @@ fn main() -> anyhow::Result<()> {
         std::process::exit(1);
     }
     Ok(())
-}
-
-/// Writes text from the image so that it cannot change the lines around it: only printable ASCII
-/// characters stay as they are.
-fn printable(text: &str) -> String {
-    let mut printable = String::new();
-    for c in text.chars() {
-        if c.is_ascii_graphic() || c == ' ' {
-            printable.push(c);
-        } else {
-            printable.extend(c.escape_default());
-        }
-    }
-    printable
 }

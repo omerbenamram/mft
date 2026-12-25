@@ -34,6 +34,8 @@ use crate::{AffImage, Error, Result, format};
 use rsa::PublicKey;
 use sha2::{Digest as _, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+use std::io;
+use std::sync::Arc;
 
 /// The segments that AFFLIB writes into each file that it creates, and whose copies in the files of
 /// an AFD directory it does not keep alike: the version of AFFLIB that created the file, its type
@@ -325,7 +327,7 @@ impl<'a> Verifier<'a> {
             checks.push((None, status));
         }
         for (bill, mode, sha256) in &subject.listed {
-            let status = self.listed_status(*mode, sha256, &mut hashes);
+            let status = hashes.listed_status(*mode, sha256);
             if !matches!(status, Ok(SignatureStatus::Good)) {
                 checks.push((Some(bill_names[*bill].clone()), status));
             }
@@ -382,67 +384,10 @@ impl<'a> Verifier<'a> {
         };
         // The only reason to fail is that the signature is not one of this key and hash: it can
         // have any length and content.
-        self.status(hashes, form, |hash| {
+        hashes.status(form, |hash| {
             let verified = signer.pkcs1v15_verify_prehash::<Sha256>(hash, &sig.data);
             verified.is_ok()
         })
-    }
-
-    /// The status of a segment by its hash in a bill of materials.
-    fn listed_status(
-        &self,
-        mode: u32,
-        sha256: &[u8; 32],
-        hashes: &mut Hashes,
-    ) -> Result<SignatureStatus> {
-        let Some(form) = hashes.form(mode) else {
-            return Ok(SignatureStatus::UnsupportedMode(mode));
-        };
-        let status = self.status(hashes, form, |hash| hash == sha256)?;
-        if status != SignatureStatus::Bad || form == Form::Stored {
-            return Ok(status);
-        }
-        // `affcopy -k` signs a page with an arg of 0, and lists it with the arg that the page has in
-        // the image that it copies. The copy can be compressed in another way. The hash covers the
-        // content of the page with any of these args, so to accept them all hides no change.
-        let stored_arg = hashes.page_arg;
-        for arg in stored_arg.into_iter().chain(COMPRESSED_PAGE_ARGS) {
-            let status = self.status(hashes, Form::Page { arg }, |hash| hash == sha256)?;
-            if status == SignatureStatus::Good {
-                return Ok(status);
-            }
-        }
-        Ok(SignatureStatus::Bad)
-    }
-
-    /// The status of a segment whose copies have to fit what `fits` accepts.
-    ///
-    /// Every copy must fit. The image has the largest size that any of its files gives, and another
-    /// program can read another copy than this crate does. That goes for a copy that the image
-    /// cannot decrypt too: a file without `imagesize` gives the end of its last page.
-    fn status(
-        &self,
-        hashes: &mut Hashes,
-        form: Form,
-        fits: impl Fn(&[u8; 32]) -> bool,
-    ) -> Result<SignatureStatus> {
-        let name = hashes.name;
-        let statuses = hashes.of(form)?.iter().map(|copy| match copy {
-            SegmentCopy::Read(hash) if fits(hash) => SignatureStatus::Good,
-            SegmentCopy::Read(_) => SignatureStatus::Bad,
-            _ => SignatureStatus::NotDecrypted,
-        });
-        let severity = |status: &SignatureStatus| match status {
-            SignatureStatus::Good => 0,
-            SignatureStatus::Bad => 1,
-            _ => 2,
-        };
-        let status = if DIFFERS_BETWEEN_FILES.contains(&name) {
-            statuses.min_by_key(severity)
-        } else {
-            statuses.max_by_key(severity)
-        };
-        Ok(status.unwrap_or(SignatureStatus::MissingSegment))
     }
 
     /// The key of the certificate in `cert-sha256`, when the image has one that it can read.
@@ -513,15 +458,17 @@ enum Form {
     Page { arg: u32 },
 }
 
-/// What a signature or a bill of materials can cover of a segment: for each different copy that the
-/// files of the image have, its SHA-256 hash, or that the image does not decrypt the copy. Each form
-/// is computed once, when it is needed.
+/// For each different copy of a segment that the files of the image have: its SHA-256 hash, or that
+/// the image does not decrypt the copy.
+type Copies = BTreeSet<SegmentCopy<[u8; 32]>>;
+
+/// What a signature or a bill of materials can cover of a segment. Each form is computed once, when
+/// it is needed. A failure is kept like a hash: a bill of materials can list a segment any number
+/// of times, and a page that does not decode is then decoded once.
 struct Hashes<'a> {
     img: &'a AffImage,
     name: &'a str,
-    known: BTreeMap<Form, BTreeSet<SegmentCopy<[u8; 32]>>>,
-    /// The arg of the page segment, once a hash of [`Form::Page`] was computed.
-    page_arg: Option<u32>,
+    known: BTreeMap<Form, std::result::Result<Copies, Arc<io::Error>>>,
 }
 
 impl<'a> Hashes<'a> {
@@ -530,7 +477,6 @@ impl<'a> Hashes<'a> {
             img,
             name,
             known: BTreeMap::new(),
-            page_arg: None,
         }
     }
 
@@ -546,32 +492,87 @@ impl<'a> Hashes<'a> {
         }
     }
 
-    /// AFFLIB hashes the name with the zero that ends it, the arg in network byte order, and the
-    /// data.
-    fn of(&mut self, form: Form) -> Result<&BTreeSet<SegmentCopy<[u8; 32]>>> {
-        if !self.known.contains_key(&form) {
-            let named = Sha256::new().chain_update(self.name).chain_update([0]);
-            let mut hashes = BTreeSet::new();
-            for file in 0..self.img.file_count() {
-                let mut hash = named.clone();
-                let copy = match form {
-                    Form::Stored => self.img.read_copy(file, self.name)?.map(|(arg, data)| {
-                        hash.update(arg.to_be_bytes());
-                        hash.update(&data);
-                    }),
-                    Form::Page { arg } => {
-                        hash.update(arg.to_be_bytes());
-                        let mut visit = |part: &[u8]| hash.update(part);
-                        let copy = self.img.visit_page_copy(file, self.name, &mut visit)?;
-                        copy.map(|stored_arg| self.page_arg = Some(stored_arg))
-                    }
-                };
-                if copy != SegmentCopy::Absent {
-                    hashes.insert(copy.map(|()| hash.finalize().into()));
-                }
+    /// The status of the segment by its hash in a bill of materials.
+    fn listed_status(&mut self, mode: u32, sha256: &[u8; 32]) -> Result<SignatureStatus> {
+        let Some(form) = self.form(mode) else {
+            return Ok(SignatureStatus::UnsupportedMode(mode));
+        };
+        let status = self.status(form, |hash| hash == sha256)?;
+        if status != SignatureStatus::Bad || form == Form::Stored {
+            return Ok(status);
+        }
+        // `affcopy -k` signs a page with an arg of 0, and lists it with the arg that the page has in
+        // the image that it copies. The copy can be compressed in another way. The hash covers the
+        // content of the page with any of these args, so to accept them all hides no change.
+        let stored = self.img.copy_args(self.name);
+        for arg in stored.into_iter().chain(COMPRESSED_PAGE_ARGS) {
+            let status = self.status(Form::Page { arg }, |hash| hash == sha256)?;
+            if status == SignatureStatus::Good {
+                return Ok(status);
             }
+        }
+        Ok(SignatureStatus::Bad)
+    }
+
+    /// The status of the segment when its copies have to fit what `fits` accepts.
+    ///
+    /// Every copy must fit. The image has the largest size that any of its files gives, and another
+    /// program can read another copy than this crate does. That goes for a copy that the image
+    /// cannot decrypt too: a file without `imagesize` gives the end of its last page.
+    fn status(&mut self, form: Form, fits: impl Fn(&[u8; 32]) -> bool) -> Result<SignatureStatus> {
+        let one_is_enough = DIFFERS_BETWEEN_FILES.contains(&self.name);
+        let statuses = self.of(form)?.iter().map(|copy| match copy {
+            SegmentCopy::Read(hash) if fits(hash) => SignatureStatus::Good,
+            SegmentCopy::Read(_) => SignatureStatus::Bad,
+            _ => SignatureStatus::NotDecrypted,
+        });
+        let severity = |status: &SignatureStatus| match status {
+            SignatureStatus::Good => 0,
+            SignatureStatus::Bad => 1,
+            _ => 2,
+        };
+        let status = if one_is_enough {
+            statuses.min_by_key(severity)
+        } else {
+            statuses.max_by_key(severity)
+        };
+        Ok(status.unwrap_or(SignatureStatus::MissingSegment))
+    }
+
+    /// The hashes of the copies of the segment in this form.
+    fn of(&mut self, form: Form) -> Result<&Copies> {
+        if !self.known.contains_key(&form) {
+            let hashes = self.compute(form).map_err(Arc::new);
             self.known.insert(form, hashes);
         }
-        Ok(&self.known[&form])
+        match &self.known[&form] {
+            Ok(hashes) => Ok(hashes),
+            Err(error) => Err(io::Error::new(error.kind(), Arc::clone(error)).into()),
+        }
+    }
+
+    /// AFFLIB hashes the name with the zero that ends it, the arg in network byte order, and the
+    /// data.
+    fn compute(&self, form: Form) -> io::Result<Copies> {
+        let named = Sha256::new().chain_update(self.name).chain_update([0]);
+        let mut hashes = BTreeSet::new();
+        for file in 0..self.img.file_count() {
+            let mut hash = named.clone();
+            let copy = match form {
+                Form::Stored => self.img.read_copy(file, self.name)?.map(|(arg, data)| {
+                    hash.update(arg.to_be_bytes());
+                    hash.update(&data);
+                }),
+                Form::Page { arg } => {
+                    hash.update(arg.to_be_bytes());
+                    let mut visit = |part: &[u8]| hash.update(part);
+                    self.img.visit_page_copy(file, self.name, &mut visit)?
+                }
+            };
+            if copy != SegmentCopy::Absent {
+                hashes.insert(copy.map(|()| hash.finalize().into()));
+            }
+        }
+        Ok(hashes)
     }
 }

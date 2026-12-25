@@ -127,8 +127,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   result as a `Verification`, which has the status or the error and names the list, and
   `Verification::fails` is the verdict. It fails at once only when the certificate of the image
   cannot be used.
-- `aff-verify` prints the name of a segment with every character escaped that is not printable ASCII.
-  A name with a line break could add a line that reads as the result of another segment.
+- `aff-verify` and `aff-info --segments` print the name of a segment with its control characters,
+  characters that are not ASCII, backslashes and quotes escaped. A name with a line break could add
+  a line that reads as the result of another segment.
 - `AffImage::read_segment` and `has_segment` find no page past the end of the raw files of an AFM image.
   `read_segment` gave an empty one, and `has_segment` said that it exists.
 - EWF reads past `u64::MAX` return `UnexpectedEof`. EWF readers reject oversized stored

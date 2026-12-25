@@ -34,6 +34,20 @@ fn test_aff_info_runs_and_reports_len() {
         .stdout(predicate::str::contains("len: 32"));
 }
 
+/// A name is text from the image, and may not add a line to the list.
+#[test]
+fn test_aff_info_escapes_the_names_that_it_prints() {
+    let image = common::aff1(&[("pagesize", b"", 4096), ("x\npage9\\", b"", 0)]);
+    Command::new(assert_cmd::cargo::cargo_bin!("aff-info"))
+        .arg(common::temp_file(&image).path())
+        .arg("--segments")
+        .assert()
+        .success()
+        .stdout(predicate::str::ends_with(
+            "segments: 2\npagesize\nx\\npage9\\\\\n",
+        ));
+}
+
 #[cfg(feature = "crypto")]
 #[test]
 fn test_aff_cat_unseals_with_a_key_file() {

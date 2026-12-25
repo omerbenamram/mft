@@ -51,26 +51,24 @@ fn checks(image: &AffImage) -> Vec<(String, Result<SignatureStatus, String>)> {
     named.collect()
 }
 
-/// The results of an image that are neither `Good` nor errors.
-fn not_good_besides_errors(image: &AffImage) -> Vec<(String, SignatureStatus)> {
-    let checked = checks(image).into_iter();
-    let mut statuses: Vec<_> = checked
-        .filter_map(|(name, s)| Some((name, s.ok()?)))
-        .collect();
-    statuses.retain(|(_, status)| *status != SignatureStatus::Good);
-    statuses
+/// The results of an image that are errors, and those that are other statuses than `Good`.
+type ErrorsAndNotGood = (Vec<(String, String)>, Vec<(String, SignatureStatus)>);
+
+fn errors_and_not_good(image: &AffImage) -> ErrorsAndNotGood {
+    let (mut errors, mut not_good) = (Vec::new(), Vec::new());
+    for (name, status) in checks(image) {
+        match status {
+            Err(error) => errors.push((name, error)),
+            Ok(SignatureStatus::Good) => {}
+            Ok(status) => not_good.push((name, status)),
+        }
+    }
+    (errors, not_good)
 }
 
 /// Tells whether the check went on to the last segment of `signed.bin`.
 fn reaches_the_last_segment(image: &AffImage) -> bool {
     checks(image).last() == Some(&("sha1".to_string(), Ok(SignatureStatus::Good)))
-}
-
-/// The results of an image that are errors.
-fn errors(image: &AffImage) -> Vec<(String, String)> {
-    let checked = checks(image).into_iter();
-    let errors = checked.filter_map(|(name, status)| Some((name, status.err()?)));
-    errors.collect()
 }
 
 /// Expected results.
@@ -345,18 +343,19 @@ fn a_listed_page_can_have_the_arg_of_any_compression() {
     let certificate = common::aff_fixture("recipient-2048.crt");
     let signature = common::aff_fixture("page0-2048.sig");
     let page = common::zlib(b"ABCDEFGH");
-    let check = |mode, hash| {
+    let check_stored = |stored_arg, mode, hash| {
         let bill = bill(2048, &[("page0", mode, hash)]);
         let image = common::aff1(&[
             (SIGN256_CERT, &certificate, 0),
             ("affbom0", &bill, 0),
-            ("page0", &page, format::AF_PAGE_COMPRESSED),
+            ("page0", &page, stored_arg),
             ("page0/sha256", &signature, AF_SIGNATURE_MODE1),
         ]);
         let mut all = not_good(&common::open(&image).unwrap());
         all.retain(|(name, _)| name.starts_with("page0"));
         all
     };
+    let check = |mode, hash| check_stored(format::AF_PAGE_COMPRESSED, mode, hash);
     for arg in [0, 0x01, 0x03, 0x21, 0x23, 0x31, 0x33] {
         let hash = sha256("page0", arg, b"ABCDEFGH");
         assert_eq!(check(AF_SIGNATURE_MODE1, hash), [], "{arg:#x}");
@@ -370,6 +369,12 @@ fn a_listed_page_can_have_the_arg_of_any_compression() {
     ] {
         assert_eq!(check(AF_SIGNATURE_MODE1, hash), bad);
     }
+
+    // An arg that AFFLIB does not write fits when the page of the image has it.
+    let unusual = format::AF_PAGE_COMPRESSED | 0x04;
+    let hash = sha256("page0", unusual, b"ABCDEFGH");
+    assert_eq!(check_stored(unusual, AF_SIGNATURE_MODE1, hash), []);
+    assert_eq!(check(AF_SIGNATURE_MODE1, hash), bad);
 
     // In mode 0 the hash covers the segment as it is stored, and its own arg.
     assert_eq!(check(AF_SIGNATURE_MODE0, sha256("page0", 1, &page)), []);
@@ -386,8 +391,11 @@ fn a_changed_bill_of_materials_is_bad() {
     let signed = common::aff_fixture("signed.bin");
     let segments = common::aff1_segments(&signed);
     let good = segments.iter().find(|s| s.0 == "affbom0").unwrap().1;
-    let end = b"</affbom>\n";
-    let text = good.windows(end.len()).position(|w| w == end).unwrap() + end.len();
+    let signed_text = |bill: &[u8]| {
+        let end = b"</affbom>\n";
+        bill.windows(end.len()).position(|w| w == end).unwrap() + end.len()
+    };
+    let text = signed_text(good);
 
     let changed = |part: &[u8]| {
         let mut bill = good.to_vec();
@@ -395,7 +403,7 @@ fn a_changed_bill_of_materials_is_bad() {
         bill
     };
     let other_certificate = bill(4096, &[]);
-    let other_text = other_certificate.len() - 684 - 11;
+    let other_text = signed_text(&other_certificate);
     for bad in [
         changed(b"affbom version"),
         changed(b"BEGIN CERTIFICATE"),
@@ -439,7 +447,7 @@ fn a_signed_list_in_another_form_is_an_error_of_its_bill() {
         let image = common::signed_with(&[], &[("affbom1", &bill, 0)]);
         let image = common::open(&image).unwrap();
         assert!(reaches_the_last_segment(&image));
-        (errors(&image), not_good_besides_errors(&image))
+        errors_and_not_good(&image)
     };
 
     let other_signer = ("affbom1", SignatureStatus::OtherSigner);
@@ -480,11 +488,8 @@ fn a_bill_of_materials_with_a_certificate_that_cannot_verify_is_an_error_of_its_
     let image = common::open(&image).unwrap();
     let message = "Unsupported: the certificate in affbom1 cannot be used: \
                    not an RSA key (its algorithm is 1.2.840.10045.2.1)";
-    assert_eq!(
-        errors(&image),
-        [("affbom1".to_string(), message.to_string())]
-    );
-    assert_eq!(not_good_besides_errors(&image), []);
+    let error = ("affbom1".to_string(), message.to_string());
+    assert_eq!(errors_and_not_good(&image), (vec![error], vec![]));
 
     let verifier = Verifier::new(&image);
     let error = verifier.verify_segment("affbom1").unwrap_err();
@@ -636,13 +641,13 @@ fn a_page_that_does_not_decode_is_an_error_of_its_own() {
         );
         let image = common::open(&image).unwrap();
 
-        let errors = errors(&image);
+        let (errors, not_good) = errors_and_not_good(&image);
         let names: Vec<_> = errors.iter().map(|(name, _)| name.as_str()).collect();
         assert_eq!(names, ["page0", "page0 in affbom0"]);
         for (_, error) in errors {
             assert!(error.contains(message), "{error}");
         }
-        assert_eq!(not_good_besides_errors(&image), []);
+        assert_eq!(not_good, []);
         assert!(reaches_the_last_segment(&image));
     }
 }
@@ -661,13 +666,13 @@ fn a_segment_that_does_not_decrypt_is_an_error_of_its_own() {
         let file = common::temp_file(&common::aff1_file(&segments));
         let image = opts.open(file.path()).unwrap();
 
-        let errors = errors(&image);
+        let (errors, not_good) = errors_and_not_good(&image);
         assert_eq!(errors[0].0, damaged);
         for (name, error) in &errors {
             assert!(name.starts_with(damaged), "{name}");
             assert!(error.contains("encrypted segment"), "{error}");
         }
-        assert_eq!(not_good_besides_errors(&image), [], "{damaged}");
+        assert_eq!(not_good, [], "{damaged}");
         assert!(reaches_the_last_segment(&image));
     }
 }
@@ -882,6 +887,34 @@ fn many_bills_of_materials_cost_no_more_than_their_number() {
     for (name, status) in not_good {
         assert!(name.starts_with("affbom"), "{name}");
         assert_eq!(status, SignatureStatus::Bad, "{name}");
+    }
+}
+
+/// A bill of materials can list a segment any number of times. A page that does not decode is
+/// decoded once, and each line of the list has the error.
+#[test]
+fn a_damaged_page_is_decoded_once_however_often_it_is_listed() {
+    let size = 16 << 20;
+    let mut page = common::zlib(&vec![0; size]);
+    // The page inflates to its end, and its checksum fails there.
+    *page.last_mut().unwrap() ^= 1;
+    let lines = 4000;
+    let entries: Vec<_> = (0..lines)
+        .map(|n| ("page0", AF_SIGNATURE_MODE1, sha256("page0", n, b"")))
+        .collect();
+
+    let image = common::aff1(&[
+        ("pagesize", b"", size as u32),
+        ("imagesize", &common::aff_quad(size as u64), 2),
+        (SIGN256_CERT, &common::aff_fixture("recipient-2048.crt"), 0),
+        ("affbom0", &bill(2048, &entries), 0),
+        ("page0", &page, format::AF_PAGE_COMPRESSED),
+    ]);
+    let (errors, _) = errors_and_not_good(&common::open(&image).unwrap());
+    assert_eq!(errors.len(), lines as usize);
+    for (name, error) in errors {
+        assert_eq!(name, "page0 in affbom0");
+        assert_eq!(error, "I/O error: corrupt deflate stream");
     }
 }
 
