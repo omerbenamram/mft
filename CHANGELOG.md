@@ -48,9 +48,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The `ntfs` and `aff` crates do their cryptography in Rust. They no longer compile OpenSSL from its
   C sources, which took most of the time of a clean build. `EfsRsaKeyBag` in the `ntfs` crate gives
   keys of the `rsa` crate in place of `openssl` ones.
-  With this and the `cli` features above, the dependency tree of `ntfs` goes from 173 crates to 98,
+  With this and the `cli` features above, the dependency tree of `ntfs` goes from 173 crates to 99,
   and a clean debug build of the crate on a 4-core Linux machine from about 110 seconds to about 25.
-- `ntfs-info` and `ntfs-mount` refuse a `--pfx` file that uses RC4 or scrypt, which OpenSSL read, and
+- `ntfs-info` and `ntfs-mount` refuse a `--pfx` file that uses scrypt, which OpenSSL read, and
   iteration counts over 10,000,000. The error names the reason.
 - `aff-cat`, `aff-info` and `aff-verify` refuse an encrypted `--unseal-keyfile` with an error in place
   of asking for its passphrase on the terminal.
