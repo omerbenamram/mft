@@ -67,7 +67,10 @@ same-file = { version = "1", optional = true }
 
 [features]
 default = ["mft_dump"]
-mft_dump = ["anyhow", "csv", "dialoguer", "indoc", "clap", "same-file", "sonic-rs", "log/release_max_level_debug"]
+# Keep `dep:` on each optional dependency. Without it, the dependency's name is also a feature of
+# the crate, and a manifest that names that feature breaks when the dependency is removed.
+# `tests/test_features.rs` checks the list.
+mft_dump = ["dep:anyhow", "dep:csv", "dep:dialoguer", "dep:indoc", "dep:clap", "dep:same-file", "dep:sonic-rs", "log/release_max_level_debug"]
 
 [dev-dependencies]
 criterion = "0.8"

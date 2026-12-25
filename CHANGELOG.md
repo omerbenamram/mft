@@ -42,6 +42,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   first, and the checks of the record's sizes come from there.
 
 ### Changed
+- **Breaking:** The `mft` crate no longer has the features `anyhow`, `clap`, `dialoguer`, `indoc`, `simplelog` and `sonic-rs`. Cargo made each one from an optional dependency of `mft_dump`. Turning one on only compiled that crate: the library does not use it, and the tool needs `mft_dump`. Remove the name from a `features` list or a `--features` flag that has it. The features that remain are `default` and `mft_dump`, so a dependency of the tool can now change without such a break.
 - **Breaking:** `ewfinfo -B`, `ntfs-info -B`, `ntfs-info hierarchy --bodyfile` and
   `ntfs-info read --out` refuse to write to a file that already holds data, and leave it as it was.
   They emptied or replaced any file at that path, also the disk image that they read:
