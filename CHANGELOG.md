@@ -85,7 +85,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   signatures.
 - `aff-verify` fails when a page of a signed AFF image has no signature, as AFFLIB's `affverify` does.
   It checked only the signatures that were there, so an image passed after someone changed a page
-  and removed its signature. It lists every other segment without a signature too, and accepts them.
+  and removed its signature. It also fails when `pagesize`, `segsize` or `imagesize` has no
+  signature, which `affverify` accepts: a changed size changes the content too. It lists every other
+  segment without a signature, and accepts them.
 - `aff-verify` no longer says `Bad` for signatures that AFFLIB gets wrong itself, those of the encrypted
   form of a segment (`cert-sha256/aes256`). `affverify` does not check them either. It lists the bill
   of materials of a signed image (`affbom0`) as `BillOfMaterials`: its signature is not checked.
