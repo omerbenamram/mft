@@ -5,6 +5,8 @@ sources (raw files, AFF, EWF, etc.). It also holds what the image readers share:
 `ReadAtCursor` (which reads any `ReadAt` as `Read + Seek`), the `Error` type of the VMDK, VHD
 and VHDX readers, and the `linked` module, which finds and checks the files that an image names
 by path (the parent of a differencing disk, a VMDK extent) and opens a chain of parents.
+The `output` module is for the tools that read images: it opens an output file only where no data
+is, so that a tool cannot write over its evidence.
 
 ## Example
 

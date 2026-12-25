@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.90"
 license = "MIT/Apache-2.0"
-description = "Shared random-access reading, errors and parent-chain lookup for forensic disk image readers"
+description = "Shared random-access reading, errors, parent-chain lookup and safe output files for forensic disk image readers"
 repository = "https://github.com/omerbenamram/mft"
 readme = "README.md"
 

@@ -107,7 +107,8 @@ Notes:
 
 - [x] `-H` logical files hierarchy (text)
 - [x] `-F <path>` file entry info (text) — **subset** of libewf fields
-- [x] `-B <path>` bodyfile output (Sleuthkit 3.x+ columns) — **subset** of libewf behavior
+- [x] `-B <path>` bodyfile output (Sleuthkit 3.x+ columns) — **subset** of libewf behavior.
+  An existing file that holds data is refused, because it could be the image
 - [x] `-s /|\\` path separator for text/hierarchy/bodyfile name fields
 - [ ] `-f dfxml` for logical modes (`-H`/`-F`/`-B`) — not implemented (test asserts this)
 - [ ] Full file-entry metadata parity (ACLs, owners/groups, short name, etc.)
