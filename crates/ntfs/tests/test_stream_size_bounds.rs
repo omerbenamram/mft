@@ -330,10 +330,60 @@ fn test_oversized_compression_unit_is_refused() {
             .unwrap_err(),
     );
     let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out.bin");
     expect_unit_error(
         "export",
-        fs.export_file_default_stream_to_path(ENTRY, &dir.path().join("out.bin"))
+        fs.export_file_default_stream_to_path(ENTRY, &out)
             .unwrap_err(),
+    );
+    assert!(!out.exists(), "a refused stream creates no file");
+}
+
+/// An export that fails after it has written a part of the stream leaves nothing of it: a partial
+/// file would look like the stream.
+#[test]
+fn test_a_failed_export_leaves_no_partial_file() {
+    let mut vol = SynthVolume::new(256, 32);
+    let lcn = vol.first_free_lcn();
+    vol.write_clusters(lcn, &text(4 * CLUSTER_SIZE, "part"));
+    // The second run lies past the end of the image, so the read of it fails.
+    let past_the_end = vol.total_clusters() as i64 + 1000;
+    vol.set_record(
+        ENTRY,
+        Record::file().attr(
+            NonResident::data(
+                1,
+                8 * CLUSTER_SIZE as u64,
+                &[
+                    Run::Data {
+                        lcn: lcn as i64,
+                        len: 4,
+                    },
+                    Run::Data {
+                        lcn: past_the_end,
+                        len: 4,
+                    },
+                ],
+            )
+            .build(),
+        ),
+    );
+    let fs = vol.into_fs();
+    let dir = tempfile::tempdir().unwrap();
+
+    let new = dir.path().join("new.bin");
+    fs.export_file_default_stream_to_path(ENTRY, &new)
+        .unwrap_err();
+    assert!(!new.exists(), "the file that the export created is gone");
+
+    let empty = dir.path().join("empty.bin");
+    std::fs::write(&empty, b"").unwrap();
+    fs.export_file_default_stream_to_path(ENTRY, &empty)
+        .unwrap_err();
+    assert_eq!(
+        std::fs::read(&empty).unwrap(),
+        b"",
+        "the file that was there is empty again"
     );
 }
 

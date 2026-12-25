@@ -408,7 +408,8 @@ impl FileSystem {
     /// Exports the default unnamed `$DATA` stream to `out`, streaming in chunks.
     ///
     /// `out` is written only where no data is, by the rule of [`forensic_image::output`]: a file
-    /// that holds data is refused and left as it is, because it could be the image.
+    /// that holds data is refused and left as it is, because it could be the image. An export
+    /// that fails leaves nothing of the stream at `out`.
     ///
     /// This avoids allocating the entire file into memory and supports:
     /// - resident and non-resident data
@@ -422,8 +423,9 @@ impl FileSystem {
             });
         }
 
-        // Only where no data is: `out` could be the image that is being read.
-        let mut f = forensic_image::output::create(out).map_err(std::io::Error::from)?;
+        // Refuse the path before anything is read: `out` could be the image. The file is created
+        // once the stream is found, so that an entry without one leaves no empty file.
+        forensic_image::output::check(out).map_err(std::io::Error::from)?;
 
         // If this is an extension record, follow to the base record first (mirrors `collect_data_extents`).
         let base_entry_id = if entry.header.base_reference.entry != 0 {
@@ -452,8 +454,7 @@ impl FileSystem {
                     .ok_or_else(|| Error::InvalidData {
                         message: "resident data out of bounds".to_string(),
                     })?;
-                f.write_all(data)?;
-                return Ok(());
+                return write_output(out, |f| Ok(f.write_all(data)?));
             }
         }
 
@@ -471,16 +472,17 @@ impl FileSystem {
         // data length or the end of the mapping pairs) are skipped in the output file instead
         // of being written out as zeros, so the work is bounded by the clusters the image
         // really stores, not by the sizes the attribute claims.
-        self.for_each_piece(&data_extents, sizes, |piece| {
-            match piece {
-                StreamPiece::Data(bytes) => f.write_all(bytes)?,
-                StreamPiece::Hole(len) => seek_forward(&mut f, len)?,
-            }
+        write_output(out, |f| {
+            self.for_each_piece(&data_extents, sizes, |piece| {
+                match piece {
+                    StreamPiece::Data(bytes) => f.write_all(bytes)?,
+                    StreamPiece::Hole(len) => seek_forward(f, len)?,
+                }
+                Ok(())
+            })?;
+            f.set_len(sizes.file)?;
             Ok(())
-        })?;
-        f.set_len(sizes.file)?;
-
-        Ok(())
+        })
     }
 
     /// Reads a `$DATA` stream of a file entry into memory.
@@ -1535,6 +1537,29 @@ fn md5_update_zeros(hasher: &mut Md5, len: u64) {
         hasher.update(&ZEROS[..n]);
         remaining -= n as u64;
     }
+}
+
+/// Creates the output file `out` by the rule of [`forensic_image::output`], and fills it with
+/// `write`.
+///
+/// When `write` fails, nothing of the stream stays at `out`, because a partial file would look
+/// like the stream: a file that this call created is removed, and one that was there before,
+/// which was empty, is emptied again.
+fn write_output(out: &Path, write: impl FnOnce(&mut File) -> Result<()>) -> Result<()> {
+    let was_there = out.symlink_metadata().is_ok();
+    let mut file = forensic_image::output::create(out).map_err(std::io::Error::from)?;
+    let written = write(&mut file);
+    if written.is_err() {
+        // The error of `write` is the one to report, whatever happens here.
+        if was_there {
+            let _ = file.set_len(0);
+        } else {
+            // Windows removes no file that is open.
+            drop(file);
+            let _ = std::fs::remove_file(out);
+        }
+    }
+    written
 }
 
 /// Moves the write position of `file` forward by `len` bytes, leaving a hole.
