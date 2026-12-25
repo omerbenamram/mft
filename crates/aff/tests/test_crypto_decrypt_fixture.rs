@@ -164,7 +164,9 @@ fn an_encrypted_segment_has_precedence_when_the_image_decrypts() {
 
     let one_file = common::afd(&[common::aff1(&[&plain[..], &encrypted].concat())]);
     let two_files = common::afd(&[common::aff1(&plain), common::aff1(&encrypted)]);
-    for dir in [one_file, two_files] {
+    // An image that does not decrypt reads the plain ones. That goes for the size too, in a file
+    // that has both forms of it. The size of a directory is the largest of its files' sizes.
+    for (dir, plain_len) in [(one_file, 16), (two_files, 8200)] {
         let img = open(dir.path(), true);
         assert_eq!(img.len(), 8200);
         let content = common::read_all(&img).unwrap();
@@ -172,8 +174,27 @@ fn an_encrypted_segment_has_precedence_when_the_image_decrypts() {
         assert_eq!(content[4096..8192], [b'q'; 4096]);
         assert_eq!(content[8192..], [0; 8]);
 
-        // An image that does not decrypt has no use for the encrypted ones.
         let content = common::read_all(&open(dir.path(), false)).unwrap();
-        assert_eq!(content[..4096], [b'p'; 4096]);
+        assert_eq!(content.len(), plain_len);
+        assert_eq!(content[..16], [b'p'; 16]);
+    }
+}
+
+/// The page size is in a field that AFFLIB does not encrypt, so both forms of the segment can be
+/// read. The one that counts is the one that `read_segment` gives, whose signature is checked.
+#[test]
+fn the_page_size_is_the_one_that_the_image_reads() {
+    let fixture = common::aff_fixture("encrypted-signed.bin");
+    let mut segments = common::aff1_segments(&fixture);
+    segments.insert(0, ("pagesize", &[], 8192));
+    let file = common::temp_file(&common::aff1_file(&segments));
+
+    for (auto_decrypt, page_size) in [(true, 4096), (false, 8192)] {
+        let img = open(file.path(), auto_decrypt);
+        assert_eq!(img.page_size(), page_size);
+        assert_eq!(
+            img.read_segment("pagesize").unwrap().unwrap().arg,
+            page_size as u32
+        );
     }
 }

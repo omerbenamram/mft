@@ -105,6 +105,30 @@ fn the_last_page_gives_a_missing_imagesize() {
     assert_eq!(open(&[("pagesize", &[], 8)]).unwrap().len(), 0);
 }
 
+/// A segment that someone adds under the encrypted name must not change how an image without a key
+/// is read: the plain segment is the one that `read_segment` gives, and whose signature is checked.
+#[test]
+fn a_plain_size_has_precedence_in_an_image_without_a_key() {
+    let plain: [Segment; 3] = [
+        ("pagesize", &[], 8),
+        ("imagesize", &aff_quad(8), 2),
+        ("page0", b"ABCDEFGH", 0),
+    ];
+    let added: [Segment; 2] = [
+        ("pagesize/aes256", &[], 16),
+        ("imagesize/aes256", &[0xAB; 16], 2),
+    ];
+    for segments in [[&plain[..], &added].concat(), [&added[..], &plain].concat()] {
+        let img = open(&segments).unwrap();
+        assert_eq!(img.page_size(), 8);
+        assert_eq!(read_all(&img).unwrap(), b"ABCDEFGH");
+    }
+
+    // The page size is not encrypted, so the encrypted segment gives it when there is no other.
+    let img = open(&[("pagesize/aes256", &[], 16), ("page0", b"ABCDEFGH", 0)]).unwrap();
+    assert_eq!((img.page_size(), img.len()), (16, 8));
+}
+
 /// The length of an encrypted page can be known without its key. AFFLIB (`af_aes_decrypt`) stores 16
 /// bytes more than the page has, unless the page fills whole blocks.
 #[test]
