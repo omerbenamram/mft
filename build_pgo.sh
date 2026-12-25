@@ -20,7 +20,15 @@ if [ "$TARGET" = "unknown" ]; then
     exit 1
 fi
 
-PGO_DATA_DIR=${PGO_DATA_DIR:-/tmp/mft-pgo-data}
+# The profile is kept in the build folder of this checkout. In a folder that checkouts share, such
+# as /tmp, two builds at the same time mix their profiles.
+PGO_DATA_DIR="$PWD/target/$TARGET/pgo-data"
+# LLVM reads a % in this path as a pattern, such as %p for the id of the process, and the
+# instrumented mft_dump then writes its profile to another folder.
+if [[ $PGO_DATA_DIR == *%* ]]; then
+    echo "Error: LLVM reads the % in $PGO_DATA_DIR as a pattern. Build in another folder." >&2
+    exit 1
+fi
 BIN="./target/$TARGET/release/mft_dump"
 
 # llvm-profdata must match rustc's LLVM, so the one of rustup's llvm-tools component comes first.
@@ -35,8 +43,10 @@ echo "Using llvm-profdata at: $(which llvm-profdata) ($(llvm-profdata --version 
 echo "Cleaning up previous profile data"
 rm -rf "$PGO_DATA_DIR"
 
+# Cargo splits RUSTFLAGS at spaces, which the path of the checkout may have. It does not split
+# CARGO_ENCODED_RUSTFLAGS there.
 echo "Building instrumented binary"
-RUSTFLAGS="-Cprofile-generate=$PGO_DATA_DIR" \
+CARGO_ENCODED_RUSTFLAGS="-Cprofile-generate=$PGO_DATA_DIR" \
     cargo build --release --bin mft_dump --target "$TARGET"
 
 echo "Running instrumented binary"
@@ -48,7 +58,7 @@ echo "Merging profile data"
 llvm-profdata merge -o "$PGO_DATA_DIR/merged.profdata" "$PGO_DATA_DIR"
 
 echo "Building binary with profile data"
-RUSTFLAGS="-Cprofile-use=$PGO_DATA_DIR/merged.profdata" \
+CARGO_ENCODED_RUSTFLAGS="-Cprofile-use=$PGO_DATA_DIR/merged.profdata" \
     cargo build --release --bin mft_dump --target "$TARGET"
 
 echo "PGO-optimized binary written to: $BIN"
