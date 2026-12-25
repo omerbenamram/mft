@@ -20,8 +20,8 @@ a disk image: allocated logs, deleted ones, and what is left of them in free spa
 One change can break a script: the files that `mft_dump -e` exports have other names. In the
 library, only the feature `simplelog` is gone, which `mft_dump` used for its log.
 
-The entries about `ntfs-info`, `ntfs-mount`, `aff-cat`, `aff-info` and `aff-verify` are about tools
-that are built from the repository. They are not in the release.
+The entries about `ntfs-info`, `ntfs-mount`, the `aff` tools, `ewfinfo` and the NTFS explorer are
+about programs that you build from the repository. The release has no binaries of them.
 
 ### Added
 - The workspace's `ntfs` tools (`ntfs-info`, `ntfs-mount`) and the NTFS explorer GUI open VMware VMDK disks (flat, sparse, `streamOptimized` and snapshots) and Hyper-V VHDX and VHD disks (fixed, dynamic and differencing, with a VHDX log replayed in memory), read by the new `vmdk` and `vhdx` crates. `Image::open` moved to the new `disk-image` crate, which `ntfs::image` re-exports.
