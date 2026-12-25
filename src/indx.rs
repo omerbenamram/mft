@@ -85,8 +85,9 @@ pub struct IndxEntry<'a> {
     /// `$FILE_NAME`, so no reference.
     pub mft_reference: Option<MftReference>,
     pub flags: Option<IndexEntryFlags>,
-    /// In the slack of a FILE record, the end marker of its attributes can have been written over
-    /// the parent. `parent` is then entry 0 with sequence number 0, as NTFS writes no reference.
+    /// In slack, the parent can have been overwritten: by the end marker of the attributes in a
+    /// FILE record, or by the child node's VCN in the end entry of an index record. `parent` is
+    /// then entry 0 with sequence number 0, as NTFS writes no reference.
     pub file_name: FileNameAttr<'a>,
 }
 
@@ -171,8 +172,10 @@ impl IndxRecord {
     /// of its allocation. When an entry before the end entry is damaged, the scan starts at that
     /// entry instead, so the intact entries after it are still found. Each 8-byte boundary is
     /// tried as the start of an entry, and then as the start of a bare `$FILE_NAME`, for an entry
-    /// whose header was overwritten. Only names that look whole are kept: a known namespace, a
-    /// name without control characters, and timestamps from 1980 to 2100.
+    /// whose header was overwritten. In a node with child nodes, the end entry also covers the
+    /// parent of the `$FILE_NAME`: see [`IndxEntry::file_name`]. Only names that look whole are
+    /// kept: a known namespace, a name without control characters, and timestamps from 1980 to
+    /// 2100.
     pub fn slack_entries(&self) -> Vec<IndxEntry<'_>> {
         let node = &self.data[..self.allocated_end];
         scan_slack(
@@ -203,12 +206,12 @@ impl IndxRecord {
             if flags.contains(IndexEntryFlags::INDEX_ENTRY_END)
                 && (key_length == 0 || length < ENTRY_HEADER_SIZE + FILE_NAME_HEADER_SIZE)
             {
-                // A bogus length here mustn't push the slack past the node's entries.
-                let slack_start = (at + length.max(ENTRY_HEADER_SIZE)).min(self.entries_end);
                 return LiveWalk {
                     entries,
                     error: None,
-                    slack_start,
+                    // Not after the VCN that can follow the header, which can lie over the parent
+                    // of a `$FILE_NAME`. The entry's length can be bogus, so it isn't used.
+                    slack_start: at + ENTRY_HEADER_SIZE,
                 };
             }
             let parsed = if length < ENTRY_HEADER_SIZE + FILE_NAME_HEADER_SIZE
@@ -256,7 +259,7 @@ struct LiveWalk<'a> {
     entries: Vec<IndxEntry<'a>>,
     /// The damaged entry that stopped the walk early.
     error: Option<Error>,
-    /// Where the node's slack starts: after its end entry, or at the damaged entry.
+    /// Where the node's slack starts: after the header of its end entry, or at the damaged entry.
     slack_start: usize,
 }
 
@@ -269,6 +272,8 @@ const LARGEST_SIZE: u64 = 1 << 56;
 /// The kind of record whose slack [`scan_slack`] reads.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SlackOf {
+    /// The end entry of a node with child nodes ends in a VCN, which can lie over the parent of a
+    /// `$FILE_NAME` whose entry header the end entry replaced.
     IndxRecord,
     /// The end marker of a FILE record's attributes can lie over the first reference of what its
     /// slack holds: the file of an index entry, or the parent of a `$FILE_NAME`.
@@ -276,10 +281,23 @@ pub(crate) enum SlackOf {
 }
 
 impl SlackOf {
-    /// Whether an end marker was written over the reference at the start of `buf`.
-    fn lost_reference_at(self, buf: &[u8]) -> bool {
-        self == SlackOf::FileRecord && read_u32(buf, 0) == Some(END_MARKER)
+    /// Whether something else was written over the reference at `at` in `record`.
+    fn lost_reference_at(self, record: &[u8], at: usize) -> bool {
+        match self {
+            SlackOf::IndxRecord => at
+                .checked_sub(ENTRY_HEADER_SIZE)
+                .is_some_and(|end_entry| is_end_entry_with_child(record, end_entry)),
+            SlackOf::FileRecord => read_u32(record, at) == Some(END_MARKER),
+        }
     }
+}
+
+/// Whether an end entry that holds the VCN of a child node, and nothing else, is at `at`.
+fn is_end_entry_with_child(record: &[u8], at: usize) -> bool {
+    const LENGTH: usize = ENTRY_HEADER_SIZE + 8;
+    let flags = IndexEntryFlags::INDEX_ENTRY_NODE | IndexEntryFlags::INDEX_ENTRY_END;
+    read_u16(record, at + 8).map(usize::from) == Some(LENGTH)
+        && read_u16(record, at + 12).map(u32::from) == Some(flags.bits())
 }
 
 /// The entries left in `record` from `start`, where its slack starts, to its end: whole index
@@ -319,7 +337,7 @@ fn slack_entry_at(record: &[u8], at: usize, slack_of: SlackOf) -> Option<(IndxEn
         return Some(found);
     }
     // A `$FILE_NAME` whose entry header was overwritten.
-    let file_name = plausible_file_name(&record[at..], slack_of)?;
+    let file_name = plausible_file_name(record, at, slack_of)?;
     let length = FILE_NAME_HEADER_SIZE + 2 * usize::from(file_name.name_length);
     Some((
         IndxEntry {
@@ -347,12 +365,12 @@ fn slack_entry_with_header_at(
         || flags & !0x3 != 0
         || reference.entry == 0
         || reference.entry >= 1 << 32
-        || slack_of.lost_reference_at(&record[at..])
+        || slack_of.lost_reference_at(record, at)
         || reference.sequence == 0
     {
         return None;
     }
-    let file_name = plausible_file_name(record.get(at + ENTRY_HEADER_SIZE..)?, slack_of)?;
+    let file_name = plausible_file_name(record, at + ENTRY_HEADER_SIZE, slack_of)?;
     let needed = FILE_NAME_HEADER_SIZE + 2 * usize::from(file_name.name_length);
     if file_name_length != needed || length < ENTRY_HEADER_SIZE + needed {
         return None;
@@ -378,17 +396,18 @@ fn slack_entry_with_header_at(
     ))
 }
 
-/// Parses a `$FILE_NAME` at the start of `buf` if it looks like a real one.
-fn plausible_file_name(buf: &[u8], slack_of: SlackOf) -> Option<FileNameAttr<'_>> {
+/// Parses a `$FILE_NAME` at `at` in `record` if it looks like a real one.
+fn plausible_file_name(record: &[u8], at: usize, slack_of: SlackOf) -> Option<FileNameAttr<'_>> {
+    let buf = record.get(at..)?;
     // A name length that isn't zero, and a known namespace.
     if buf.len() < FILE_NAME_HEADER_SIZE || buf[0x40] == 0 || buf[0x41] > 3 {
         return None;
     }
-    // The parent's record number and sequence number aren't zero, unless an end marker was written
-    // over the parent: such a name is kept, with the parent that NTFS writes for no reference, 0/0.
+    // The parent's record number and sequence number aren't zero, unless the parent was
+    // overwritten: such a name is kept, with the parent that NTFS writes for no reference, 0/0.
     // The logical size can be larger than the allocated one, for a compressed or sparse file.
     let parent = MftReference::from(read_u64(buf, 0)?);
-    let parent_overwritten = slack_of.lost_reference_at(buf);
+    let parent_overwritten = slack_of.lost_reference_at(record, at);
     let times_ok = (0..4).all(|i| {
         read_u64(buf, 8 + 8 * i).is_some_and(|t| (EARLIEST_FILETIME..=LATEST_FILETIME).contains(&t))
     });
@@ -757,6 +776,41 @@ pub(crate) mod tests {
             entries[0].file_name.parent,
             MftReference::new(0xFFFF_FFFF, 5)
         );
+    }
+
+    /// The end entry of a node with child nodes is 24 bytes: a header, and the VCN of the last
+    /// child. When NTFS splits such a node, it writes the end entry over the entry in the middle.
+    #[test]
+    fn finds_the_name_under_the_end_entry_of_a_node_with_children() {
+        let mut middle = entry(0x0002_0000_0000_0041, "middle.txt", 1);
+        middle[8..10].copy_from_slice(&24u16.to_le_bytes());
+        middle[12] = 3;
+        // A small VCN has sequence number 0 when it is read as a reference. A crafted one doesn't.
+        for vcn in [0u64, 4, 0x0005_0000_0000_0005] {
+            middle[16..24].copy_from_slice(&vcn.to_le_bytes());
+            let after = entry(0x0003_0000_0000_0042, "after.txt", 0);
+
+            // Under the node's end entry, and under one that an earlier split left in the slack.
+            let current = [&middle[16..], &after].concat();
+            let mut current = record(&[], &current);
+            current[0x40 + 8] = 24;
+            current[0x40 + 12] = 3;
+            let stale = record(&[], &[&middle[..], &after].concat());
+            for data in [current, stale] {
+                let record = IndxRecord::from_buffer(data, 0).unwrap();
+                assert!(record.entries().unwrap().is_empty());
+                assert_eq!(
+                    slack_names(&record),
+                    [
+                        ("middle.txt".to_string(), None),
+                        ("after.txt".to_string(), Some(MftReference::new(0x42, 3))),
+                    ]
+                );
+                let slack = record.slack_entries();
+                assert_eq!(slack[0].file_name.parent, MftReference::new(0, 0));
+                assert_eq!(slack[1].file_name.parent, MftReference::new(5, 5));
+            }
+        }
     }
 
     #[test]
