@@ -1,6 +1,5 @@
 # MFT
 
-[![Build status](https://github.com/omerbenamram/mft/actions/workflows/test.yml/badge.svg)](https://github.com/omerbenamram/mft/actions/workflows/test.yml)
 [![crates.io](https://img.shields.io/crates/v/mft.svg)](https://crates.io/crates/mft)
 [![docs.rs](https://img.shields.io/badge/docs-latest-blue.svg)](https://docs.rs/mft)
 

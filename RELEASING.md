@@ -17,10 +17,13 @@ release. `evtx-recover` has the version of `mft` and is not published to crates.
    `## [Unreleased]` stays, empty, for the next pull request. The new section becomes the
    GitHub release's notes, followed by GitHub's list of merged PRs, and CI fails the PR
    without it.
-3. Merge it when the macOS tests have passed on its last commit: in the `Test (macos-latest)`
-   job of its CI, or with that job's test command on Omer's Mac when GitHub had no Mac for the
-   job. Nothing later in the release tests macOS, and the crate is published without waiting for
-   a Mac.
+3. Run every check of `AGENTS.md` once, whatever the release changes, before the pull request
+   leaves draft. CI runs only the main ones on each pull request.
+4. Merge it when its `Release` run has passed on its last commit. The `Build macOS binaries` job
+   for `aarch64-apple-darwin` of that run is the only one that tests on macOS: nothing later in the
+   release does, and the crate is published without waiting for a Mac. When GitHub had no Mac for
+   it, `scripts/run_tests.sh` on Omer's Mac stands in. When GitHub had no Mac for the Intel job,
+   merge all the same: the release builds those binaries again.
 
 The merge runs `.github/workflows/auto-tag.yml`. It sees a `Cargo.toml` version with no tag,
 pushes the `vX.Y.Z` tag on the merge commit, and runs `.github/workflows/release.yml` on the
@@ -29,9 +32,9 @@ binaries are built beside the others, and each one joins the GitHub release when
 exists. If the version has no notes in `CHANGELOG.md`, auto-tag fails without tagging it; merging
 a PR that adds them runs it again.
 
-`release.yml` publishes only when it runs on a tag. On a pull request that changes one of the
-`paths` at the top of the workflow, and with `gh workflow run release.yml --ref <branch>`, it
-builds every binary and packages the crate with `cargo publish --dry-run`.
+`release.yml` publishes only when it runs on a tag. On a pull request whose version has no tag, and
+with `gh workflow run release.yml --ref <branch>`, it runs the tests on macOS, builds every binary
+and packages the crate with `cargo publish --dry-run`.
 
 Pushing a `vX.Y.Z` tag by hand still runs `release.yml` directly; auto-tag then skips that
 version because the tag exists. If auto-tag pushed the tag but no release started, run
