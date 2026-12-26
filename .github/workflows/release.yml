@@ -1,8 +1,8 @@
 name: Release
 
-# A run on a tag publishes. Any other run is a dry run, which builds everything and publishes
-# nothing: `gh workflow run release.yml --ref <branch>`, or a pull request that changes what the
-# builds depend on.
+# A run on a tag publishes. Any other run is a dry run, which tests on macOS, builds everything and
+# publishes nothing: that of a release pull request, when it leaves draft, or
+# `gh workflow run release.yml --ref <branch>`.
 on:
   push:
     tags:
@@ -10,13 +10,10 @@ on:
   # auto-tag.yml dispatches this on the tag it pushes (its tag push doesn't trigger workflows).
   workflow_dispatch:
   pull_request:
-    paths:
-      - .github/workflows/release.yml
-      - build_pgo.sh
-      - scripts/build_macos_release.sh
-      - Cargo.toml
-      # evtx-recover is built from the crates of the workspace.
-      - crates/*/Cargo.toml
+    types: [opened, reopened, synchronize, ready_for_review]
+    # A release pull request changes `version` in Cargo.toml. `preflight` stops here for a pull
+    # request that changes something else in the file.
+    paths: [Cargo.toml]
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -33,9 +30,11 @@ jobs:
   # Fails a bad tag or a missing crates.io token before anything is built or published.
   preflight:
     name: Check tag and secrets
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.version.outputs.version }}
+      build: ${{ steps.version.outputs.build }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -43,7 +42,17 @@ jobs:
       # The later jobs name the files and find the notes by this, so that a dry run has it too.
       - name: Read the version from Cargo.toml
         id: version
-        run: echo "version=v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)" >> "$GITHUB_OUTPUT"
+        run: |
+          VERSION="v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          # A pull request is a release when its version has no tag. auto-tag.yml asks the same
+          # after the merge.
+          BUILD=true
+          if [ "$GITHUB_EVENT_NAME" = pull_request ] &&
+             [ -n "$(git ls-remote --tags origin "refs/tags/$VERSION")" ]; then
+            BUILD=false
+          fi
+          echo "build=$BUILD" >> "$GITHUB_OUTPUT"
 
       - name: Check tag matches Cargo.toml
         if: startsWith(github.ref, 'refs/tags/')
@@ -65,6 +74,7 @@ jobs:
   build-release:
     name: Build release binaries
     needs: preflight
+    if: needs.preflight.outputs.build == 'true'
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -174,9 +184,11 @@ jobs:
 
   # Not part of build-release, so that nothing waits for it. GitHub sometimes has no Mac for a job:
   # the job stays in the queue, or is cancelled with no steps. RELEASING.md says how the binaries
-  # then reach the release. It does not wait for preflight either, to ask for its Macs at once.
+  # then reach the release.
   build-macos:
     name: Build macOS binaries
+    needs: preflight
+    if: needs.preflight.outputs.build == 'true'
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -189,6 +201,20 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          lfs: true
+
+      # No other run tests on macOS. The run on the tag does not repeat it: the crate is published
+      # without waiting for a Mac.
+      - name: Run the tests
+        if: ${{ matrix.runner == 'macos-15' && !startsWith(github.ref, 'refs/tags/') }}
+        env:
+          NTFS_TESTDATA_REQUIRED: 1
+        run: |
+          rustup update stable --no-self-update
+          scripts/fetch_aff_fixtures.sh
+          cargo +stable test --workspace --exclude ntfs-explorer-gui --all-targets
+          cargo +stable test --workspace --exclude ntfs-explorer-gui --doc
 
       - name: Build the binaries
         run: scripts/build_macos_release.sh ${{ matrix.target }}
