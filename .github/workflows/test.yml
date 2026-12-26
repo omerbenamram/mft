@@ -1,8 +1,9 @@
 name: CI
 
-# Runs once for each pull request, when it leaves draft: a push to a draft starts nothing. Most
-# checks run locally, and AGENTS.md lists them. This workflow repeats the main ones in a clean
-# checkout, and on Windows. The macOS tests run in release.yml, on a release pull request.
+# Runs when a pull request leaves draft, and again on each push while it is ready. A push to a
+# draft runs nothing. Most checks run locally, and AGENTS.md lists them. This workflow repeats the
+# main ones in a clean checkout, and on Windows. The macOS tests run in release.yml, on a release
+# pull request.
 on:
   pull_request:
     types: [opened, reopened, synchronize, ready_for_review]
@@ -10,6 +11,7 @@ on:
       - "AGENTS.md"
       - "CLAUDE.md"
       - ".claude/**"
+      - "RELEASING.md"
 
 permissions:
   contents: read
@@ -36,8 +38,6 @@ jobs:
             features: --all-features
           - os: windows-latest
             features: ""
-    env:
-      NTFS_TESTDATA_REQUIRED: 1
     steps:
       - uses: actions/checkout@v7
         with:
@@ -53,26 +53,15 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          components: rustfmt, clippy
+          components: rustfmt
 
-      # The fuzz crate is a workspace of its own, so the commands for the workspace do not reach it.
+      # The fuzz crate is a workspace of its own, so `--all` does not reach it.
       - name: Check formatting
         if: runner.os == 'Linux'
         run: |
           cargo fmt --all -- --check
           cargo fmt --manifest-path fuzz/Cargo.toml -- --check
 
-      - name: Run clippy
-        if: runner.os == 'Linux'
-        run: cargo clippy --workspace --exclude ntfs-explorer-gui --all-targets --all-features -- -D warnings
-
-      - name: Fetch AFFLIBv3 fixtures
+      - name: Run tests and doc tests
         shell: bash
-        run: scripts/fetch_aff_fixtures.sh
-
-      - name: Run tests
-        run: cargo test --workspace --exclude ntfs-explorer-gui --all-targets ${{ matrix.features }}
-
-      # `--all-targets` leaves out the doc tests, which include the examples of each README.md.
-      - name: Run doc tests
-        run: cargo test --workspace --exclude ntfs-explorer-gui --doc ${{ matrix.features }}
+        run: scripts/run_tests.sh ${{ matrix.features }}

@@ -209,12 +209,10 @@ jobs:
       - name: Run the tests
         if: ${{ matrix.runner == 'macos-15' && !startsWith(github.ref, 'refs/tags/') }}
         env:
-          NTFS_TESTDATA_REQUIRED: 1
+          RUSTUP_TOOLCHAIN: stable
         run: |
           rustup update stable --no-self-update
-          scripts/fetch_aff_fixtures.sh
-          cargo +stable test --workspace --exclude ntfs-explorer-gui --all-targets
-          cargo +stable test --workspace --exclude ntfs-explorer-gui --doc
+          scripts/run_tests.sh
 
       - name: Build the binaries
         run: scripts/build_macos_release.sh ${{ matrix.target }}

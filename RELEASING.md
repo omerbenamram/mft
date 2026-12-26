@@ -19,11 +19,11 @@ release. `evtx-recover` has the version of `mft` and is not published to crates.
    without it.
 3. Run every check of `AGENTS.md` once, whatever the release changes, before the pull request
    leaves draft. CI runs only the main ones on each pull request.
-4. Merge it when its `Release` run has passed on its last commit. The job
-   `Build macOS binaries (macos-15, aarch64-apple-darwin)` of that run is the only one that tests on
-   macOS: nothing later in the release does, and the crate is published without waiting for a Mac.
-   When GitHub had no Mac for it, the commands of its test step on Omer's Mac stand in. When GitHub
-   had no Mac for the Intel job, merge all the same: the release builds those binaries again.
+4. Merge it when its `Release` run has passed on its last commit. The `Build macOS binaries` job
+   for `aarch64-apple-darwin` of that run is the only one that tests on macOS: nothing later in the
+   release does, and the crate is published without waiting for a Mac. When GitHub had no Mac for
+   it, `scripts/run_tests.sh` on Omer's Mac stands in. When GitHub had no Mac for the Intel job,
+   merge all the same: the release builds those binaries again.
 
 The merge runs `.github/workflows/auto-tag.yml`. It sees a `Cargo.toml` version with no tag,
 pushes the `vX.Y.Z` tag on the merge commit, and runs `.github/workflows/release.yml` on the
